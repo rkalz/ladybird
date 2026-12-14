@@ -31,6 +31,7 @@ pub(crate) struct GPUCommandBuffer {
     #[gc(untraced)]
     encoded: RefCell<Option<EncodedCommandBuffer>>,
     consumed: Cell<bool>,
+    invalid: bool,
     #[gc(untraced)]
     label: LabelSlot,
 }
@@ -43,6 +44,7 @@ impl GPUCommandBuffer {
         device: Ref<GPUDevice>,
         encoded: EncodedCommandBuffer,
         referenced_buffers: Vec<Ref<GPUBuffer>>,
+        invalid: bool,
         label: &UsvString,
     ) -> Ref<Self> {
         allocate(vm, |_| Self {
@@ -50,8 +52,13 @@ impl GPUCommandBuffer {
             referenced_buffers,
             encoded: RefCell::new(Some(encoded)),
             consumed: Cell::new(false),
+            invalid,
             label: LabelSlot::new(label),
         })
+    }
+
+    pub(crate) fn is_invalid(&self) -> bool {
+        self.invalid
     }
 
     pub(crate) fn device(&self) -> Ref<GPUDevice> {

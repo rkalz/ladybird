@@ -117,6 +117,11 @@ pub struct WebGpuLimits {
     pub max_compute_workgroup_size_y: u32,
     pub max_compute_workgroup_size_z: u32,
     pub max_compute_workgroups_per_dimension: u32,
+    pub max_immediate_size: u32,
+    pub max_storage_buffers_in_vertex_stage: u32,
+    pub max_storage_buffers_in_fragment_stage: u32,
+    pub max_storage_textures_in_vertex_stage: u32,
+    pub max_storage_textures_in_fragment_stage: u32,
 }
 
 impl Default for WebGpuLimits {
@@ -153,6 +158,11 @@ impl Default for WebGpuLimits {
             max_compute_workgroup_size_y: 256,
             max_compute_workgroup_size_z: 64,
             max_compute_workgroups_per_dimension: 65_535,
+            max_immediate_size: 0,
+            max_storage_buffers_in_vertex_stage: 8,
+            max_storage_buffers_in_fragment_stage: 8,
+            max_storage_textures_in_vertex_stage: 4,
+            max_storage_textures_in_fragment_stage: 4,
         }
     }
 }
@@ -402,6 +412,38 @@ impl WebGpuLimits {
                             .min(adapter.max_compute_workgroups_per_dimension),
                     );
             }
+            "maxImmediateSize" => {
+                self.max_immediate_size = check_max_u32(value, adapter.max_immediate_size, name)?
+                    .max(def.max_immediate_size.min(adapter.max_immediate_size));
+            }
+            "maxStorageBuffersInVertexStage" => {
+                self.max_storage_buffers_in_vertex_stage =
+                    check_max_u32(value, adapter.max_storage_buffers_in_vertex_stage, name)?.max(
+                        def.max_storage_buffers_in_vertex_stage
+                            .min(adapter.max_storage_buffers_in_vertex_stage),
+                    );
+            }
+            "maxStorageBuffersInFragmentStage" => {
+                self.max_storage_buffers_in_fragment_stage =
+                    check_max_u32(value, adapter.max_storage_buffers_in_fragment_stage, name)?.max(
+                        def.max_storage_buffers_in_fragment_stage
+                            .min(adapter.max_storage_buffers_in_fragment_stage),
+                    );
+            }
+            "maxStorageTexturesInVertexStage" => {
+                self.max_storage_textures_in_vertex_stage =
+                    check_max_u32(value, adapter.max_storage_textures_in_vertex_stage, name)?.max(
+                        def.max_storage_textures_in_vertex_stage
+                            .min(adapter.max_storage_textures_in_vertex_stage),
+                    );
+            }
+            "maxStorageTexturesInFragmentStage" => {
+                self.max_storage_textures_in_fragment_stage =
+                    check_max_u32(value, adapter.max_storage_textures_in_fragment_stage, name)?.max(
+                        def.max_storage_textures_in_fragment_stage
+                            .min(adapter.max_storage_textures_in_fragment_stage),
+                    );
+            }
             _ => {
                 return Err((
                     LimitViolationKind::UnknownLimit,
@@ -412,7 +454,7 @@ impl WebGpuLimits {
         Ok(())
     }
 
-    pub fn serialize_to_u64_array(&self) -> [u64; 31] {
+    pub fn serialize_to_u64_array(&self) -> [u64; 36] {
         [
             u64::from(self.max_texture_dimension_1d),
             u64::from(self.max_texture_dimension_2d),
@@ -445,11 +487,16 @@ impl WebGpuLimits {
             u64::from(self.max_compute_workgroup_size_y),
             u64::from(self.max_compute_workgroup_size_z),
             u64::from(self.max_compute_workgroups_per_dimension),
+            u64::from(self.max_immediate_size),
+            u64::from(self.max_storage_buffers_in_vertex_stage),
+            u64::from(self.max_storage_buffers_in_fragment_stage),
+            u64::from(self.max_storage_textures_in_vertex_stage),
+            u64::from(self.max_storage_textures_in_fragment_stage),
         ]
     }
 
     pub fn deserialize_from_u64_slice(words: &[u64]) -> Option<Self> {
-        if words.len() < 31 {
+        if words.len() < 36 {
             return None;
         }
         Some(Self {
@@ -484,6 +531,11 @@ impl WebGpuLimits {
             max_compute_workgroup_size_y: words[28] as u32,
             max_compute_workgroup_size_z: words[29] as u32,
             max_compute_workgroups_per_dimension: words[30] as u32,
+            max_immediate_size: words[31] as u32,
+            max_storage_buffers_in_vertex_stage: words[32] as u32,
+            max_storage_buffers_in_fragment_stage: words[33] as u32,
+            max_storage_textures_in_vertex_stage: words[34] as u32,
+            max_storage_textures_in_fragment_stage: words[35] as u32,
         })
     }
 }

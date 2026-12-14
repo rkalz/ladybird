@@ -391,12 +391,13 @@ impl GPUBuffer {
         opt_size: Option<u64>,
     ) -> WebIdlResult<Gc<ArrayBuffer>> {
         let vm = cx.vm();
-        let (mode, map_offset, map_size) = {
+        let (mode, map_offset, map_size, mapped_at_creation) = {
             let state = self.state.borrow();
             let ClientBufferState::Mapped {
                 mode,
                 offset: map_offset,
                 size: map_size,
+                mapped_at_creation,
                 views,
                 ..
             } = &*state
@@ -446,15 +447,15 @@ impl GPUBuffer {
                 }
             }
 
-            (*mode, *map_offset, range_size)
+            (*mode, *map_offset, range_size, *mapped_at_creation)
         };
-        let _ = map_offset;
+        let _ = (map_offset, mode);
 
         let range_len = usize::try_from(map_size)
             .map_err(|_| Exception::range_error("GPUBuffer.getMappedRange() size exceeds host usize"))?;
 
         let data_block = create_byte_data_block(vm, range_len, None)?;
-        if mode == map_mode::READ && range_len > 0 {
+        if !mapped_at_creation && range_len > 0 {
             // SAFETY: `data_block` was freshly allocated with `range_len` zeroed bytes and has no JS views yet.
             let dst = unsafe { ak::slice_from_raw_parts_mut(data_block.data_at(0), range_len) };
             if let Some(client) = self.device.live_client() {

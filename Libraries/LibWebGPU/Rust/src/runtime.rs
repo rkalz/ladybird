@@ -364,6 +364,11 @@ fn wgpu_limits_to_wire(l: &wgpu::Limits) -> WebGpuLimits {
         max_compute_workgroup_size_y: l.max_compute_workgroup_size_y,
         max_compute_workgroup_size_z: l.max_compute_workgroup_size_z,
         max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dimension,
+        max_immediate_size: l.max_push_constant_size,
+        max_storage_buffers_in_vertex_stage: l.max_storage_buffers_per_shader_stage,
+        max_storage_buffers_in_fragment_stage: l.max_storage_buffers_per_shader_stage,
+        max_storage_textures_in_vertex_stage: l.max_storage_textures_per_shader_stage,
+        max_storage_textures_in_fragment_stage: l.max_storage_textures_per_shader_stage,
     }
 }
 
@@ -1113,7 +1118,7 @@ impl WebGpuRuntime {
         let created = run_scoped_wgpu_op(&wgpu_dev, || {
             let buf = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
                 label: (!label.is_empty()).then_some(label),
-                size,
+                size: size.max(4),
                 usage: wgpu_usage,
                 mapped_at_creation,
             });
@@ -1379,6 +1384,31 @@ impl WebGpuRuntime {
             }
         };
 
+        if size == 0 {
+            {
+                let mut guard = self.inner.lock().unwrap();
+                guard.quotas.finish_in_flight_op(client_id, dev_id);
+                if map_gen_arc.load(Ordering::SeqCst) != expected_gen {
+                    return;
+                }
+                if let Some(BufferRecord::Valid(vb)) = guard
+                    .clients
+                    .get_mut(&client_id)
+                    .and_then(|c| c.buffers.get_mut(&buffer_id))
+                {
+                    vb.map_state = ServerBufferMapState::Mapped { mode, offset, size: 0 };
+                }
+            }
+            self.emit_single(Some(RuntimeEvent::MapAsyncComplete {
+                client_id,
+                request_id,
+                buffer_id,
+                status: MapAsyncStatus::Success,
+                error_message: String::new(),
+            }));
+            return;
+        }
+
         let inner_cb = Arc::clone(&self.inner);
         let wgpu_buf_for_cb = wgpu_buf.clone();
         let completed_inline = Arc::new(AtomicBool::new(false));
@@ -1405,7 +1435,7 @@ impl WebGpuRuntime {
                     {
                         if map_res.is_ok() {
                             vb.map_state = ServerBufferMapState::Mapped { mode, offset, size };
-                            should_copy_read = mode == map_mode::READ && size > 0;
+                            should_copy_read = size > 0;
                         } else {
                             vb.map_state = ServerBufferMapState::Unmapped;
                         }
@@ -1522,14 +1552,17 @@ impl WebGpuRuntime {
                 ServerBufferMapState::Mapped { mode, offset, size } => {
                     vb.map_generation.fetch_add(1, Ordering::SeqCst);
                     vb.map_state = ServerBufferMapState::Unmapped;
+                    let was_mapped_at_creation = vb.mapped_at_creation_pending_unmap;
                     vb.mapped_at_creation_pending_unmap = false;
-                    wgpu_to_unmap = Some(PendingUnmap {
-                        buffer: vb.buffer.clone(),
-                        mode,
-                        map_offset: offset,
-                        map_size: size,
-                        slab: slab_arc,
-                    });
+                    if size > 0 || was_mapped_at_creation {
+                        wgpu_to_unmap = Some(PendingUnmap {
+                            buffer: vb.buffer.clone(),
+                            mode,
+                            map_offset: offset,
+                            map_size: size,
+                            slab: slab_arc,
+                        });
+                    }
                 }
             }
         }
@@ -3169,13 +3202,18 @@ impl WebGpuRuntime {
                     let Some(BufferRecord::Valid(dst_vb)) = client.buffers.get(dst) else {
                         unreachable!()
                     };
-                    encoder.copy_buffer_to_buffer(&src_vb.buffer, *src_offset, &dst_vb.buffer, *dst_offset, *size);
+                    if *size > 0 {
+                        encoder.copy_buffer_to_buffer(&src_vb.buffer, *src_offset, &dst_vb.buffer, *dst_offset, *size);
+                    }
                 }
                 EncodedGpuCmd::ClearBuffer { buffer, offset, size } => {
                     let Some(BufferRecord::Valid(vb)) = client.buffers.get(buffer) else {
                         unreachable!()
                     };
-                    encoder.clear_buffer(&vb.buffer, *offset, *size);
+                    let eff_size = size.unwrap_or_else(|| vb.size.saturating_sub(*offset));
+                    if eff_size > 0 {
+                        encoder.clear_buffer(&vb.buffer, *offset, Some(eff_size));
+                    }
                 }
                 EncodedGpuCmd::ResolveQuerySet {
                     query_set,

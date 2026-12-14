@@ -159,4 +159,24 @@ impl GPUSupportedLimits {
     pub(crate) fn max_compute_workgroups_per_dimension(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.limits.max_compute_workgroups_per_dimension)
     }
+
+    pub(crate) fn max_immediate_size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+        Ok(self.limits.max_immediate_size)
+    }
+
+    pub(crate) fn max_storage_buffers_in_vertex_stage(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+        Ok(self.limits.max_storage_buffers_in_vertex_stage)
+    }
+
+    pub(crate) fn max_storage_buffers_in_fragment_stage(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+        Ok(self.limits.max_storage_buffers_in_fragment_stage)
+    }
+
+    pub(crate) fn max_storage_textures_in_vertex_stage(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+        Ok(self.limits.max_storage_textures_in_vertex_stage)
+    }
+
+    pub(crate) fn max_storage_textures_in_fragment_stage(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+        Ok(self.limits.max_storage_textures_in_fragment_stage)
+    }
 }

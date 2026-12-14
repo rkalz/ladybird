@@ -79,6 +79,9 @@ impl GPUQueue {
             if cmd_buf.device() != dev && validation_error.is_none() {
                 validation_error = Some("GPUQueue.submit() command buffer belongs to another GPUDevice".to_owned());
             }
+            if cmd_buf.is_invalid() && validation_error.is_none() {
+                validation_error = Some("GPUQueue.submit() command buffer is invalid".to_owned());
+            }
             for buf in cmd_buf.referenced_buffers() {
                 if !buf.is_unmapped_for_submission() && validation_error.is_none() {
                     validation_error = Some(

@@ -22,7 +22,7 @@ use libwebgpu_wire::{
     DeviceLostReason, EncodedCommandBuffer, ErrorFilter, GpuErrorKind, GpuErrorPayload, MapAsyncStatus,
     MemoryQuotaConfig, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId, QueuedWriteOp,
     ShaderModuleId, SlabId, SubmitBatch, WebGpuLimits, encode_bind_group_entries, encode_bind_group_layout_entries,
-    encode_compute_pipeline_desc, encode_submit_batch, map_mode,
+    encode_compute_pipeline_desc, encode_submit_batch,
 };
 
 use crate::connection::{ServerConnection, ServerDispatcherSlot, notify_released_server, request_transport};
@@ -393,6 +393,7 @@ impl WebGpuClient {
     }
 
     pub fn destroy_device(&self, device_id: DeviceId) {
+        self.flush_all_pending_writes();
         let queue_id = self.devices.borrow().get(&device_id).map(|d| d.queue_id);
         if let Some(qid) = queue_id {
             self.pending_queue_writes.borrow_mut().remove(&qid);
@@ -518,6 +519,14 @@ impl WebGpuClient {
         Ok(())
     }
 
+    /// Flush any queued `writeBuffer` operations on all queues so pending writes execute before buffer/device destroy.
+    pub fn flush_all_pending_writes(&self) {
+        let queue_ids: Vec<QueueId> = self.pending_queue_writes.borrow().keys().copied().collect();
+        for qid in queue_ids {
+            self.flush_pending_writes(qid);
+        }
+    }
+
     /// Flush any queued `writeBuffer` operations on `queue_id` without command buffers.
     pub fn flush_pending_writes(&self, queue_id: QueueId) {
         let writes = self
@@ -604,7 +613,7 @@ impl WebGpuClient {
         // Ensure any queued writeBuffer calls before mapAsync are flushed on the timeline first.
         self.flush_pending_writes(queue_id);
 
-        let (has_slab, slab_id, slab_offset) = if mode == map_mode::READ && size > 0 {
+        let (has_slab, slab_id, slab_offset) = if size > 0 {
             match self.slabs.borrow_mut().ensure_readback_slot(
                 device_id,
                 buffer_id,
@@ -714,6 +723,7 @@ impl WebGpuClient {
     }
 
     pub fn destroy_buffer(&self, buffer_id: BufferId) {
+        self.flush_all_pending_writes();
         self.cancel_pending_map_callbacks_for_buffer(buffer_id);
         self.slabs
             .borrow_mut()

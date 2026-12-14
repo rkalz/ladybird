@@ -421,12 +421,18 @@ impl GPUCommandEncoder {
             }
         };
 
+        let is_invalid = encoded.encoder_validation_error.is_some();
+        if let Some(ref err_msg) = encoded.encoder_validation_error {
+            self.device.record_client_validation_error(vm, err_msg);
+        }
+
         let refs = self.referenced_buffers.borrow().clone();
         Ok(GPUCommandBuffer::create(
             vm,
             self.device,
             encoded,
             refs,
+            is_invalid,
             &descriptor.parent.label,
         ))
     }
