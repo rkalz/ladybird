@@ -409,6 +409,7 @@ set(SOURCES
     MediaClient/RemoteLiveSource.cpp
     MediaClient/RemoteMediaStream.cpp
     MediaClient/RemotePlaybackManager.cpp
+    WebGPUClient/Client.cpp
     MediaClient/StreamFormatTracker.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
@@ -772,6 +773,13 @@ sync_rust_crate_ffi_headers(
     FFI_HEADERS MediaClient/RustFFI.h
 )
 add_dependencies(LibWeb libmediaclient_rust-ffi-headers)
+sync_rust_crate_ffi_headers(
+    CRATE_NAME libwebgpu_client
+    PRODUCED_BY libweb_bindings_rust
+    FFI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
+    FFI_HEADERS WebGPUClient/RustFFI.h
+)
+add_dependencies(LibWeb libwebgpu_client-ffi-headers)
 target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(libweb_bindings_rust INTERFACE $<LINK_ONLY:harfbuzz>)

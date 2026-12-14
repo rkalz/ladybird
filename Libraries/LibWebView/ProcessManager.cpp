@@ -37,6 +37,8 @@ Optional<ProcessType> process_type_from_name(StringView name)
         return ProcessType::CameraServer;
     if (name == "ladybird-video"sv)
         return ProcessType::VideoDecoderServer;
+    if (name == "ladybird-webgpu"sv)
+        return ProcessType::WebGPUServer;
     if (name == "ladybird-webrtc"sv)
         return ProcessType::WebRTCClient;
 
@@ -70,6 +72,8 @@ StringView process_name_from_type(ProcessType type)
         return "ladybird-camera"sv;
     case ProcessType::VideoDecoderServer:
         return "ladybird-video"sv;
+    case ProcessType::WebGPUServer:
+        return "ladybird-webgpu"sv;
     case ProcessType::WebRTCClient:
         return "ladybird-webrtc"sv;
     }

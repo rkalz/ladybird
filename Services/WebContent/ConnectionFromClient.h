@@ -85,6 +85,7 @@ public:
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_camera_server_transport();
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_webrtc_client_transport();
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_image_decoder_transport();
+    ErrorOr<IPC::TransportHandle> request_webgpu_server_transport_handle();
 
     // Null outside test mode: the UI process connects the test endpoint only when it runs tests.
     TestConnection* test_connection();

@@ -1,0 +1,6 @@
+#include <LibIPC/TransportHandle.h>
+
+endpoint WebGPUServerControl
+{
+    connect_new_client(IPC::TransportHandle handle) =|
+}

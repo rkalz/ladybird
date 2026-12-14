@@ -86,6 +86,8 @@ public:
     virtual void request_media_server_connection() override;
     virtual Messages::WebWorkerClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
     virtual void did_release_image_decoder() override;
+    virtual Messages::WebWorkerClient::RequestWebgpuServerConnectionResponse request_webgpu_server_connection() override;
+    virtual void did_release_webgpu_server() override;
     virtual Messages::WebWorkerClient::RequestCompositorConnectionResponse request_compositor_connection() override;
     virtual void did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage) override;
     virtual void register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) override;
@@ -134,6 +136,7 @@ private:
     u64 m_host_child_id { 0 };
     WeakPtr<WebContentClient> m_host;
     Optional<u64> m_image_decoder_client_generation;
+    Optional<u64> m_webgpu_server_client_generation;
     Web::HTML::WorkerAgentId m_agent_id { 0 };
     Web::HTML::AgentType m_agent_type;
     Vector<URL::Origin> m_permission_origins;

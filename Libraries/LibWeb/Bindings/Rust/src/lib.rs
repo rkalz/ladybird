@@ -20,6 +20,9 @@
 #[cfg(feature = "allocator")]
 extern crate ladybird_allocator;
 
+#[cfg(not(test))]
+extern crate libwebgpu_client;
+
 #[path = "../../../../RustDemangle.rs"]
 mod rust_demangle;
 

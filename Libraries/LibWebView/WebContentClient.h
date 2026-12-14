@@ -159,6 +159,7 @@ public:
 
     // Connects a client to the ImageDecoder of this process, for its main thread or for a worker on a thread of it.
     Optional<IPC::TransportHandle> connect_new_image_decoder_client(Optional<u64>& client_generation);
+    Optional<IPC::TransportHandle> connect_new_webgpu_server_client(Optional<u64>& client_generation);
 
     // A process that has hosted local file content may read local files. Site isolation gives such content processes
     // of its own, which host nothing else.
@@ -311,6 +312,8 @@ private:
     virtual Messages::WebContentClient::RequestWebrtcClientConnectionResponse request_webrtc_client_connection() override;
     virtual Messages::WebContentClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
     virtual void did_release_image_decoder() override;
+    virtual Messages::WebContentClient::RequestWebgpuServerConnectionResponse request_webgpu_server_connection() override;
+    virtual void did_release_webgpu_server() override;
     virtual void request_video_presentation_channel() override;
     virtual void gamepad_play_effect(Web::Gamepad::GamepadHandle handle, Web::Gamepad::GamepadEffect effect) override;
     virtual void gamepad_stop_effects(Web::Gamepad::GamepadHandle handle) override;
@@ -334,6 +337,7 @@ private:
     // The site of the documents this process hosts, if it has only hosted those of one.
     Optional<Utf16String> m_site_of_hosted_documents;
     Optional<u64> m_image_decoder_client_generation;
+    Optional<u64> m_webgpu_server_client_generation;
     bool m_has_hosted_documents_of_several_sites { false };
     bool m_has_hosted_local_file_content { false };
     Optional<String> m_hosted_web_ui;

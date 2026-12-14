@@ -37,6 +37,8 @@ endpoint WebWorkerClient {
     request_image_decoder_connection() => (Optional<IPC::TransportHandle> handle)
     request_compositor_connection() => (Optional<IPC::TransportHandle> handle, u64 compositor_generation)
     did_release_image_decoder() =|
+    request_webgpu_server_connection() => (Optional<IPC::TransportHandle> handle)
+    did_release_webgpu_server() =|
     did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message) =|
     register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) =|
     connect_to_indexed_db(Web::HTML::EnvironmentId environment_id) => (Optional<u64> client_id)

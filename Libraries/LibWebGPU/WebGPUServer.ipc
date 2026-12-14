@@ -1,0 +1,38 @@
+#include <AK/ByteBuffer.h>
+#include <LibCore/AnonymousBuffer.h>
+
+endpoint WebGPUServer
+{
+    request_adapter(u64 request_id, u64 adapter_id, u8 power_preference, bool force_fallback) =|
+    request_device(u64 request_id, u64 adapter_id, u64 device_id, u64 queue_id, String label, Vector<String> required_features, Vector<String> required_limit_names, Vector<u64> required_limit_values) =|
+    destroy_device(u64 device_id) =|
+    force_lose_device_for_testing(u64 device_id, String message) =|
+    set_client_quota(u64 max_device_bytes, u64 max_client_gpu_bytes, u64 max_client_slab_bytes, u32 max_in_flight_ops) =|
+
+    register_shared_slab(u64 slab_id, Core::AnonymousBuffer buffer, bool writable_on_server) =|
+    unregister_shared_slab(u64 slab_id) =|
+
+    push_error_scope(u64 device_id, u8 filter) =|
+    pop_error_scope(u64 request_id, u64 device_id) =|
+
+    create_buffer(u64 device_id, u64 buffer_id, String label, u64 size, u32 usage, bool mapped_at_creation) =|
+    map_buffer_async(u64 request_id, u64 buffer_id, u32 mode, u64 offset, u64 size, bool has_slab, u64 slab_id, u64 slab_offset) =|
+    unmap_buffer(u64 buffer_id, bool has_slab_flush, u64 slab_id, u64 slab_offset, u64 buf_offset, u64 size, ByteBuffer inline_flush) =|
+    destroy_buffer(u64 buffer_id) =|
+
+    create_shader_module(u64 device_id, u64 shader_module_id, String label, String code) =|
+    get_compilation_info(u64 request_id, u64 shader_module_id) =|
+
+    create_bind_group_layout(u64 device_id, u64 layout_id, String label, ByteBuffer encoded_entries) =|
+    create_pipeline_layout(u64 device_id, u64 pipeline_layout_id, String label, Vector<u64> bind_group_layouts) =|
+    create_compute_pipeline(u64 device_id, u64 pipeline_id, ByteBuffer encoded_desc) =|
+    create_compute_pipeline_async(u64 request_id, u64 device_id, u64 pipeline_id, ByteBuffer encoded_desc) =|
+    get_compute_pipeline_bind_group_layout(u64 pipeline_id, u32 group_index, u64 out_layout_id) =|
+    create_bind_group(u64 device_id, u64 bind_group_id, String label, u64 layout_id, ByteBuffer encoded_entries) =|
+
+    create_query_set(u64 device_id, u64 query_set_id, String label, u8 kind, u32 count) =|
+    destroy_query_set(u64 query_set_id) =|
+
+    submit_batch(u64 queue_id, ByteBuffer encoded_batch) =|
+    on_submitted_work_done(u64 request_id, u64 queue_id) =|
+}

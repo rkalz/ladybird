@@ -6,21 +6,12 @@
 
 //! Pure-Rust WebGPU runtime (`wgpu` + `naga`) for Ladybird's sandboxed `WebGPUServer`.
 
-#[cfg(feature = "allocator")]
-extern crate ladybird_allocator;
+#![forbid(unsafe_code)]
 
-#[path = "../../../RustDemangle.rs"]
-mod rust_demangle;
-
-#[path = "../../../RustPanic.rs"]
-mod rust_panic;
-
-pub mod ffi;
 pub mod quotas;
 pub mod runtime;
 pub mod shader_validation;
 
-pub use ffi::*;
 pub use quotas::*;
 pub use runtime::*;
 pub use shader_validation::*;
@@ -38,7 +29,6 @@ mod tests {
         PowerPreference, QueueId, QueuedWriteOp, ShaderModuleId, SlabId, SubmitBatch, buffer_usage, map_mode,
     };
 
-    use crate::ffi::catch_panic_or;
     use crate::runtime::{RuntimeEvent, WebGpuRuntime};
     use crate::shader_validation::{utf8_span_to_utf16_location, validate_wgsl_shader};
 
@@ -68,14 +58,6 @@ mod tests {
                 guard = next;
             }
         }
-    }
-
-    #[test]
-    fn panic_guard_contains_panics_across_ffi_boundary() {
-        let caught = catch_panic_or("unit_test", 42u32, || -> u32 {
-            panic!("deliberate test panic inside WebGPU FFI guard");
-        });
-        assert_eq!(caught, 42);
     }
 
     #[test]

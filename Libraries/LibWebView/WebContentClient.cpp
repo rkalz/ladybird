@@ -58,6 +58,7 @@
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentTestClient.h>
+#include <LibWebView/WebGPUServerManager.h>
 #include <LibWebView/WebDriverBiDi.h>
 #include <LibWebView/WebUI.h>
 #include <LibWebView/WorkerAgentManager.h>
@@ -2148,6 +2149,7 @@ void WebContentClient::did_host_document_of_site(Utf16String site)
         // Only the processes of one site may share a decoder, so this one asks for its own when it next needs one.
         if (ImageDecoderManager::the().remove_client_from_decoder_of_site(child_id()))
             async_disconnect_from_image_decoder();
+        (void)WebGPUServerManager::the().remove_client_from_server_of_site(child_id());
         return;
     }
     m_site_of_hosted_documents = move(site);
@@ -2167,6 +2169,22 @@ void WebContentClient::did_release_image_decoder()
 {
     if (auto generation = exchange(m_image_decoder_client_generation, {}); generation.has_value())
         ImageDecoderManager::the().process_did_release_decoder(child_id(), *generation);
+}
+
+Optional<IPC::TransportHandle> WebContentClient::connect_new_webgpu_server_client(Optional<u64>& client_generation)
+{
+    return WebGPUServerManager::the().connect_requesting_process(child_id(), m_session, m_site_of_hosted_documents, client_generation);
+}
+
+Messages::WebContentClient::RequestWebgpuServerConnectionResponse WebContentClient::request_webgpu_server_connection()
+{
+    return connect_new_webgpu_server_client(m_webgpu_server_client_generation);
+}
+
+void WebContentClient::did_release_webgpu_server()
+{
+    if (auto generation = exchange(m_webgpu_server_client_generation, {}); generation.has_value())
+        WebGPUServerManager::the().process_did_release_server(child_id(), *generation);
 }
 
 Vector<u64> WebContentClient::performance_owners() const

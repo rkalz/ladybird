@@ -135,6 +135,8 @@ set(SOURCES
     WebDriverBiDiNetwork.cpp
     WebDriverBiDiNetworkEvents.cpp
     WebDriverBrowserConnection.cpp
+    WebGPUServerControlClient.cpp
+    WebGPUServerManager.cpp
     WebUI.cpp
     WebUI/AboutUI.cpp
     WebUI/ApplicationWebUI.cpp
@@ -185,6 +187,8 @@ compile_ipc(UIProcessServer.ipc UIProcessServerEndpoint.h)
 compile_ipc(UIProcessClient.ipc UIProcessClientEndpoint.h)
 compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControl.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h)
 compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControlClient.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h)
+compile_ipc(../../Services/WebGPUServer/WebGPUServerControl.ipc ../../Services/WebGPUServer/WebGPUServerControlEndpoint.h)
+compile_ipc(../../Services/WebGPUServer/WebGPUServerControlClient.ipc ../../Services/WebGPUServer/WebGPUServerControlClientEndpoint.h)
 
 set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
@@ -198,6 +202,8 @@ set(GENERATED_SOURCES
     ../../Services/RequestServer/RequestServerEndpoint.h
     ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h
     ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h
+    ../../Services/WebGPUServer/WebGPUServerControlClientEndpoint.h
+    ../../Services/WebGPUServer/WebGPUServerControlEndpoint.h
     UIProcessClientEndpoint.h
     UIProcessServerEndpoint.h
 )

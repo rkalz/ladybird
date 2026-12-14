@@ -705,6 +705,14 @@ ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_image_decod
     return response->take_handle()->create_transport();
 }
 
+ErrorOr<IPC::TransportHandle> ConnectionFromClient::request_webgpu_server_transport_handle()
+{
+    auto response = send_sync_but_allow_failure<Messages::WebContentClient::RequestWebgpuServerConnection>();
+    if (!response || !response->handle().has_value())
+        return Error::from_string_literal("The Browser did not connect a WebGPUServer");
+    return response->take_handle().release_value();
+}
+
 TestConnection* ConnectionFromClient::test_connection()
 {
     if (m_test_connection)
