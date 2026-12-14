@@ -2000,7 +2000,10 @@ impl WebGpuRuntime {
         desc: &ComputePipelineDesc,
         is_async: bool,
     ) -> Result<(), CreatePipelineFailure> {
-        let prep = {
+        let prep: Result<
+            (wgpu::Device, Option<wgpu::PipelineLayout>, wgpu::ShaderModule, String),
+            CreatePipelineFailure,
+        > = {
             let guard = self.inner.lock().unwrap();
             let Some(client) = guard.clients.get(&client_id) else {
                 return Err(CreatePipelineFailure::Internal("Unknown client".to_owned()));
@@ -2017,87 +2020,60 @@ impl WebGpuRuntime {
             let limits = dev.limits;
 
             let explicit_layout = match desc.layout {
-                PipelineLayoutChoice::Auto => None,
+                PipelineLayoutChoice::Auto => Ok(None),
                 PipelineLayoutChoice::Explicit(pl_id) => match client.pipeline_layouts.get(&pl_id) {
                     Some(PipelineLayoutRecord::Valid {
                         device_id: pl_dev,
                         layout,
-                    }) if *pl_dev == device_id => Some(layout.clone()),
-                    Some(PipelineLayoutRecord::Invalid { reason, .. }) => {
-                        return self.fail_compute_pipeline(
-                            client_id,
-                            device_id,
-                            pipeline_id,
-                            &desc.auto_bind_group_layout_ids,
-                            CreatePipelineFailure::Validation(format!(
-                                "ComputePipeline references invalid PipelineLayout: {reason}"
-                            )),
-                            is_async,
-                        );
-                    }
-                    _ => {
-                        return self.fail_compute_pipeline(
-                            client_id,
-                            device_id,
-                            pipeline_id,
-                            &desc.auto_bind_group_layout_ids,
-                            CreatePipelineFailure::Validation(
-                                "ComputePipeline references unknown or cross-device PipelineLayout".to_owned(),
-                            ),
-                            is_async,
-                        );
-                    }
+                    }) if *pl_dev == device_id => Ok(Some(layout.clone())),
+                    Some(PipelineLayoutRecord::Invalid { reason, .. }) => Err(CreatePipelineFailure::Validation(
+                        format!("ComputePipeline references invalid PipelineLayout: {reason}"),
+                    )),
+                    _ => Err(CreatePipelineFailure::Validation(
+                        "ComputePipeline references unknown or cross-device PipelineLayout".to_owned(),
+                    )),
                 },
             };
 
-            let (wgpu_sm, validated_sm) = match client.shader_modules.get(&desc.module) {
-                Some(ShaderModuleRecord::Valid(v)) if v.device_id == device_id => {
-                    (v.module.clone(), v.validated.clone())
-                }
-                Some(ShaderModuleRecord::Invalid { reason, .. }) => {
-                    return self.fail_compute_pipeline(
-                        client_id,
-                        device_id,
-                        pipeline_id,
-                        &desc.auto_bind_group_layout_ids,
-                        CreatePipelineFailure::Validation(format!(
-                            "ComputePipeline references invalid ShaderModule: {reason}"
-                        )),
-                        is_async,
-                    );
-                }
-                _ => {
-                    return self.fail_compute_pipeline(
-                        client_id,
-                        device_id,
-                        pipeline_id,
-                        &desc.auto_bind_group_layout_ids,
-                        CreatePipelineFailure::Validation(
-                            "ComputePipeline references unknown or cross-device ShaderModule".to_owned(),
-                        ),
-                        is_async,
-                    );
-                }
+            let shader = match explicit_layout {
+                Ok(explicit_layout) => match client.shader_modules.get(&desc.module) {
+                    Some(ShaderModuleRecord::Valid(v)) if v.device_id == device_id => {
+                        Ok((explicit_layout, v.module.clone(), v.validated.clone()))
+                    }
+                    Some(ShaderModuleRecord::Invalid { reason, .. }) => Err(CreatePipelineFailure::Validation(
+                        format!("ComputePipeline references invalid ShaderModule: {reason}"),
+                    )),
+                    _ => Err(CreatePipelineFailure::Validation(
+                        "ComputePipeline references unknown or cross-device ShaderModule".to_owned(),
+                    )),
+                },
+                Err(e) => Err(e),
             };
 
-            let ep_name = match validate_compute_entry_point(&validated_sm, desc.entry_point.as_deref(), &limits) {
-                Ok(ep) => ep.name.clone(),
-                Err(msg) => {
-                    return self.fail_compute_pipeline(
-                        client_id,
-                        device_id,
-                        pipeline_id,
-                        &desc.auto_bind_group_layout_ids,
-                        CreatePipelineFailure::Validation(msg),
-                        is_async,
-                    );
+            match shader {
+                Ok((explicit_layout, wgpu_sm, validated_sm)) => {
+                    match validate_compute_entry_point(&validated_sm, desc.entry_point.as_deref(), &limits) {
+                        Ok(ep) => Ok((wgpu_dev, explicit_layout, wgpu_sm, ep.name.clone())),
+                        Err(msg) => Err(CreatePipelineFailure::Validation(msg)),
+                    }
                 }
-            };
-
-            (wgpu_dev, explicit_layout, wgpu_sm, ep_name)
+                Err(e) => Err(e),
+            }
         };
 
-        let (wgpu_dev, explicit_layout, wgpu_sm, ep_name) = prep;
+        let (wgpu_dev, explicit_layout, wgpu_sm, ep_name) = match prep {
+            Ok(ok) => ok,
+            Err(failure) => {
+                return self.fail_compute_pipeline(
+                    client_id,
+                    device_id,
+                    pipeline_id,
+                    &desc.auto_bind_group_layout_ids,
+                    failure,
+                    is_async,
+                );
+            }
+        };
         let const_refs: Vec<(&str, f64)> = desc.constants.iter().map(|(k, v)| (k.as_str(), *v)).collect();
 
         let created = run_scoped_wgpu_op(&wgpu_dev, || {

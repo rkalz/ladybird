@@ -23,6 +23,7 @@ if (APPLE)
         TestSeatbelt.cpp
         ${LADYBIRD_SOURCE_DIR}/Services/Compositor/SandboxMacOS.cpp
         ${LADYBIRD_SOURCE_DIR}/Services/RendererSandboxMacOS.cpp
+        ${LADYBIRD_SOURCE_DIR}/Services/WebGPUServer/SandboxMacOS.cpp
     )
     target_link_libraries(TestLibSandbox PRIVATE LibWebView
         "-framework CoreFoundation" "-framework CoreServices" "-framework IOKit"

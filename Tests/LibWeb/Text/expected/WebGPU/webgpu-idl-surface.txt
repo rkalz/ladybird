@@ -1,0 +1,36 @@
+navigator.gpu instanceof GPU: true
+wgslLanguageFeatures instanceof WGSLLanguageFeatures: true
+GPUBufferUsage.MAP_READ: 0x1
+GPUBufferUsage.MAP_WRITE: 0x2
+GPUBufferUsage.COPY_SRC: 0x4
+GPUBufferUsage.COPY_DST: 0x8
+GPUBufferUsage.INDEX: 0x10
+GPUBufferUsage.VERTEX: 0x20
+GPUBufferUsage.UNIFORM: 0x40
+GPUBufferUsage.STORAGE: 0x80
+GPUBufferUsage.INDIRECT: 0x100
+GPUBufferUsage.QUERY_RESOLVE: 0x200
+GPUMapMode.READ: 0x1
+GPUMapMode.WRITE: 0x2
+GPUShaderStage.VERTEX: 0x1
+GPUShaderStage.FRAGMENT: 0x2
+GPUShaderStage.COMPUTE: 0x4
+GPUTextureUsage.COPY_SRC: 0x1
+GPUTextureUsage.COPY_DST: 0x2
+GPUTextureUsage.TEXTURE_BINDING: 0x4
+GPUTextureUsage.STORAGE_BINDING: 0x8
+GPUTextureUsage.RENDER_ATTACHMENT: 0x10
+GPUColorWrite.RED: 0x1
+GPUColorWrite.GREEN: 0x2
+GPUColorWrite.BLUE: 0x4
+GPUColorWrite.ALPHA: 0x8
+GPUColorWrite.ALL: 0xf
+GPUValidationError instanceof GPUError: true
+GPUOutOfMemoryError instanceof GPUError: true
+GPUInternalError instanceof GPUError: true
+GPUPipelineError instanceof DOMException: true
+GPUPipelineError.reason: validation
+GPUUncapturedErrorEvent instanceof Event: true
+GPUUncapturedErrorEvent.error === vErr: true
+Worker navigator.gpu instanceof GPU: true
+Worker GPUMapMode: true

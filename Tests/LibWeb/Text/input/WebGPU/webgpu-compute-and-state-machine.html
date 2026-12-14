@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        try {
+            const adapter = await navigator.gpu.requestAdapter();
+            if (!adapter) {
+                println("FAIL: requestAdapter returned null");
+                return;
+            }
+            const device = await adapter.requestDevice();
+
+            // 1. Compute kernel + shared-memory readback
+            const shader = device.createShaderModule({
+                code: `
+                    @group(0) @binding(0) var<storage, read_write> data: array<u32>;
+                    @compute @workgroup_size(4)
+                    fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                        data[gid.x] = gid.x * 3u + 7u;
+                    }
+                `
+            });
+            const pipeline = device.createComputePipeline({
+                layout: "auto",
+                compute: { module: shader, entryPoint: "main" }
+            });
+            const gpuBuf = device.createBuffer({
+                size: 16,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+            });
+            const readBuf = device.createBuffer({
+                size: 16,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+            });
+            const bg = device.createBindGroup({
+                layout: pipeline.getBindGroupLayout(0),
+                entries: [{ binding: 0, resource: { buffer: gpuBuf } }]
+            });
+            const enc = device.createCommandEncoder();
+            const pass = enc.beginComputePass();
+            pass.setPipeline(pipeline);
+            pass.setBindGroup(0, bg);
+            pass.dispatchWorkgroups(1);
+            pass.end();
+            enc.copyBufferToBuffer(gpuBuf, 0, readBuf, 0, 16);
+            device.queue.submit([enc.finish()]);
+            await readBuf.mapAsync(GPUMapMode.READ);
+            println(`compute output: ${Array.from(new Uint32Array(readBuf.getMappedRange())).join(",")}`);
+            readBuf.unmap();
+            gpuBuf.destroy();
+            readBuf.destroy();
+
+            // 2. GPUBuffer mapping/unmap/destroy AbortError races & ArrayBuffer detachment
+            const raceBuf = device.createBuffer({
+                size: 64,
+                usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+            });
+            const unmapRace = raceBuf.mapAsync(GPUMapMode.READ).then(() => "unexpected", e => e.name);
+            raceBuf.unmap();
+            println(`mapAsync+unmap: ${await unmapRace}`);
+
+            const destroyRace = raceBuf.mapAsync(GPUMapMode.READ).then(() => "unexpected", e => e.name);
+            raceBuf.destroy();
+            println(`mapAsync+destroy: ${await destroyRace}`);
+
+            const mappedBuf = device.createBuffer({
+                size: 64,
+                usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+                mappedAtCreation: true
+            });
+            const ab = mappedBuf.getMappedRange(0, 32);
+            let overlapErr = "none";
+            try {
+                mappedBuf.getMappedRange(16, 16);
+            } catch (e) {
+                overlapErr = e.name;
+            }
+            println(`overlap getMappedRange: ${overlapErr}`);
+            mappedBuf.unmap();
+            println(`detached byteLength: ${ab.byteLength}`);
+            mappedBuf.destroy();
+
+            // 3. Nested error scopes + GPUPipelineError + uncapturederror
+            let emptyPopErr = "none";
+            try {
+                await device.popErrorScope();
+            } catch (e) {
+                emptyPopErr = e.name;
+            }
+            println(`empty popErrorScope: ${emptyPopErr}`);
+
+            device.pushErrorScope("out-of-memory");
+            device.pushErrorScope("validation");
+            const badShader = device.createShaderModule({ code: "fn broken( { return; }" });
+            const compInfo = await badShader.getCompilationInfo();
+            println(`bad shader error message present: ${compInfo.messages.some(m => m.type === "error" && m.lineNum >= 1)}`);
+            const valErr = await device.popErrorScope();
+            println(`inner scope validation: ${valErr instanceof GPUValidationError}`);
+
+            const tooBig = Math.min(Number.MAX_SAFE_INTEGER, device.limits.maxBufferSize + 4096);
+            const oomBuf = device.createBuffer({ size: tooBig, usage: GPUBufferUsage.STORAGE });
+            const oomErr = await device.popErrorScope();
+            oomBuf.destroy();
+            println(`outer scope oom: ${oomErr instanceof GPUOutOfMemoryError}`);
+
+            let pipeErrReason = "none";
+            try {
+                await device.createComputePipelineAsync({
+                    layout: "auto",
+                    compute: { module: badShader, entryPoint: "broken" }
+                });
+            } catch (e) {
+                pipeErrReason = `${e instanceof GPUPipelineError}:${e.reason}`;
+            }
+            println(`createComputePipelineAsync error: ${pipeErrReason}`);
+
+            const uncapturedPromise = new Promise(resolve => {
+                device.addEventListener("uncapturederror", ev => resolve(ev), { once: true });
+            });
+            const invalidBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.STORAGE });
+            const uncapturedEv = await uncapturedPromise;
+            invalidBuf.destroy();
+            println(`uncapturederror: ${uncapturedEv instanceof GPUUncapturedErrorEvent}:${uncapturedEv.error instanceof GPUValidationError}`);
+
+            // 4. Dedicated Worker WebGPU compute
+            const workerCode = `
+                self.onmessage = async () => {
+                    try {
+                        const adapter = await navigator.gpu.requestAdapter();
+                        const dev = await adapter.requestDevice();
+                        const mod = dev.createShaderModule({
+                            code: "@group(0) @binding(0) var<storage, read_write> b: array<u32>; @compute @workgroup_size(2) fn main(@builtin(global_invocation_id) id: vec3<u32>) { b[id.x] = id.x + 100u; }"
+                        });
+                        const pipe = dev.createComputePipeline({ layout: "auto", compute: { module: mod, entryPoint: "main" } });
+                        const s = dev.createBuffer({ size: 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+                        const r = dev.createBuffer({ size: 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+                        const bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: s } }] });
+                        const enc = dev.createCommandEncoder();
+                        const p = enc.beginComputePass();
+                        p.setPipeline(pipe);
+                        p.setBindGroup(0, bg);
+                        p.dispatchWorkgroups(1);
+                        p.end();
+                        enc.copyBufferToBuffer(s, 0, r, 0, 8);
+                        dev.queue.submit([enc.finish()]);
+                        await r.mapAsync(GPUMapMode.READ);
+                        const arr = Array.from(new Uint32Array(r.getMappedRange()));
+                        r.unmap();
+                        s.destroy(); r.destroy(); dev.destroy();
+                        self.postMessage(arr.join(","));
+                    } catch (err) {
+                        self.postMessage("ERR:" + err);
+                    }
+                };
+            `;
+            const workerURL = URL.createObjectURL(new Blob([workerCode], { type: "application/javascript" }));
+            const worker = new Worker(workerURL);
+            const workerOut = await new Promise((resolve, reject) => {
+                worker.onmessage = e => resolve(e.data);
+                worker.onerror = e => reject(new Error(e.message || "Worker error"));
+                worker.postMessage("go");
+            });
+            worker.terminate();
+            URL.revokeObjectURL(workerURL);
+            println(`worker compute output: ${workerOut}`);
+
+            device.destroy();
+            const lostInfo = await device.lost;
+            println(`device.lost reason: ${lostInfo.reason}`);
+        } catch (e) {
+            println(`FAIL: ${e}`);
+        } finally {
+            done();
+        }
+    });
+</script>
