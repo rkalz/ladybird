@@ -14,9 +14,10 @@ use libipc_rust::wire::Misbehavior;
 use libipc_rust::{Connection, DispatcherSlot};
 use libwebgpu_rust::{CreatePipelineFailure, EmptyErrorScopeStack, RequestDeviceFailure, RuntimeEvent, WebGpuRuntime};
 use libwebgpu_wire::{
-    AdapterId, BindGroupId, BindGroupLayoutId, BufferId, ClientId, ComputePipelineId, DeviceId, ErrorFilter,
-    MemoryQuotaConfig, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId, ShaderModuleId, SlabId,
-    decode_bind_group_entries, decode_bind_group_layout_entries, decode_compute_pipeline_desc, decode_submit_batch,
+    AdapterId, BindGroupId, BindGroupLayoutId, BufferId, ClientId, CommandBufferId, ComputePipelineId, DeviceId,
+    ErrorFilter, MemoryQuotaConfig, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId,
+    ShaderModuleId, SlabId, decode_bind_group_entries, decode_bind_group_layout_entries, decode_command_buffer,
+    decode_compute_pipeline_desc, decode_submit_batch,
 };
 
 use crate::ipc_types::{web_gpuclient as web_gpu_client, web_gpuserver as web_gpu_server};
@@ -519,6 +520,21 @@ impl web_gpu_server::Handler for Rc<WebGpuServerClientConnection> {
     fn submit_batch(&mut self, msg: web_gpu_server::messages::SubmitBatch) -> Result<(), Misbehavior> {
         let batch = decode_submit_batch(&msg.encoded_batch).map_err(|_| Misbehavior("Malformed SubmitBatch"))?;
         self.runtime.submit_batch(self.client_id, QueueId(msg.queue_id), &batch);
+        Ok(())
+    }
+
+    fn finish_command_encoder(
+        &mut self,
+        msg: web_gpu_server::messages::FinishCommandEncoder,
+    ) -> Result<(), Misbehavior> {
+        let encoded = decode_command_buffer(&msg.encoded_command_buffer)
+            .map_err(|_| Misbehavior("Malformed EncodedCommandBuffer"))?;
+        self.runtime.finish_command_encoder(
+            self.client_id,
+            DeviceId(msg.device_id),
+            CommandBufferId(msg.command_buffer_id),
+            encoded,
+        );
         Ok(())
     }
 

@@ -10,8 +10,8 @@
 //! binary stream (`encode_submit_batch`) and cross IPC once on `GPUQueue.submit()`.
 
 use crate::handles::{
-    BindGroupId, BindGroupLayoutId, BufferId, ComputePipelineId, PipelineLayoutId, QuerySetId, SamplerId,
-    ShaderModuleId, SlabId, TextureViewId,
+    BindGroupId, BindGroupLayoutId, BufferId, CommandBufferId, ComputePipelineId, PipelineLayoutId, QuerySetId,
+    SamplerId, ShaderModuleId, SlabId, TextureViewId,
 };
 use crate::types::{
     BindGroupEntryDesc, BindGroupLayoutEntryDesc, BindGroupResourceDesc, BindingLayoutKindDesc, BufferBindingKind,
@@ -109,6 +109,7 @@ pub struct EncodedCommandBuffer {
 pub struct SubmitBatch {
     pub writes: Vec<QueuedWriteOp>,
     pub command_buffers: Vec<EncodedCommandBuffer>,
+    pub command_buffer_ids: Vec<CommandBufferId>,
 }
 
 pub struct WireWriter {
@@ -277,6 +278,210 @@ impl<'a> WireReader<'a> {
     }
 }
 
+fn write_command_buffer(w: &mut WireWriter, cb: &EncodedCommandBuffer) {
+    w.write_str(&cb.label);
+    w.write_opt_str(cb.encoder_validation_error.as_deref());
+    w.write_u32(cb.commands.len() as u32);
+    for cmd in &cb.commands {
+        match cmd {
+            EncodedGpuCmd::CopyBufferToBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            } => {
+                w.write_u8(0);
+                w.write_u64(src.0);
+                w.write_u64(*src_offset);
+                w.write_u64(dst.0);
+                w.write_u64(*dst_offset);
+                w.write_u64(*size);
+            }
+            EncodedGpuCmd::ClearBuffer { buffer, offset, size } => {
+                w.write_u8(1);
+                w.write_u64(buffer.0);
+                w.write_u64(*offset);
+                w.write_opt_u64(*size);
+            }
+            EncodedGpuCmd::ResolveQuerySet {
+                query_set,
+                first_query,
+                query_count,
+                destination,
+                destination_offset,
+            } => {
+                w.write_u8(2);
+                w.write_u64(query_set.0);
+                w.write_u32(*first_query);
+                w.write_u32(*query_count);
+                w.write_u64(destination.0);
+                w.write_u64(*destination_offset);
+            }
+            EncodedGpuCmd::WriteTimestamp { query_set, query_index } => {
+                w.write_u8(3);
+                w.write_u64(query_set.0);
+                w.write_u32(*query_index);
+            }
+            EncodedGpuCmd::ComputePass { timestamp_writes, ops } => {
+                w.write_u8(4);
+                match timestamp_writes {
+                    Some(tw) => {
+                        w.write_bool(true);
+                        w.write_u64(tw.query_set.0);
+                        w.write_opt_u32(tw.beginning_of_pass_write_index);
+                        w.write_opt_u32(tw.end_of_pass_write_index);
+                    }
+                    None => w.write_bool(false),
+                }
+                w.write_u32(ops.len() as u32);
+                for op in ops {
+                    match op {
+                        ComputePassCmd::SetPipeline(id) => {
+                            w.write_u8(0);
+                            w.write_u64(id.0);
+                        }
+                        ComputePassCmd::SetBindGroup {
+                            index,
+                            bind_group,
+                            dynamic_offsets,
+                        } => {
+                            w.write_u8(1);
+                            w.write_u32(*index);
+                            w.write_u64(bind_group.0);
+                            w.write_u32(dynamic_offsets.len() as u32);
+                            for &off in dynamic_offsets {
+                                w.write_u32(off);
+                            }
+                        }
+                        ComputePassCmd::DispatchWorkgroups { x, y, z } => {
+                            w.write_u8(2);
+                            w.write_u32(*x);
+                            w.write_u32(*y);
+                            w.write_u32(*z);
+                        }
+                        ComputePassCmd::DispatchWorkgroupsIndirect {
+                            indirect_buffer,
+                            indirect_offset,
+                        } => {
+                            w.write_u8(3);
+                            w.write_u64(indirect_buffer.0);
+                            w.write_u64(*indirect_offset);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn read_command_buffer(r: &mut WireReader<'_>) -> Result<EncodedCommandBuffer, &'static str> {
+    let label = r.read_string(MAX_STRING_BYTES)?;
+    let encoder_validation_error = r.read_opt_string(MAX_STRING_BYTES)?;
+    let cmd_count = r.read_u32()? as usize;
+    if cmd_count > MAX_COMMANDS_PER_BUFFER {
+        return Err("too many commands in command buffer");
+    }
+    let mut commands = Vec::with_capacity(cmd_count.min(256));
+    for _ in 0..cmd_count {
+        match r.read_u8()? {
+            0 => commands.push(EncodedGpuCmd::CopyBufferToBuffer {
+                src: BufferId(r.read_u64()?),
+                src_offset: r.read_u64()?,
+                dst: BufferId(r.read_u64()?),
+                dst_offset: r.read_u64()?,
+                size: r.read_u64()?,
+            }),
+            1 => commands.push(EncodedGpuCmd::ClearBuffer {
+                buffer: BufferId(r.read_u64()?),
+                offset: r.read_u64()?,
+                size: r.read_opt_u64()?,
+            }),
+            2 => commands.push(EncodedGpuCmd::ResolveQuerySet {
+                query_set: QuerySetId(r.read_u64()?),
+                first_query: r.read_u32()?,
+                query_count: r.read_u32()?,
+                destination: BufferId(r.read_u64()?),
+                destination_offset: r.read_u64()?,
+            }),
+            3 => commands.push(EncodedGpuCmd::WriteTimestamp {
+                query_set: QuerySetId(r.read_u64()?),
+                query_index: r.read_u32()?,
+            }),
+            4 => {
+                let timestamp_writes = if r.read_bool()? {
+                    Some(ComputePassTimestampWritesDesc {
+                        query_set: QuerySetId(r.read_u64()?),
+                        beginning_of_pass_write_index: r.read_opt_u32()?,
+                        end_of_pass_write_index: r.read_opt_u32()?,
+                    })
+                } else {
+                    None
+                };
+                let op_count = r.read_u32()? as usize;
+                if op_count > MAX_OPS_PER_COMPUTE_PASS {
+                    return Err("too many ops in compute pass");
+                }
+                let mut ops = Vec::with_capacity(op_count.min(512));
+                for _ in 0..op_count {
+                    match r.read_u8()? {
+                        0 => ops.push(ComputePassCmd::SetPipeline(ComputePipelineId(r.read_u64()?))),
+                        1 => {
+                            let index = r.read_u32()?;
+                            let bind_group = BindGroupId(r.read_u64()?);
+                            let dyn_count = r.read_u32()? as usize;
+                            if dyn_count > MAX_DYNAMIC_OFFSETS {
+                                return Err("too many dynamic offsets");
+                            }
+                            let mut dynamic_offsets = Vec::with_capacity(dyn_count);
+                            for _ in 0..dyn_count {
+                                dynamic_offsets.push(r.read_u32()?);
+                            }
+                            ops.push(ComputePassCmd::SetBindGroup {
+                                index,
+                                bind_group,
+                                dynamic_offsets,
+                            });
+                        }
+                        2 => ops.push(ComputePassCmd::DispatchWorkgroups {
+                            x: r.read_u32()?,
+                            y: r.read_u32()?,
+                            z: r.read_u32()?,
+                        }),
+                        3 => ops.push(ComputePassCmd::DispatchWorkgroupsIndirect {
+                            indirect_buffer: BufferId(r.read_u64()?),
+                            indirect_offset: r.read_u64()?,
+                        }),
+                        _ => return Err("unknown compute pass op tag"),
+                    }
+                }
+                commands.push(EncodedGpuCmd::ComputePass { timestamp_writes, ops });
+            }
+            _ => return Err("unknown gpu command tag"),
+        }
+    }
+    Ok(EncodedCommandBuffer {
+        label,
+        encoder_validation_error,
+        commands,
+    })
+}
+
+pub fn encode_command_buffer(cb: &EncodedCommandBuffer) -> Vec<u8> {
+    let mut w = WireWriter::with_capacity(128);
+    write_command_buffer(&mut w, cb);
+    w.into_bytes()
+}
+
+pub fn decode_command_buffer(bytes: &[u8]) -> Result<EncodedCommandBuffer, &'static str> {
+    let mut r = WireReader::new(bytes);
+    let cb = read_command_buffer(&mut r)?;
+    if !r.is_exhausted() {
+        return Err("trailing bytes in encoded command buffer");
+    }
+    Ok(cb)
+}
+
 pub fn encode_submit_batch(batch: &SubmitBatch) -> Vec<u8> {
     let mut w = WireWriter::with_capacity(256);
     w.write_u32(batch.writes.len() as u32);
@@ -311,100 +516,11 @@ pub fn encode_submit_batch(batch: &SubmitBatch) -> Vec<u8> {
 
     w.write_u32(batch.command_buffers.len() as u32);
     for cb in &batch.command_buffers {
-        w.write_str(&cb.label);
-        w.write_opt_str(cb.encoder_validation_error.as_deref());
-        w.write_u32(cb.commands.len() as u32);
-        for cmd in &cb.commands {
-            match cmd {
-                EncodedGpuCmd::CopyBufferToBuffer {
-                    src,
-                    src_offset,
-                    dst,
-                    dst_offset,
-                    size,
-                } => {
-                    w.write_u8(0);
-                    w.write_u64(src.0);
-                    w.write_u64(*src_offset);
-                    w.write_u64(dst.0);
-                    w.write_u64(*dst_offset);
-                    w.write_u64(*size);
-                }
-                EncodedGpuCmd::ClearBuffer { buffer, offset, size } => {
-                    w.write_u8(1);
-                    w.write_u64(buffer.0);
-                    w.write_u64(*offset);
-                    w.write_opt_u64(*size);
-                }
-                EncodedGpuCmd::ResolveQuerySet {
-                    query_set,
-                    first_query,
-                    query_count,
-                    destination,
-                    destination_offset,
-                } => {
-                    w.write_u8(2);
-                    w.write_u64(query_set.0);
-                    w.write_u32(*first_query);
-                    w.write_u32(*query_count);
-                    w.write_u64(destination.0);
-                    w.write_u64(*destination_offset);
-                }
-                EncodedGpuCmd::WriteTimestamp { query_set, query_index } => {
-                    w.write_u8(3);
-                    w.write_u64(query_set.0);
-                    w.write_u32(*query_index);
-                }
-                EncodedGpuCmd::ComputePass { timestamp_writes, ops } => {
-                    w.write_u8(4);
-                    match timestamp_writes {
-                        Some(tw) => {
-                            w.write_bool(true);
-                            w.write_u64(tw.query_set.0);
-                            w.write_opt_u32(tw.beginning_of_pass_write_index);
-                            w.write_opt_u32(tw.end_of_pass_write_index);
-                        }
-                        None => w.write_bool(false),
-                    }
-                    w.write_u32(ops.len() as u32);
-                    for op in ops {
-                        match op {
-                            ComputePassCmd::SetPipeline(id) => {
-                                w.write_u8(0);
-                                w.write_u64(id.0);
-                            }
-                            ComputePassCmd::SetBindGroup {
-                                index,
-                                bind_group,
-                                dynamic_offsets,
-                            } => {
-                                w.write_u8(1);
-                                w.write_u32(*index);
-                                w.write_u64(bind_group.0);
-                                w.write_u32(dynamic_offsets.len() as u32);
-                                for &off in dynamic_offsets {
-                                    w.write_u32(off);
-                                }
-                            }
-                            ComputePassCmd::DispatchWorkgroups { x, y, z } => {
-                                w.write_u8(2);
-                                w.write_u32(*x);
-                                w.write_u32(*y);
-                                w.write_u32(*z);
-                            }
-                            ComputePassCmd::DispatchWorkgroupsIndirect {
-                                indirect_buffer,
-                                indirect_offset,
-                            } => {
-                                w.write_u8(3);
-                                w.write_u64(indirect_buffer.0);
-                                w.write_u64(*indirect_offset);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        write_command_buffer(&mut w, cb);
+    }
+    w.write_u32(batch.command_buffer_ids.len() as u32);
+    for id in &batch.command_buffer_ids {
+        w.write_u64(id.0);
     }
     w.into_bytes()
 }
@@ -440,95 +556,15 @@ pub fn decode_submit_batch(bytes: &[u8]) -> Result<SubmitBatch, &'static str> {
     }
     let mut command_buffers = Vec::with_capacity(cb_count.min(64));
     for _ in 0..cb_count {
-        let label = r.read_string(MAX_STRING_BYTES)?;
-        let encoder_validation_error = r.read_opt_string(MAX_STRING_BYTES)?;
-        let cmd_count = r.read_u32()? as usize;
-        if cmd_count > MAX_COMMANDS_PER_BUFFER {
-            return Err("too many commands in command buffer");
-        }
-        let mut commands = Vec::with_capacity(cmd_count.min(256));
-        for _ in 0..cmd_count {
-            match r.read_u8()? {
-                0 => commands.push(EncodedGpuCmd::CopyBufferToBuffer {
-                    src: BufferId(r.read_u64()?),
-                    src_offset: r.read_u64()?,
-                    dst: BufferId(r.read_u64()?),
-                    dst_offset: r.read_u64()?,
-                    size: r.read_u64()?,
-                }),
-                1 => commands.push(EncodedGpuCmd::ClearBuffer {
-                    buffer: BufferId(r.read_u64()?),
-                    offset: r.read_u64()?,
-                    size: r.read_opt_u64()?,
-                }),
-                2 => commands.push(EncodedGpuCmd::ResolveQuerySet {
-                    query_set: QuerySetId(r.read_u64()?),
-                    first_query: r.read_u32()?,
-                    query_count: r.read_u32()?,
-                    destination: BufferId(r.read_u64()?),
-                    destination_offset: r.read_u64()?,
-                }),
-                3 => commands.push(EncodedGpuCmd::WriteTimestamp {
-                    query_set: QuerySetId(r.read_u64()?),
-                    query_index: r.read_u32()?,
-                }),
-                4 => {
-                    let timestamp_writes = if r.read_bool()? {
-                        Some(ComputePassTimestampWritesDesc {
-                            query_set: QuerySetId(r.read_u64()?),
-                            beginning_of_pass_write_index: r.read_opt_u32()?,
-                            end_of_pass_write_index: r.read_opt_u32()?,
-                        })
-                    } else {
-                        None
-                    };
-                    let op_count = r.read_u32()? as usize;
-                    if op_count > MAX_OPS_PER_COMPUTE_PASS {
-                        return Err("too many ops in compute pass");
-                    }
-                    let mut ops = Vec::with_capacity(op_count.min(512));
-                    for _ in 0..op_count {
-                        match r.read_u8()? {
-                            0 => ops.push(ComputePassCmd::SetPipeline(ComputePipelineId(r.read_u64()?))),
-                            1 => {
-                                let index = r.read_u32()?;
-                                let bind_group = BindGroupId(r.read_u64()?);
-                                let dyn_count = r.read_u32()? as usize;
-                                if dyn_count > MAX_DYNAMIC_OFFSETS {
-                                    return Err("too many dynamic offsets");
-                                }
-                                let mut dynamic_offsets = Vec::with_capacity(dyn_count);
-                                for _ in 0..dyn_count {
-                                    dynamic_offsets.push(r.read_u32()?);
-                                }
-                                ops.push(ComputePassCmd::SetBindGroup {
-                                    index,
-                                    bind_group,
-                                    dynamic_offsets,
-                                });
-                            }
-                            2 => ops.push(ComputePassCmd::DispatchWorkgroups {
-                                x: r.read_u32()?,
-                                y: r.read_u32()?,
-                                z: r.read_u32()?,
-                            }),
-                            3 => ops.push(ComputePassCmd::DispatchWorkgroupsIndirect {
-                                indirect_buffer: BufferId(r.read_u64()?),
-                                indirect_offset: r.read_u64()?,
-                            }),
-                            _ => return Err("unknown compute pass op tag"),
-                        }
-                    }
-                    commands.push(EncodedGpuCmd::ComputePass { timestamp_writes, ops });
-                }
-                _ => return Err("unknown gpu command tag"),
-            }
-        }
-        command_buffers.push(EncodedCommandBuffer {
-            label,
-            encoder_validation_error,
-            commands,
-        });
+        command_buffers.push(read_command_buffer(&mut r)?);
+    }
+    let cb_id_count = r.read_u32()? as usize;
+    if cb_id_count > MAX_COMMAND_BUFFERS_PER_SUBMIT {
+        return Err("too many command buffer IDs in submit batch");
+    }
+    let mut command_buffer_ids = Vec::with_capacity(cb_id_count.min(64));
+    for _ in 0..cb_id_count {
+        command_buffer_ids.push(CommandBufferId(r.read_u64()?));
     }
     if !r.is_exhausted() {
         return Err("trailing bytes in submit batch");
@@ -536,6 +572,7 @@ pub fn decode_submit_batch(bytes: &[u8]) -> Result<SubmitBatch, &'static str> {
     Ok(SubmitBatch {
         writes,
         command_buffers,
+        command_buffer_ids,
     })
 }
 
@@ -800,6 +837,7 @@ mod tests {
                     },
                 ],
             }],
+            command_buffer_ids: vec![CommandBufferId(42)],
         };
 
         let encoded = encode_submit_batch(&batch);
@@ -812,6 +850,7 @@ mod tests {
         let batch = SubmitBatch {
             writes: Vec::new(),
             command_buffers: Vec::new(),
+            command_buffer_ids: Vec::new(),
         };
         let mut bytes = encode_submit_batch(&batch);
         assert!(decode_submit_batch(&bytes[..bytes.len() - 1]).is_err());

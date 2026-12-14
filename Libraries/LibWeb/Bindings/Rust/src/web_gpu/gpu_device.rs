@@ -72,6 +72,7 @@ pub(crate) struct GPUDevice {
     lost_promise: StoredPromise,
     #[gc(untraced)]
     local_scopes: RefCell<Vec<ClientErrorScope>>,
+    active_mapped_buffers: GcRefCell<Vec<Ref<GPUBuffer>>>,
     #[gc(untraced)]
     label: LabelSlot,
 }
@@ -131,6 +132,7 @@ impl GPUDevice {
             queue,
             lost_promise,
             local_scopes: RefCell::new(Vec::new()),
+            active_mapped_buffers: GcRefCell::new(Vec::new()),
             label: LabelSlot::new(label),
         });
         dev.event_target.set_owner(dev);
@@ -188,6 +190,21 @@ impl GPUDevice {
 
     pub(crate) fn queue_id(&self) -> QueueId {
         self.queue_id.get()
+    }
+
+    pub(crate) fn raw_limits(&self) -> WebGpuLimits {
+        *self.limits.borrow().raw()
+    }
+
+    pub(crate) fn register_active_mapped_buffer(&self, vm: &Vm, buffer: Ref<GPUBuffer>) {
+        let mut active = self.active_mapped_buffers.borrow_mut(vm);
+        if !active.contains(&buffer) {
+            active.push(buffer);
+        }
+    }
+
+    pub(crate) fn unregister_active_mapped_buffer(&self, vm: &Vm, buffer: Ref<GPUBuffer>) {
+        self.active_mapped_buffers.borrow_mut(vm).retain(|b| *b != buffer);
     }
 
     pub(crate) fn live_client(&self) -> Option<Rc<WebGpuClient>> {
@@ -284,10 +301,15 @@ impl GPUDevice {
     }
 
     pub(crate) fn destroy(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        let vm = cx.vm();
+        let active = core::mem::take(&mut *self.active_mapped_buffers.borrow_mut(vm));
+        for buf in active {
+            buf.detach_on_device_destroy(vm);
+        }
         if let Some(client) = self.live_client() {
             client.destroy_device(self.device_id.get());
         }
-        self.handle_device_lost(cx.vm(), DeviceLostReason::Destroyed, "GPUDevice.destroy() called");
+        self.handle_device_lost(vm, DeviceLostReason::Destroyed, "GPUDevice.destroy() called");
         Ok(())
     }
 
@@ -518,17 +540,8 @@ impl GPUDevice {
         let mut layout_ids = Vec::with_capacity(descriptor.bind_group_layouts.len());
         for opt_bgl in descriptor.bind_group_layouts.values().iter() {
             let Some(bgl) = opt_bgl else {
-                this.record_client_validation_error(
-                    vm,
-                    "GPUDevice.createPipelineLayout(): null GPUBindGroupLayout slots are not supported in core WebGPU",
-                );
-                return Ok(GPUPipelineLayout::create(
-                    vm,
-                    *this,
-                    PipelineLayoutId(0),
-                    true,
-                    &descriptor.parent.label,
-                ));
+                layout_ids.push(BindGroupLayoutId::INVALID);
+                continue;
             };
             if bgl.device() != *this || bgl.is_invalid() {
                 this.record_client_validation_error(

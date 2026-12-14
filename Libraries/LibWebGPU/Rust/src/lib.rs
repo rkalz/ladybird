@@ -24,9 +24,10 @@ mod tests {
     use libcore_rust::anonymous_buffer::AnonymousBuffer;
     use libwebgpu_wire::{
         AdapterId, BindGroupEntryDesc, BindGroupId, BindGroupLayoutId, BindGroupResourceDesc, BufferId, ClientId,
-        ComputePassCmd, ComputePipelineDesc, ComputePipelineId, DeviceId, DeviceLostReason, EncodedCommandBuffer,
-        EncodedGpuCmd, ErrorFilter, GpuErrorKind, MapAsyncStatus, MemoryQuotaConfig, PipelineLayoutChoice,
-        PowerPreference, QueueId, QueuedWriteOp, ShaderModuleId, SlabId, SubmitBatch, buffer_usage, map_mode,
+        CommandBufferId, ComputePassCmd, ComputePipelineDesc, ComputePipelineId, DeviceId, DeviceLostReason,
+        EncodedCommandBuffer, EncodedGpuCmd, ErrorFilter, GpuErrorKind, MapAsyncStatus, MemoryQuotaConfig,
+        PipelineLayoutChoice, PowerPreference, QueueId, QueuedWriteOp, ShaderModuleId, SlabId, SubmitBatch,
+        buffer_usage, features, map_mode,
     };
 
     use crate::runtime::{RuntimeEvent, WebGpuRuntime};
@@ -183,6 +184,7 @@ mod tests {
                         size: 64,
                     }],
                 }],
+                command_buffer_ids: Vec::new(),
             },
         );
         rt.map_buffer_async(client, 1001, readback, map_mode::READ, 0, 64, Some((SlabId(1), 0)));
@@ -317,6 +319,7 @@ mod tests {
                         },
                     ],
                 }],
+                command_buffer_ids: Vec::new(),
             },
         );
 
@@ -373,6 +376,7 @@ mod tests {
                     encoder_validation_error: None,
                     commands: many_cmds,
                 }],
+                command_buffer_ids: Vec::new(),
             },
         );
         rt.map_buffer_async(client, 1003, readback, map_mode::READ, 0, 64, Some((SlabId(1), 64)));
@@ -424,5 +428,145 @@ mod tests {
         rt.remove_client(client);
         assert_eq!(rt.quota_snapshot(client, dev_id).client_gpu_bytes, 0);
         assert_eq!(rt.quota_snapshot(client, dev_id).client_slab_bytes, 0);
+    }
+
+    #[test]
+    fn pipeline_override_validation_and_finish_validation_and_mapped_at_creation_readback() {
+        let collector = Arc::new(EventCollector::default());
+        let rt = WebGpuRuntime::new(collector.sink());
+        let client = ClientId(2);
+        let adapter = AdapterId(1);
+        let dev_id = DeviceId(1);
+        let q_id = QueueId(1);
+
+        let Some(summary) = rt.request_adapter(client, adapter, PowerPreference::HighPerformance, false) else {
+            return;
+        };
+        let mut req_features = Vec::new();
+        if (summary.features_mask & features::SHADER_F16) != 0 {
+            req_features.push("shader-f16".to_owned());
+        }
+        assert!(
+            rt.request_device(client, adapter, dev_id, q_id, "test_dev", &req_features, &[])
+                .is_ok()
+        );
+
+        // 1. Pipeline override identifier & value validation.
+        let sm_ov = ShaderModuleId(1);
+        rt.create_shader_module(
+            client,
+            dev_id,
+            sm_ov,
+            "ov",
+            r#"
+                override c0: u32 = 1u;
+                @id(1000) override c2: u32 = 10u;
+                @compute @workgroup_size(1) fn main() {
+                    _ = c0 + c2;
+                }
+            "#,
+        );
+        // Unknown identifier -> validation error
+        assert!(
+            rt.create_compute_pipeline_inner(
+                client,
+                dev_id,
+                ComputePipelineId(1),
+                &ComputePipelineDesc {
+                    label: String::new(),
+                    layout: PipelineLayoutChoice::Auto,
+                    module: sm_ov,
+                    entry_point: Some("main".to_owned()),
+                    constants: vec![("c9".to_owned(), 0.0)],
+                    auto_bind_group_layout_ids: Vec::new(),
+                },
+                true,
+            )
+            .is_err()
+        );
+        // `@id(1000)` override cannot be referenced by its WGSL name `"c2"`
+        assert!(
+            rt.create_compute_pipeline_inner(
+                client,
+                dev_id,
+                ComputePipelineId(2),
+                &ComputePipelineDesc {
+                    label: String::new(),
+                    layout: PipelineLayoutChoice::Auto,
+                    module: sm_ov,
+                    entry_point: Some("main".to_owned()),
+                    constants: vec![("c2".to_owned(), 0.0)],
+                    auto_bind_group_layout_ids: Vec::new(),
+                },
+                true,
+            )
+            .is_err()
+        );
+        // Valid `@id(1000)` + `"c0"` succeeds
+        assert!(
+            rt.create_compute_pipeline_inner(
+                client,
+                dev_id,
+                ComputePipelineId(3),
+                &ComputePipelineDesc {
+                    label: String::new(),
+                    layout: PipelineLayoutChoice::Auto,
+                    module: sm_ov,
+                    entry_point: Some("main".to_owned()),
+                    constants: vec![("c0".to_owned(), 2.0), ("1000".to_owned(), 3.0)],
+                    auto_bind_group_layout_ids: Vec::new(),
+                },
+                true,
+            )
+            .is_ok()
+        );
+
+        // 2. finish_command_encoder records validation error immediately without submit_batch.
+        let b1 = BufferId(10);
+        rt.create_buffer(client, dev_id, b1, "b1", 16, buffer_usage::STORAGE, false);
+        rt.push_error_scope(client, dev_id, ErrorFilter::Validation);
+        rt.finish_command_encoder(
+            client,
+            dev_id,
+            CommandBufferId(1),
+            EncodedCommandBuffer {
+                label: String::new(),
+                encoder_validation_error: None,
+                commands: vec![EncodedGpuCmd::ClearBuffer {
+                    buffer: b1,
+                    offset: 0,
+                    size: Some(16),
+                }],
+            },
+        );
+        let err = rt.pop_error_scope(client, dev_id).unwrap();
+        assert!(err.is_some(), "clearBuffer missing COPY_DST should fail at finish()");
+
+        // 3. mappedAtCreation + MAP_READ unmap flushes staging so mapAsync(READ) sees written data.
+        let rb = BufferId(11);
+        rt.create_buffer(client, dev_id, rb, "rb", 16, buffer_usage::MAP_READ, true);
+        rt.unmap_buffer(
+            client,
+            rb,
+            None,
+            Some((0, &[0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
+        );
+        rt.map_buffer_async(client, 2001, rb, map_mode::READ, 0, 16, None);
+        let st = collector.wait_for(|evs| {
+            evs.iter().find_map(|e| match e {
+                RuntimeEvent::MapAsyncComplete {
+                    request_id: 2001,
+                    status,
+                    ..
+                } => Some(*status),
+                _ => None,
+            })
+        });
+        assert_eq!(st, MapAsyncStatus::Success);
+        let mut got = [0u8; 4];
+        rt.read_mapped_buffer(client, rb, 0, &mut got).unwrap();
+        assert_eq!(got, [0x11, 0x22, 0x33, 0x44]);
+
+        rt.remove_client(client);
     }
 }

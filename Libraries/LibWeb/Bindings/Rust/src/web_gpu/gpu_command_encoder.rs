@@ -10,7 +10,8 @@ use core::cell::RefCell;
 
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libwebgpu_wire::{
-    ComputePassCmd, ComputePassTimestampWritesDesc, EncodedCommandBuffer, EncodedGpuCmd, MAX_COMMANDS_PER_BUFFER,
+    CommandBufferId, ComputePassCmd, ComputePassTimestampWritesDesc, EncodedCommandBuffer, EncodedGpuCmd,
+    MAX_COMMANDS_PER_BUFFER, buffer_usage,
 };
 
 use crate::bindings::WebIdlResult;
@@ -242,10 +243,29 @@ impl GPUCommandEncoder {
             },
         };
 
-        let err = if source.device() != self.device || destination.device() != self.device {
+        let err = if source == destination {
+            Some("copyBufferToBuffer() source and destination must not be the same GPUBuffer".to_owned())
+        } else if source.device() != self.device || destination.device() != self.device {
             Some("copyBufferToBuffer() source or destination belongs to another GPUDevice".to_owned())
         } else if source.is_invalid() || destination.is_invalid() {
             Some("copyBufferToBuffer() references an invalid GPUBuffer".to_owned())
+        } else if (source.usage_flags() & buffer_usage::COPY_SRC) == 0 {
+            Some("copyBufferToBuffer() source lacks COPY_SRC usage".to_owned())
+        } else if (destination.usage_flags() & buffer_usage::COPY_DST) == 0 {
+            Some("copyBufferToBuffer() destination lacks COPY_DST usage".to_owned())
+        } else if !source_offset.is_multiple_of(4)
+            || !destination_offset.is_multiple_of(4)
+            || !copy_size.is_multiple_of(4)
+        {
+            Some("copyBufferToBuffer() offsets and size must be multiples of 4".to_owned())
+        } else if source_offset
+            .checked_add(copy_size)
+            .is_none_or(|end| end > source.byte_size())
+            || destination_offset
+                .checked_add(copy_size)
+                .is_none_or(|end| end > destination.byte_size())
+        {
+            Some("copyBufferToBuffer() range exceeds buffer bounds".to_owned())
         } else {
             self.track_buffer(vm, source);
             self.track_buffer(vm, destination);
@@ -276,9 +296,20 @@ impl GPUCommandEncoder {
             Some("clearBuffer() buffer belongs to another GPUDevice".to_owned())
         } else if buffer.is_invalid() {
             Some("clearBuffer() references an invalid GPUBuffer".to_owned())
+        } else if (buffer.usage_flags() & buffer_usage::COPY_DST) == 0 {
+            Some("clearBuffer() buffer lacks COPY_DST usage".to_owned())
+        } else if offset > buffer.byte_size() {
+            Some("clearBuffer() offset exceeds buffer size".to_owned())
         } else {
-            self.track_buffer(cx.vm(), buffer);
-            None
+            let eff_size = size.unwrap_or(buffer.byte_size() - offset);
+            if !offset.is_multiple_of(4) || !eff_size.is_multiple_of(4) {
+                Some("clearBuffer() offset and size must be multiples of 4".to_owned())
+            } else if offset.checked_add(eff_size).is_none_or(|end| end > buffer.byte_size()) {
+                Some("clearBuffer() range exceeds buffer size".to_owned())
+            } else {
+                self.track_buffer(cx.vm(), buffer);
+                None
+            }
         };
         self.record_cmd(
             EncodedGpuCmd::ClearBuffer {
@@ -422,15 +453,20 @@ impl GPUCommandEncoder {
         };
 
         let is_invalid = encoded.encoder_validation_error.is_some();
-        if let Some(ref err_msg) = encoded.encoder_validation_error {
+        let command_buffer_id = if let Some(ref err_msg) = encoded.encoder_validation_error {
             self.device.record_client_validation_error(vm, err_msg);
-        }
+            CommandBufferId::INVALID
+        } else if let Some(client) = self.device.live_client() {
+            client.finish_command_encoder(self.device.id(), &encoded)
+        } else {
+            CommandBufferId::INVALID
+        };
 
         let refs = self.referenced_buffers.borrow().clone();
         Ok(GPUCommandBuffer::create(
             vm,
             self.device,
-            encoded,
+            command_buffer_id,
             refs,
             is_invalid,
             &descriptor.parent.label,

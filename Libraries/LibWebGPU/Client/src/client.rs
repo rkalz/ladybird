@@ -18,11 +18,11 @@ use libipc_rust::transport::Transport;
 use libipc_rust::wire::{EndpointMessage, Misbehavior};
 use libwebgpu_wire::{
     AdapterId, AdapterSummary, BindGroupEntryDesc, BindGroupId, BindGroupLayoutEntryDesc, BindGroupLayoutId, BufferId,
-    CompilationMessageKind, CompilationMessageRecord, ComputePipelineDesc, ComputePipelineId, DeviceId,
-    DeviceLostReason, EncodedCommandBuffer, ErrorFilter, GpuErrorKind, GpuErrorPayload, MapAsyncStatus,
+    CommandBufferId, CompilationMessageKind, CompilationMessageRecord, ComputePipelineDesc, ComputePipelineId,
+    DeviceId, DeviceLostReason, EncodedCommandBuffer, ErrorFilter, GpuErrorKind, GpuErrorPayload, MapAsyncStatus,
     MemoryQuotaConfig, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId, QueuedWriteOp,
     ShaderModuleId, SlabId, SubmitBatch, WebGpuLimits, encode_bind_group_entries, encode_bind_group_layout_entries,
-    encode_compute_pipeline_desc, encode_submit_batch,
+    encode_command_buffer, encode_compute_pipeline_desc, encode_submit_batch,
 };
 
 use crate::connection::{ServerConnection, ServerDispatcherSlot, notify_released_server, request_transport};
@@ -543,12 +543,49 @@ impl WebGpuClient {
             let batch = SubmitBatch {
                 writes,
                 command_buffers: Vec::new(),
+                command_buffer_ids: Vec::new(),
             };
             self.post(web_gpu_server::messages::SubmitBatch {
                 queue_id: queue_id.0,
                 encoded_batch: encode_submit_batch(&batch),
             });
         }
+        for sid in retired {
+            self.send_unregister_slab(sid);
+        }
+    }
+
+    pub fn finish_command_encoder(&self, device_id: DeviceId, encoded: &EncodedCommandBuffer) -> CommandBufferId {
+        let id = CommandBufferId(self.allocate_id());
+        self.post(web_gpu_server::messages::FinishCommandEncoder {
+            device_id: device_id.0,
+            command_buffer_id: id.0,
+            encoded_command_buffer: encode_command_buffer(encoded),
+        });
+        id
+    }
+
+    /// Submit all queued `writeBuffer` operations followed by finished `command_buffer_ids` in one IPC `SubmitBatch`.
+    pub fn submit_finished_command_buffers(&self, queue_id: QueueId, command_buffer_ids: Vec<CommandBufferId>) {
+        let writes = self
+            .pending_queue_writes
+            .borrow_mut()
+            .remove(&queue_id)
+            .unwrap_or_default();
+        let retired = self
+            .transient_slabs_after_flush
+            .borrow_mut()
+            .remove(&queue_id)
+            .unwrap_or_default();
+        let batch = SubmitBatch {
+            writes,
+            command_buffers: Vec::new(),
+            command_buffer_ids,
+        };
+        self.post(web_gpu_server::messages::SubmitBatch {
+            queue_id: queue_id.0,
+            encoded_batch: encode_submit_batch(&batch),
+        });
         for sid in retired {
             self.send_unregister_slab(sid);
         }
@@ -569,6 +606,7 @@ impl WebGpuClient {
         let batch = SubmitBatch {
             writes,
             command_buffers,
+            command_buffer_ids: Vec::new(),
         };
         self.post(web_gpu_server::messages::SubmitBatch {
             queue_id: queue_id.0,

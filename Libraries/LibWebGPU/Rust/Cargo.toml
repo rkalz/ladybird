@@ -11,9 +11,9 @@ publish = false
 [dependencies]
 libcore_rust = { path = "../../LibCore/Rust" }
 libwebgpu_wire = { path = "../Wire" }
-naga = { version = "25", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 pollster = "0.4"
-wgpu = { version = "25", default-features = false, features = ["wgsl", "metal", "vulkan"] }
+wgpu = { version = "31", default-features = false, features = ["wgsl", "metal", "vulkan"] }
 
 [lints]
 workspace = true

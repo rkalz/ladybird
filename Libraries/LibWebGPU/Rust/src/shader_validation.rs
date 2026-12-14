@@ -18,9 +18,18 @@ pub const MAX_WGSL_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_WGSL_NESTING_DEPTH: usize = 192;
 
 #[derive(Clone, Debug)]
+pub struct OverrideInfo {
+    pub key: String,
+    pub scalar_kind: naga::ScalarKind,
+    pub scalar_width: u8,
+    pub has_init: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct ComputeEntryPointInfo {
     pub name: String,
     pub workgroup_size: [u32; 3],
+    pub has_workgroup_size_overrides: [bool; 3],
     pub workgroup_storage_bytes: u64,
     pub max_bind_group_used: Option<u32>,
 }
@@ -28,6 +37,7 @@ pub struct ComputeEntryPointInfo {
 #[derive(Clone, Debug)]
 pub struct ValidatedWgslModule {
     pub compute_entry_points: Vec<ComputeEntryPointInfo>,
+    pub overrides: Vec<OverrideInfo>,
     pub messages: Vec<CompilationMessageRecord>,
 }
 
@@ -329,18 +339,75 @@ pub fn validate_wgsl_shader(
             }
         }
 
+        let has_workgroup_size_overrides = ep
+            .workgroup_size_overrides
+            .map_or([false; 3], |arr| arr.map(|o| o.is_some()));
+
         compute_entry_points.push(ComputeEntryPointInfo {
             name: ep.name.clone(),
             workgroup_size: ep.workgroup_size,
+            has_workgroup_size_overrides,
             workgroup_storage_bytes,
             max_bind_group_used,
         });
     }
 
+    let mut overrides = Vec::new();
+    for (_, ov) in module.overrides.iter() {
+        let key = if let Some(id) = ov.id {
+            id.to_string()
+        } else if let Some(ref name) = ov.name {
+            name.clone()
+        } else {
+            continue;
+        };
+        if let naga::TypeInner::Scalar(scalar) = module.types[ov.ty].inner {
+            overrides.push(OverrideInfo {
+                key,
+                scalar_kind: scalar.kind,
+                scalar_width: scalar.width,
+                has_init: ov.init.is_some(),
+            });
+        }
+    }
+
     Ok(ValidatedWgslModule {
         compute_entry_points,
+        overrides,
         messages: Vec::new(),
     })
+}
+
+/// Validate pipeline override constant identifiers and representability against the WGSL module.
+pub fn validate_pipeline_overrides(validated: &ValidatedWgslModule, constants: &[(String, f64)]) -> Result<(), String> {
+    for (key, val) in constants {
+        let Some(ov) = validated.overrides.iter().find(|o| o.key == *key) else {
+            return Err(format!("Unknown pipeline override constant '{key}'"));
+        };
+        if !val.is_finite() {
+            return Err(format!("Pipeline override constant '{key}' must be finite"));
+        }
+        let valid_value = match (ov.scalar_kind, ov.scalar_width) {
+            (naga::ScalarKind::Bool, _) => true,
+            (naga::ScalarKind::Sint, 4) => {
+                let t = val.trunc();
+                t >= f64::from(i32::MIN) && t <= f64::from(i32::MAX)
+            }
+            (naga::ScalarKind::Uint, 4) => {
+                let t = val.trunc();
+                t >= 0.0 && t <= f64::from(u32::MAX)
+            }
+            (naga::ScalarKind::Float, 4) => (*val as f32).is_finite(),
+            (naga::ScalarKind::Float, 2) => val.abs() < 65520.0,
+            _ => false,
+        };
+        if !valid_value {
+            return Err(format!(
+                "Pipeline override constant '{key}' value {val} is out of range for target type"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validate a compute pipeline's entry point and workgroup limits against negotiated `WebGpuLimits`.
@@ -367,12 +434,13 @@ pub fn validate_compute_entry_point<'a>(
     };
 
     let [wx, wy, wz] = ep.workgroup_size;
-    if wx == 0 || wy == 0 || wz == 0 {
+    let [ox, oy, oz] = ep.has_workgroup_size_overrides;
+    if (!ox && wx == 0) || (!oy && wy == 0) || (!oz && wz == 0) {
         return Err(format!("Invalid zero workgroup_size({wx}, {wy}, {wz})"));
     }
-    if wx > limits.max_compute_workgroup_size_x
-        || wy > limits.max_compute_workgroup_size_y
-        || wz > limits.max_compute_workgroup_size_z
+    if (!ox && wx > limits.max_compute_workgroup_size_x)
+        || (!oy && wy > limits.max_compute_workgroup_size_y)
+        || (!oz && wz > limits.max_compute_workgroup_size_z)
     {
         return Err(format!(
             "Entry point '{}' workgroup_size({wx}, {wy}, {wz}) exceeds device limits ({}, {}, {})",
@@ -382,14 +450,16 @@ pub fn validate_compute_entry_point<'a>(
             limits.max_compute_workgroup_size_z
         ));
     }
-    let total_invocations = u64::from(wx)
-        .saturating_mul(u64::from(wy))
-        .saturating_mul(u64::from(wz));
-    if total_invocations > u64::from(limits.max_compute_invocations_per_workgroup) {
-        return Err(format!(
-            "Entry point '{}' workgroup invocations ({total_invocations}) exceed maxComputeInvocationsPerWorkgroup ({})",
-            ep.name, limits.max_compute_invocations_per_workgroup
-        ));
+    if !ox && !oy && !oz {
+        let total_invocations = u64::from(wx)
+            .saturating_mul(u64::from(wy))
+            .saturating_mul(u64::from(wz));
+        if total_invocations > u64::from(limits.max_compute_invocations_per_workgroup) {
+            return Err(format!(
+                "Entry point '{}' workgroup invocations ({total_invocations}) exceed maxComputeInvocationsPerWorkgroup ({})",
+                ep.name, limits.max_compute_invocations_per_workgroup
+            ));
+        }
     }
     if ep.workgroup_storage_bytes > u64::from(limits.max_compute_workgroup_storage_size) {
         return Err(format!(

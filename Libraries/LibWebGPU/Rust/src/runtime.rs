@@ -17,15 +17,17 @@ use std::thread::{self, JoinHandle};
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping, WritableSharedMemoryMapping};
 use libwebgpu_wire::{
     AdapterId, AdapterSummary, BindGroupEntryDesc, BindGroupId, BindGroupLayoutEntryDesc, BindGroupLayoutId,
-    BindGroupResourceDesc, BindingLayoutKindDesc, BufferBindingKind, BufferId, ClientId, CompilationMessageRecord,
-    ComputePassCmd, ComputePipelineDesc, ComputePipelineId, DeviceId, DeviceLostReason, EncodedGpuCmd, ErrorFilter,
-    GpuErrorKind, GpuErrorPayload, MapAsyncStatus, MemoryQuotaConfig, MemoryQuotaSnapshot, PipelineLayoutChoice,
-    PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId, QueuedWriteOp, ShaderModuleId, SlabId,
-    SubmitBatch, WebGpuLimits, buffer_usage, features, map_mode, shader_stage,
+    BindGroupResourceDesc, BindingLayoutKindDesc, BufferBindingKind, BufferId, ClientId, CommandBufferId,
+    CompilationMessageRecord, ComputePassCmd, ComputePipelineDesc, ComputePipelineId, DeviceId, DeviceLostReason,
+    EncodedCommandBuffer, EncodedGpuCmd, ErrorFilter, GpuErrorKind, GpuErrorPayload, MapAsyncStatus, MemoryQuotaConfig,
+    MemoryQuotaSnapshot, PipelineLayoutChoice, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId,
+    QueuedWriteOp, ShaderModuleId, SlabId, SubmitBatch, WebGpuLimits, buffer_usage, features, map_mode, shader_stage,
 };
 
 use crate::quotas::QuotaTracker;
-use crate::shader_validation::{ValidatedWgslModule, validate_compute_entry_point, validate_wgsl_shader};
+use crate::shader_validation::{
+    ValidatedWgslModule, validate_compute_entry_point, validate_pipeline_overrides, validate_wgsl_shader,
+};
 
 #[derive(Clone, Debug)]
 pub enum RuntimeEvent {
@@ -124,7 +126,19 @@ struct ValidBuffer {
 enum BufferRecord {
     Valid(ValidBuffer),
     Invalid { device_id: DeviceId, reason: String },
-    Destroyed { device_id: DeviceId },
+    Destroyed { device_id: DeviceId, size: u64, usage: u32 },
+}
+
+enum CommandBufferRecord {
+    Valid {
+        device_id: DeviceId,
+        encoded: EncodedCommandBuffer,
+    },
+    Invalid {
+        device_id: DeviceId,
+        reason: String,
+    },
+    Consumed,
 }
 
 struct ValidShaderModule {
@@ -212,6 +226,7 @@ struct PendingUnmap {
     map_offset: u64,
     map_size: u64,
     slab: Option<Arc<Mutex<SharedSlabMapping>>>,
+    queue_to_flush: Option<wgpu::Queue>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +243,7 @@ struct ClientTable {
     pipeline_layouts: HashMap<PipelineLayoutId, PipelineLayoutRecord>,
     bind_groups: HashMap<BindGroupId, BindGroupRecord>,
     compute_pipelines: HashMap<ComputePipelineId, ComputePipelineRecord>,
+    command_buffers: HashMap<CommandBufferId, CommandBufferRecord>,
     query_sets: HashMap<QuerySetId, QuerySetRecord>,
     slabs: HashMap<SlabId, Arc<Mutex<SharedSlabMapping>>>,
 }
@@ -331,6 +347,105 @@ fn wire_mask_to_wgpu_features(mask: u32) -> wgpu::Features {
     out
 }
 
+fn wire_buffer_usage_to_wgpu(usage: u32) -> wgpu::BufferUsages {
+    let mut out = wgpu::BufferUsages::empty();
+    if (usage & buffer_usage::MAP_READ) != 0 {
+        out |= wgpu::BufferUsages::MAP_READ;
+    }
+    if (usage & buffer_usage::MAP_WRITE) != 0 {
+        out |= wgpu::BufferUsages::MAP_WRITE;
+    }
+    if (usage & buffer_usage::COPY_SRC) != 0 {
+        out |= wgpu::BufferUsages::COPY_SRC;
+    }
+    if (usage & buffer_usage::COPY_DST) != 0 {
+        out |= wgpu::BufferUsages::COPY_DST;
+    }
+    if (usage & buffer_usage::INDEX) != 0 {
+        out |= wgpu::BufferUsages::INDEX;
+    }
+    if (usage & buffer_usage::VERTEX) != 0 {
+        out |= wgpu::BufferUsages::VERTEX;
+    }
+    if (usage & buffer_usage::UNIFORM) != 0 {
+        out |= wgpu::BufferUsages::UNIFORM;
+    }
+    if (usage & buffer_usage::STORAGE) != 0 {
+        out |= wgpu::BufferUsages::STORAGE;
+    }
+    if (usage & buffer_usage::INDIRECT) != 0 {
+        out |= wgpu::BufferUsages::INDIRECT;
+    }
+    if (usage & buffer_usage::QUERY_RESOLVE) != 0 {
+        out |= wgpu::BufferUsages::QUERY_RESOLVE;
+    }
+    out
+}
+
+fn wire_shader_stage_to_wgpu(visibility: u32) -> wgpu::ShaderStages {
+    let mut out = wgpu::ShaderStages::empty();
+    if (visibility & shader_stage::VERTEX) != 0 {
+        out |= wgpu::ShaderStages::VERTEX;
+    }
+    if (visibility & shader_stage::FRAGMENT) != 0 {
+        out |= wgpu::ShaderStages::FRAGMENT;
+    }
+    if (visibility & shader_stage::COMPUTE) != 0 {
+        out |= wgpu::ShaderStages::COMPUTE;
+    }
+    out
+}
+
+fn parse_wgpu_texture_format(name: &str) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat as F;
+    Some(match name {
+        "r8unorm" => F::R8Unorm,
+        "r8snorm" => F::R8Snorm,
+        "r8uint" => F::R8Uint,
+        "r8sint" => F::R8Sint,
+        "r16uint" => F::R16Uint,
+        "r16sint" => F::R16Sint,
+        "r16float" => F::R16Float,
+        "rg8unorm" => F::Rg8Unorm,
+        "rg8snorm" => F::Rg8Snorm,
+        "rg8uint" => F::Rg8Uint,
+        "rg8sint" => F::Rg8Sint,
+        "r32uint" => F::R32Uint,
+        "r32sint" => F::R32Sint,
+        "r32float" => F::R32Float,
+        "rg16uint" => F::Rg16Uint,
+        "rg16sint" => F::Rg16Sint,
+        "rg16float" => F::Rg16Float,
+        "rgba8unorm" => F::Rgba8Unorm,
+        "rgba8unorm-srgb" => F::Rgba8UnormSrgb,
+        "rgba8snorm" => F::Rgba8Snorm,
+        "rgba8uint" => F::Rgba8Uint,
+        "rgba8sint" => F::Rgba8Sint,
+        "bgra8unorm" => F::Bgra8Unorm,
+        "bgra8unorm-srgb" => F::Bgra8UnormSrgb,
+        "rgb9e5ufloat" => F::Rgb9e5Ufloat,
+        "rgb10a2uint" => F::Rgb10a2Uint,
+        "rgb10a2unorm" => F::Rgb10a2Unorm,
+        "rg11b10ufloat" => F::Rg11b10Ufloat,
+        "rg32uint" => F::Rg32Uint,
+        "rg32sint" => F::Rg32Sint,
+        "rg32float" => F::Rg32Float,
+        "rgba16uint" => F::Rgba16Uint,
+        "rgba16sint" => F::Rgba16Sint,
+        "rgba16float" => F::Rgba16Float,
+        "rgba32uint" => F::Rgba32Uint,
+        "rgba32sint" => F::Rgba32Sint,
+        "rgba32float" => F::Rgba32Float,
+        "stencil8" => F::Stencil8,
+        "depth16unorm" => F::Depth16Unorm,
+        "depth24plus" => F::Depth24Plus,
+        "depth24plus-stencil8" => F::Depth24PlusStencil8,
+        "depth32float" => F::Depth32Float,
+        "depth32float-stencil8" => F::Depth32FloatStencil8,
+        _ => return None,
+    })
+}
+
 fn wgpu_limits_to_wire(l: &wgpu::Limits) -> WebGpuLimits {
     WebGpuLimits {
         max_texture_dimension_1d: l.max_texture_dimension_1d,
@@ -347,15 +462,15 @@ fn wgpu_limits_to_wire(l: &wgpu::Limits) -> WebGpuLimits {
         max_storage_buffers_per_shader_stage: l.max_storage_buffers_per_shader_stage,
         max_storage_textures_per_shader_stage: l.max_storage_textures_per_shader_stage,
         max_uniform_buffers_per_shader_stage: l.max_uniform_buffers_per_shader_stage,
-        max_uniform_buffer_binding_size: u64::from(l.max_uniform_buffer_binding_size),
-        max_storage_buffer_binding_size: u64::from(l.max_storage_buffer_binding_size),
+        max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size,
+        max_storage_buffer_binding_size: l.max_storage_buffer_binding_size,
         min_uniform_buffer_offset_alignment: l.min_uniform_buffer_offset_alignment,
         min_storage_buffer_offset_alignment: l.min_storage_buffer_offset_alignment,
         max_vertex_buffers: l.max_vertex_buffers,
         max_buffer_size: l.max_buffer_size,
         max_vertex_attributes: l.max_vertex_attributes,
         max_vertex_buffer_array_stride: l.max_vertex_buffer_array_stride,
-        max_inter_stage_shader_variables: (l.max_inter_stage_shader_components / 4).max(16),
+        max_inter_stage_shader_variables: l.max_inter_stage_shader_variables.max(16),
         max_color_attachments: l.max_color_attachments,
         max_color_attachment_bytes_per_sample: l.max_color_attachment_bytes_per_sample,
         max_compute_workgroup_storage_size: l.max_compute_workgroup_storage_size,
@@ -364,11 +479,11 @@ fn wgpu_limits_to_wire(l: &wgpu::Limits) -> WebGpuLimits {
         max_compute_workgroup_size_y: l.max_compute_workgroup_size_y,
         max_compute_workgroup_size_z: l.max_compute_workgroup_size_z,
         max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dimension,
-        max_immediate_size: l.max_push_constant_size,
-        max_storage_buffers_in_vertex_stage: l.max_storage_buffers_per_shader_stage,
-        max_storage_buffers_in_fragment_stage: l.max_storage_buffers_per_shader_stage,
-        max_storage_textures_in_vertex_stage: l.max_storage_textures_per_shader_stage,
-        max_storage_textures_in_fragment_stage: l.max_storage_textures_per_shader_stage,
+        max_immediate_size: l.max_immediate_size,
+        max_storage_buffers_in_vertex_stage: l.max_storage_buffers_in_vertex_stage,
+        max_storage_buffers_in_fragment_stage: l.max_storage_buffers_in_fragment_stage,
+        max_storage_textures_in_vertex_stage: l.max_storage_textures_in_vertex_stage,
+        max_storage_textures_in_fragment_stage: l.max_storage_textures_in_fragment_stage,
     }
 }
 
@@ -387,15 +502,15 @@ fn wire_limits_to_wgpu(l: &WebGpuLimits, adapter_base: &wgpu::Limits) -> wgpu::L
         max_storage_buffers_per_shader_stage: l.max_storage_buffers_per_shader_stage,
         max_storage_textures_per_shader_stage: l.max_storage_textures_per_shader_stage,
         max_uniform_buffers_per_shader_stage: l.max_uniform_buffers_per_shader_stage,
-        max_uniform_buffer_binding_size: u32::try_from(l.max_uniform_buffer_binding_size).unwrap_or(u32::MAX),
-        max_storage_buffer_binding_size: u32::try_from(l.max_storage_buffer_binding_size).unwrap_or(u32::MAX),
+        max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size,
+        max_storage_buffer_binding_size: l.max_storage_buffer_binding_size,
         min_uniform_buffer_offset_alignment: l.min_uniform_buffer_offset_alignment,
         min_storage_buffer_offset_alignment: l.min_storage_buffer_offset_alignment,
         max_vertex_buffers: l.max_vertex_buffers,
         max_buffer_size: l.max_buffer_size,
         max_vertex_attributes: l.max_vertex_attributes,
         max_vertex_buffer_array_stride: l.max_vertex_buffer_array_stride,
-        max_inter_stage_shader_components: l.max_inter_stage_shader_variables.saturating_mul(4),
+        max_inter_stage_shader_variables: l.max_inter_stage_shader_variables,
         max_color_attachments: l.max_color_attachments,
         max_color_attachment_bytes_per_sample: l.max_color_attachment_bytes_per_sample,
         max_compute_workgroup_storage_size: l.max_compute_workgroup_storage_size,
@@ -404,6 +519,11 @@ fn wire_limits_to_wgpu(l: &WebGpuLimits, adapter_base: &wgpu::Limits) -> wgpu::L
         max_compute_workgroup_size_y: l.max_compute_workgroup_size_y,
         max_compute_workgroup_size_z: l.max_compute_workgroup_size_z,
         max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dimension,
+        max_immediate_size: l.max_immediate_size,
+        max_storage_buffers_in_vertex_stage: l.max_storage_buffers_in_vertex_stage,
+        max_storage_buffers_in_fragment_stage: l.max_storage_buffers_in_fragment_stage,
+        max_storage_textures_in_vertex_stage: l.max_storage_textures_in_vertex_stage,
+        max_storage_textures_in_fragment_stage: l.max_storage_textures_in_fragment_stage,
         ..adapter_base.clone()
     }
 }
@@ -428,15 +548,15 @@ fn wgpu_error_to_payload(err: wgpu::Error) -> GpuErrorPayload {
 /// Run a synchronous `wgpu::Device` closure inside temporary `wgpu` error scopes so any
 /// `wgpu-core` validation/OOM/internal error is returned directly as `Err(GpuErrorPayload)`.
 fn run_scoped_wgpu_op<T>(device: &wgpu::Device, op: impl FnOnce() -> T) -> Result<T, GpuErrorPayload> {
-    device.push_error_scope(wgpu::ErrorFilter::Internal);
-    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let int_guard = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let oom_guard = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let val_guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
     let value = op();
 
-    let val_err = pollster::block_on(device.pop_error_scope());
-    let oom_err = pollster::block_on(device.pop_error_scope());
-    let int_err = pollster::block_on(device.pop_error_scope());
+    let val_err = pollster::block_on(val_guard.pop());
+    let oom_err = pollster::block_on(oom_guard.pop());
+    let int_err = pollster::block_on(int_guard.pop());
 
     if let Some(err) = val_err.or(oom_err).or(int_err) {
         return Err(wgpu_error_to_payload(err));
@@ -559,11 +679,10 @@ impl WebGpuRuntime {
     }
 
     pub fn with_quota_config(quota_config: MemoryQuotaConfig, event_sink: RuntimeEventSink) -> Self {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: target_backends(),
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: wgpu::BackendOptions::default(),
-        });
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends = target_backends();
+        instance_desc.flags = wgpu::InstanceFlags::empty();
+        let instance = wgpu::Instance::new(instance_desc);
 
         let inner = Arc::new(Mutex::new(RuntimeInner {
             clients: HashMap::new(),
@@ -593,7 +712,7 @@ impl WebGpuRuntime {
                         std::mem::take(&mut *guard)
                     };
                     for dev in devices {
-                        let _ = dev.poll(wgpu::PollType::Wait);
+                        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
                     }
                 }
             })
@@ -722,6 +841,7 @@ impl WebGpuRuntime {
             power_preference: wgpu_pref,
             force_fallback_adapter,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .ok()?;
 
@@ -753,8 +873,8 @@ impl WebGpuRuntime {
             device: info.name.clone(),
             description: info.driver_info.clone(),
             backend_name: format!("{:?}", info.backend),
-            subgroup_min_size: raw_limits.min_subgroup_size.max(4),
-            subgroup_max_size: raw_limits.max_subgroup_size.max(32),
+            subgroup_min_size: info.subgroup_min_size.max(4),
+            subgroup_max_size: info.subgroup_max_size.max(32),
             is_fallback_adapter: is_fallback,
             features_mask,
             limits: wgpu_limits_to_wire(&raw_limits),
@@ -873,8 +993,10 @@ impl WebGpuRuntime {
             label: (!label.is_empty()).then_some(label),
             required_features: wire_mask_to_wgpu_features(enabled_features_mask),
             required_limits: wire_limits_to_wgpu(&negotiated_limits, &adapter_raw_limits),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
+            default_queue: wgpu::QueueDescriptor::default(),
         };
 
         let (device, queue) = pollster::block_on(wgpu_adapter.request_device(&wgpu_desc))
@@ -882,7 +1004,7 @@ impl WebGpuRuntime {
 
         // Route asynchronous wgpu uncaptured errors & hardware device loss into our per-device state machine.
         let inner_for_err = Arc::clone(&self.inner);
-        device.on_uncaptured_error(Box::new(move |err| {
+        device.on_uncaptured_error(Arc::new(move |err| {
             let payload = wgpu_error_to_payload(err);
             let (ev, sink) = {
                 let mut guard = inner_for_err.lock().unwrap();
@@ -1112,21 +1234,15 @@ impl WebGpuRuntime {
             }
         }
 
-        let wgpu_usage = wgpu::BufferUsages::from_bits_truncate(usage);
-        // Allocate with mapped_at_creation on wgpu so we can explicitly zero-fill when mappedAtCreation is requested;
-        // wgpu-core also zero-initializes unmapped buffers prior to first GPU read/use.
+        let wgpu_usage = wire_buffer_usage_to_wgpu(usage);
+        // `wgpu-core` zero-initializes buffers (including `mapped_at_creation` staging) prior to first use.
         let created = run_scoped_wgpu_op(&wgpu_dev, || {
-            let buf = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+            wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
                 label: (!label.is_empty()).then_some(label),
                 size: size.max(4),
                 usage: wgpu_usage,
                 mapped_at_creation,
-            });
-            if mapped_at_creation && size > 0 {
-                let mut view = buf.slice(..).get_mapped_range_mut();
-                view.fill(0);
-            }
-            buf
+            })
         });
 
         match created {
@@ -1216,7 +1332,7 @@ impl WebGpuRuntime {
                         },
                     ))
                 }
-                BufferRecord::Destroyed { device_id } => {
+                BufferRecord::Destroyed { device_id, .. } => {
                     let dev_id = *device_id;
                     let msg = "Cannot map destroyed GPUBuffer".to_owned();
                     let err_ev = guard.record_device_error(
@@ -1442,8 +1558,10 @@ impl WebGpuRuntime {
                     }
                 }
 
-                if should_copy_read && let Some((slab, slab_off)) = &slab_arc {
-                    let mapped_view = wgpu_buf_for_cb.slice(offset..offset + size).get_mapped_range();
+                if should_copy_read
+                    && let Some((slab, slab_off)) = &slab_arc
+                    && let Ok(mapped_view) = wgpu_buf_for_cb.slice(offset..offset + size).get_mapped_range()
+                {
                     let _ = slab.lock().unwrap().copy_from(*slab_off as usize, &mapped_view);
                 }
 
@@ -1502,7 +1620,10 @@ impl WebGpuRuntime {
         };
 
         if !dst.is_empty() {
-            let view = wgpu_buf.slice(offset..offset + dst.len() as u64).get_mapped_range();
+            let view = wgpu_buf
+                .slice(offset..offset + dst.len() as u64)
+                .get_mapped_range()
+                .map_err(|e| format!("Failed to read mapped range: {e}"))?;
             dst.copy_from_slice(&view);
         }
         Ok(())
@@ -1526,6 +1647,12 @@ impl WebGpuRuntime {
                 return;
             };
             let slab_arc = write_flush_slab.and_then(|(sid, _, _, _)| client.slabs.get(&sid).cloned());
+            let Some(BufferRecord::Valid(vb)) = client.buffers.get(&buffer_id) else {
+                return;
+            };
+            let buf_dev_id = vb.device_id;
+            let buf_usage = vb.usage;
+            let dev_queue = client.devices.get(&buf_dev_id).and_then(|d| d.queue.clone());
             let Some(BufferRecord::Valid(vb)) = client.buffers.get_mut(&buffer_id) else {
                 return;
             };
@@ -1540,6 +1667,7 @@ impl WebGpuRuntime {
                         map_offset: 0,
                         map_size: 0,
                         slab: None,
+                        queue_to_flush: None,
                     });
                     abort_event = Some(RuntimeEvent::MapAsyncComplete {
                         client_id,
@@ -1554,6 +1682,7 @@ impl WebGpuRuntime {
                     vb.map_state = ServerBufferMapState::Unmapped;
                     let was_mapped_at_creation = vb.mapped_at_creation_pending_unmap;
                     vb.mapped_at_creation_pending_unmap = false;
+                    let needs_queue_flush = was_mapped_at_creation && (buf_usage & buffer_usage::MAP_WRITE) == 0;
                     if size > 0 || was_mapped_at_creation {
                         wgpu_to_unmap = Some(PendingUnmap {
                             buffer: vb.buffer.clone(),
@@ -1561,6 +1690,7 @@ impl WebGpuRuntime {
                             map_offset: offset,
                             map_size: size,
                             slab: slab_arc,
+                            queue_to_flush: needs_queue_flush.then_some(dev_queue).flatten(),
                         });
                     }
                 }
@@ -1573,6 +1703,7 @@ impl WebGpuRuntime {
             map_offset: map_off,
             map_size: map_sz,
             slab: slab_arc,
+            queue_to_flush,
         }) = wgpu_to_unmap
         {
             if mode == map_mode::WRITE && map_sz > 0 {
@@ -1581,21 +1712,38 @@ impl WebGpuRuntime {
                     && buf_off >= map_off
                     && buf_off.saturating_add(sz) <= map_off.saturating_add(map_sz)
                     && let Some(slab) = slab_arc
+                    && let Ok(mut view) = wgpu_buf.slice(buf_off..buf_off + sz).get_mapped_range_mut()
                 {
-                    let mut view = wgpu_buf.slice(buf_off..buf_off + sz).get_mapped_range_mut();
-                    let _ = slab.lock().unwrap().copy_to(slab_off as usize, &mut view);
+                    let slab_guard = slab.lock().unwrap();
+                    let mut scratch = [0u8; 65536];
+                    let mut written = 0usize;
+                    let total = sz as usize;
+                    while written < total {
+                        let n = (total - written).min(scratch.len());
+                        if slab_guard
+                            .copy_to(slab_off as usize + written, &mut scratch[..n])
+                            .is_err()
+                        {
+                            break;
+                        }
+                        view.slice(written..written + n).copy_from_slice(&scratch[..n]);
+                        written += n;
+                    }
                 } else if let Some((buf_off, data)) = write_flush_inline
                     && !data.is_empty()
                     && buf_off >= map_off
                     && buf_off.saturating_add(data.len() as u64) <= map_off.saturating_add(map_sz)
-                {
-                    let mut view = wgpu_buf
+                    && let Ok(mut view) = wgpu_buf
                         .slice(buf_off..buf_off + data.len() as u64)
-                        .get_mapped_range_mut();
+                        .get_mapped_range_mut()
+                {
                     view.copy_from_slice(data);
                 }
             }
             wgpu_buf.unmap();
+            if let Some(q) = queue_to_flush {
+                let _ = q.submit(std::iter::empty());
+            }
         }
 
         self.emit_single(abort_event);
@@ -1627,7 +1775,11 @@ impl WebGpuRuntime {
                 }
                 wgpu_to_destroy = Some(vb.buffer.clone());
                 release = Some((dev_id, vb.size));
-                *rec = BufferRecord::Destroyed { device_id: dev_id };
+                *rec = BufferRecord::Destroyed {
+                    device_id: dev_id,
+                    size: vb.size,
+                    usage: vb.usage,
+                };
             }
             if let Some((dev_id, sz)) = release {
                 guard.quotas.release_gpu_bytes(client_id, dev_id, sz);
@@ -1857,14 +2009,38 @@ impl WebGpuRuntime {
                     },
                     multisampled: *multisampled,
                 },
-                BindingLayoutKindDesc::StorageTexture { .. } => {
-                    validation_err = Some("Unsupported storage texture format in bind group layout".to_owned());
-                    break;
-                }
+                BindingLayoutKindDesc::StorageTexture {
+                    access,
+                    format,
+                    view_dimension,
+                } => match parse_wgpu_texture_format(format) {
+                    Some(wgpu_fmt) => wgpu::BindingType::StorageTexture {
+                        access: match access {
+                            1 => wgpu::StorageTextureAccess::ReadOnly,
+                            2 => wgpu::StorageTextureAccess::ReadWrite,
+                            _ => wgpu::StorageTextureAccess::WriteOnly,
+                        },
+                        format: wgpu_fmt,
+                        view_dimension: match view_dimension {
+                            0 => wgpu::TextureViewDimension::D1,
+                            2 => wgpu::TextureViewDimension::D2Array,
+                            3 => wgpu::TextureViewDimension::Cube,
+                            4 => wgpu::TextureViewDimension::CubeArray,
+                            5 => wgpu::TextureViewDimension::D3,
+                            _ => wgpu::TextureViewDimension::D2,
+                        },
+                    },
+                    None => {
+                        validation_err = Some(format!(
+                            "Unsupported storage texture format '{format}' in bind group layout"
+                        ));
+                        break;
+                    }
+                },
             };
             wgpu_entries.push(wgpu::BindGroupLayoutEntry {
                 binding: e.binding,
-                visibility: wgpu::ShaderStages::from_bits_truncate(e.visibility),
+                visibility: wire_shader_stage_to_wgpu(e.visibility),
                 ty,
                 count: None,
             });
@@ -1954,14 +2130,18 @@ impl WebGpuRuntime {
                     dev.limits.max_bind_groups
                 ))
             } else {
-                let mut resolved = Vec::with_capacity(bind_group_layouts.len());
+                let mut resolved: Vec<Option<wgpu::BindGroupLayout>> = Vec::with_capacity(bind_group_layouts.len());
                 let mut bad = None;
                 for id in bind_group_layouts {
+                    if !id.is_valid() {
+                        resolved.push(None);
+                        continue;
+                    }
                     match client.bind_group_layouts.get(id) {
                         Some(BindGroupLayoutRecord::Valid {
                             device_id: bgl_dev,
                             layout,
-                        }) if *bgl_dev == device_id => resolved.push(layout.clone()),
+                        }) if *bgl_dev == device_id => resolved.push(Some(layout.clone())),
                         Some(BindGroupLayoutRecord::Invalid { reason, .. }) => {
                             bad = Some(format!("PipelineLayout references invalid BindGroupLayout: {reason}"));
                             break;
@@ -2002,12 +2182,12 @@ impl WebGpuRuntime {
             }
         };
 
-        let refs: Vec<&wgpu::BindGroupLayout> = bgls.iter().collect();
+        let refs: Vec<Option<&wgpu::BindGroupLayout>> = bgls.iter().map(Option::as_ref).collect();
         let created = run_scoped_wgpu_op(&wgpu_dev, || {
             wgpu_dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: (!label.is_empty()).then_some(label),
                 bind_group_layouts: &refs,
-                push_constant_ranges: &[],
+                immediate_size: 0,
             })
         });
 
@@ -2100,7 +2280,10 @@ impl WebGpuRuntime {
             match shader {
                 Ok((explicit_layout, wgpu_sm, validated_sm)) => {
                     match validate_compute_entry_point(&validated_sm, desc.entry_point.as_deref(), &limits) {
-                        Ok(ep) => Ok((wgpu_dev, explicit_layout, wgpu_sm, ep.name.clone())),
+                        Ok(ep) => match validate_pipeline_overrides(&validated_sm, &desc.constants) {
+                            Ok(()) => Ok((wgpu_dev, explicit_layout, wgpu_sm, ep.name.clone())),
+                            Err(msg) => Err(CreatePipelineFailure::Validation(msg)),
+                        },
                         Err(msg) => Err(CreatePipelineFailure::Validation(msg)),
                     }
                 }
@@ -2610,6 +2793,61 @@ impl WebGpuRuntime {
         }
     }
 
+    pub fn finish_command_encoder(
+        &self,
+        client_id: ClientId,
+        device_id: DeviceId,
+        command_buffer_id: CommandBufferId,
+        encoded: EncodedCommandBuffer,
+    ) {
+        let ev = {
+            let mut guard = self.inner.lock().unwrap();
+            let validation_err = {
+                let Some(client) = guard.clients.get(&client_id) else {
+                    return;
+                };
+                let Some(dev) = client.devices.get(&device_id) else {
+                    return;
+                };
+                if dev.is_lost {
+                    None
+                } else if let Some(ref enc_err) = encoded.encoder_validation_error {
+                    Some(GpuErrorPayload {
+                        kind: GpuErrorKind::Validation,
+                        message: enc_err.clone(),
+                    })
+                } else {
+                    Self::prevalidate_command_buffer(
+                        client,
+                        device_id,
+                        &encoded,
+                        dev.limits.max_compute_workgroups_per_dimension,
+                        false,
+                    )
+                    .err()
+                }
+            };
+
+            let client = guard.clients.entry(client_id).or_default();
+            if let Some(err) = validation_err {
+                client.command_buffers.insert(
+                    command_buffer_id,
+                    CommandBufferRecord::Invalid {
+                        device_id,
+                        reason: err.message.clone(),
+                    },
+                );
+                guard.record_device_error(client_id, device_id, err)
+            } else {
+                client
+                    .command_buffers
+                    .insert(command_buffer_id, CommandBufferRecord::Valid { device_id, encoded });
+                None
+            }
+        };
+        self.emit_single(ev);
+    }
+
     /// Execute a batched queue submission (`writeBuffer` batch + encoded `GPUCommandBuffer`s) on `queue_id`.
     pub fn submit_batch(&self, client_id: ClientId, queue_id: QueueId, batch: &SubmitBatch) {
         let mut events = Vec::new();
@@ -2672,10 +2910,18 @@ impl WebGpuRuntime {
                                 .ok_or_else(|| format!("Unknown shared-memory upload slab {}", slab_id.0))?;
                             let nz_size = NonZeroU64::new(*size).unwrap();
                             if let Some(mut view) = wgpu_queue.write_buffer_with(&vb.buffer, *buffer_offset, nz_size) {
-                                slab.lock()
-                                    .unwrap()
-                                    .copy_to(*slab_offset as usize, &mut view)
-                                    .map_err(str::to_owned)?;
+                                let slab_guard = slab.lock().unwrap();
+                                let mut scratch = [0u8; 65536];
+                                let mut written = 0usize;
+                                let total = *size as usize;
+                                while written < total {
+                                    let n = (total - written).min(scratch.len());
+                                    slab_guard
+                                        .copy_to(*slab_offset as usize + written, &mut scratch[..n])
+                                        .map_err(str::to_owned)?;
+                                    view.slice(written..written + n).copy_from_slice(&scratch[..n]);
+                                    written += n;
+                                }
                             } else {
                                 let mut tmp = vec![0u8; *size as usize];
                                 slab.lock()
@@ -2723,13 +2969,77 @@ impl WebGpuRuntime {
 
             // 2. Validate and encode all command buffers in the `queue.submit([...])` call.
             // Per W3C WebGPU §16.1: if ANY command buffer in `submit(commandBuffers)` fails validation,
-            // the ENTIRE `submit()` call is a no-op and records a validation error!
-            if !batch.command_buffers.is_empty() {
-                let mut submit_validation_err: Option<GpuErrorPayload> = None;
+            // the ENTIRE `submit()` call is a no-op and records a validation error, while ALL passed
+            // command buffers become consumed.
+            let mut resolved_cbs: Vec<EncodedCommandBuffer> =
+                Vec::with_capacity(batch.command_buffers.len() + batch.command_buffer_ids.len());
+            let mut submit_validation_err: Option<GpuErrorPayload> = None;
 
-                {
+            if !batch.command_buffer_ids.is_empty() {
+                let client = guard.clients.get_mut(&client_id).unwrap();
+                for &cb_id in &batch.command_buffer_ids {
+                    let prev = client
+                        .command_buffers
+                        .get_mut(&cb_id)
+                        .map(|rec| core::mem::replace(rec, CommandBufferRecord::Consumed));
+                    match prev {
+                        Some(CommandBufferRecord::Valid {
+                            device_id: cb_dev,
+                            encoded,
+                        }) if cb_dev == device_id => {
+                            resolved_cbs.push(encoded);
+                        }
+                        Some(CommandBufferRecord::Valid { .. }) => {
+                            if submit_validation_err.is_none() {
+                                submit_validation_err = Some(GpuErrorPayload {
+                                    kind: GpuErrorKind::Validation,
+                                    message: "GPUQueue.submit() command buffer belongs to another GPUDevice".to_owned(),
+                                });
+                            }
+                        }
+                        Some(CommandBufferRecord::Invalid {
+                            device_id: cb_dev,
+                            reason,
+                        }) => {
+                            if submit_validation_err.is_none() {
+                                let msg = if cb_dev != device_id {
+                                    "GPUQueue.submit() command buffer belongs to another GPUDevice".to_owned()
+                                } else {
+                                    reason
+                                };
+                                submit_validation_err = Some(GpuErrorPayload {
+                                    kind: GpuErrorKind::Validation,
+                                    message: msg,
+                                });
+                            }
+                        }
+                        Some(CommandBufferRecord::Consumed) => {
+                            if submit_validation_err.is_none() {
+                                submit_validation_err = Some(GpuErrorPayload {
+                                    kind: GpuErrorKind::Validation,
+                                    message: "GPUQueue.submit() command buffer has already been submitted".to_owned(),
+                                });
+                            }
+                        }
+                        None => {
+                            if submit_validation_err.is_none() {
+                                submit_validation_err = Some(GpuErrorPayload {
+                                    kind: GpuErrorKind::Validation,
+                                    message: "GPUQueue.submit() command buffer is invalid or unknown".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for cb in &batch.command_buffers {
+                resolved_cbs.push(cb.clone());
+            }
+
+            if !resolved_cbs.is_empty() || submit_validation_err.is_some() {
+                if submit_validation_err.is_none() {
                     let client = guard.clients.get(&client_id).unwrap();
-                    for cb in &batch.command_buffers {
+                    for cb in &resolved_cbs {
                         if let Some(enc_err) = &cb.encoder_validation_error {
                             submit_validation_err = Some(GpuErrorPayload {
                                 kind: GpuErrorKind::Validation,
@@ -2738,7 +3048,7 @@ impl WebGpuRuntime {
                             break;
                         }
                         if let Err(err) =
-                            Self::prevalidate_command_buffer(client, device_id, cb, max_workgroups_per_dim)
+                            Self::prevalidate_command_buffer(client, device_id, cb, max_workgroups_per_dim, true)
                         {
                             submit_validation_err = Some(err);
                             break;
@@ -2755,13 +3065,13 @@ impl WebGpuRuntime {
                     // `wgpu-core` opens one MTLCommandBuffer per pass. Chunking at 512 commands keeps normal batches
                     // single-submit while preventing multi-thousand-pass batches from deadlocking Metal's queue.
                     const MAX_COMMANDS_PER_HAL_ENCODER: usize = 512;
-                    let total_cmds: usize = batch.command_buffers.iter().map(|cb| cb.commands.len()).sum();
+                    let total_cmds: usize = resolved_cbs.iter().map(|cb| cb.commands.len()).sum();
                     let client = guard.clients.get(&client_id).unwrap();
 
                     let sub_res = run_scoped_wgpu_op(&wgpu_dev, || {
                         if total_cmds <= MAX_COMMANDS_PER_HAL_ENCODER {
-                            let mut compiled_cbs = Vec::with_capacity(batch.command_buffers.len());
-                            for cb in &batch.command_buffers {
+                            let mut compiled_cbs = Vec::with_capacity(resolved_cbs.len());
+                            for cb in &resolved_cbs {
                                 compiled_cbs.push(Self::encode_command_slice(
                                     client,
                                     &wgpu_dev,
@@ -2771,19 +3081,18 @@ impl WebGpuRuntime {
                             }
                             wgpu_queue.submit(compiled_cbs);
                         } else {
-                            let total_chunks: usize = batch
-                                .command_buffers
+                            let total_chunks: usize = resolved_cbs
                                 .iter()
                                 .map(|cb| cb.commands.len().div_ceil(MAX_COMMANDS_PER_HAL_ENCODER).max(1))
                                 .sum();
                             let mut chunk_idx = 0usize;
-                            for cb in &batch.command_buffers {
+                            for cb in &resolved_cbs {
                                 if cb.commands.is_empty() {
                                     let wgpu_cb = Self::encode_command_slice(client, &wgpu_dev, &cb.label, &[]);
                                     wgpu_queue.submit(std::iter::once(wgpu_cb));
                                     chunk_idx += 1;
                                     if chunk_idx < total_chunks {
-                                        let _ = wgpu_dev.poll(wgpu::PollType::Wait);
+                                        let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
                                     }
                                 } else {
                                     for chunk in cb.commands.chunks(MAX_COMMANDS_PER_HAL_ENCODER) {
@@ -2791,7 +3100,7 @@ impl WebGpuRuntime {
                                         wgpu_queue.submit(std::iter::once(wgpu_cb));
                                         chunk_idx += 1;
                                         if chunk_idx < total_chunks {
-                                            let _ = wgpu_dev.poll(wgpu::PollType::Wait);
+                                            let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
                                         }
                                     }
                                 }
@@ -2864,13 +3173,15 @@ impl WebGpuRuntime {
         }
     }
 
-    fn require_unmapped_valid_buffer<'a>(
-        client: &'a ClientTable,
+    /// Returns `(byte_size, usage)` of a valid (or, when `check_submit_state == false`, destroyed) buffer.
+    fn require_buffer_for_command(
+        client: &ClientTable,
         device_id: DeviceId,
         buffer_id: BufferId,
         required_usage: u32,
         op_name: &str,
-    ) -> Result<&'a ValidBuffer, GpuErrorPayload> {
+        check_submit_state: bool,
+    ) -> Result<u64, GpuErrorPayload> {
         let mk_err = |msg: String| GpuErrorPayload {
             kind: GpuErrorKind::Validation,
             message: msg,
@@ -2880,12 +3191,29 @@ impl WebGpuRuntime {
         };
         match rec {
             BufferRecord::Invalid { reason, .. } => Err(mk_err(format!("{op_name}: GPUBuffer is invalid ({reason})"))),
-            BufferRecord::Destroyed { .. } => Err(mk_err(format!("{op_name}: GPUBuffer was destroyed"))),
+            BufferRecord::Destroyed {
+                device_id: b_dev,
+                size,
+                usage,
+            } => {
+                if *b_dev != device_id {
+                    return Err(mk_err(format!("{op_name}: GPUBuffer belongs to another GPUDevice")));
+                }
+                if check_submit_state {
+                    return Err(mk_err(format!("{op_name}: GPUBuffer was destroyed")));
+                }
+                if (*usage & required_usage) != required_usage {
+                    return Err(mk_err(format!(
+                        "{op_name}: GPUBuffer usage 0x{usage:x} missing required flags 0x{required_usage:x}"
+                    )));
+                }
+                Ok(*size)
+            }
             BufferRecord::Valid(vb) => {
                 if vb.device_id != device_id {
                     return Err(mk_err(format!("{op_name}: GPUBuffer belongs to another GPUDevice")));
                 }
-                if vb.map_state != ServerBufferMapState::Unmapped {
+                if check_submit_state && vb.map_state != ServerBufferMapState::Unmapped {
                     return Err(mk_err(format!(
                         "{op_name}: GPUBuffer is currently mapped or pending mapping"
                     )));
@@ -2896,7 +3224,7 @@ impl WebGpuRuntime {
                         vb.usage
                     )));
                 }
-                Ok(vb)
+                Ok(vb.size)
             }
         }
     }
@@ -2904,16 +3232,16 @@ impl WebGpuRuntime {
     fn prevalidate_command_buffer(
         client: &ClientTable,
         device_id: DeviceId,
-        cb: &libwebgpu_wire::EncodedCommandBuffer,
+        cb: &EncodedCommandBuffer,
         max_workgroups_per_dim: u32,
+        check_submit_state: bool,
     ) -> Result<(), GpuErrorPayload> {
         let mk_val = |msg: String| GpuErrorPayload {
             kind: GpuErrorKind::Validation,
             message: msg,
         };
 
-        // Pre-validate every referenced resource, buffer state, bounds, alignment, and workgroup count
-        // before encoding on `wgpu::Device`.
+        // Pre-validate every referenced resource, buffer state, bounds, alignment, and workgroup count.
         for cmd in &cb.commands {
             match cmd {
                 EncodedGpuCmd::CopyBufferToBuffer {
@@ -2923,19 +3251,26 @@ impl WebGpuRuntime {
                     dst_offset,
                     size,
                 } => {
-                    let src_vb = Self::require_unmapped_valid_buffer(
+                    if src == dst {
+                        return Err(mk_val(
+                            "copyBufferToBuffer source and destination must not be the same GPUBuffer".to_owned(),
+                        ));
+                    }
+                    let src_size = Self::require_buffer_for_command(
                         client,
                         device_id,
                         *src,
                         buffer_usage::COPY_SRC,
                         "copyBufferToBuffer(src)",
+                        check_submit_state,
                     )?;
-                    let dst_vb = Self::require_unmapped_valid_buffer(
+                    let dst_size = Self::require_buffer_for_command(
                         client,
                         device_id,
                         *dst,
                         buffer_usage::COPY_DST,
                         "copyBufferToBuffer(dst)",
+                        check_submit_state,
                     )?;
                     if !src_offset.is_multiple_of(4) || !dst_offset.is_multiple_of(4) || !size.is_multiple_of(4) {
                         return Err(mk_val(
@@ -2948,34 +3283,29 @@ impl WebGpuRuntime {
                     let dst_end = dst_offset
                         .checked_add(*size)
                         .ok_or_else(|| mk_val("copyBufferToBuffer dst range overflow".to_owned()))?;
-                    if src_end > src_vb.size || dst_end > dst_vb.size {
+                    if src_end > src_size || dst_end > dst_size {
                         return Err(mk_val(format!(
-                            "copyBufferToBuffer out of bounds (src {src_offset}..{src_end}/{}, dst {dst_offset}..{dst_end}/{})",
-                            src_vb.size, dst_vb.size
+                            "copyBufferToBuffer out of bounds (src {src_offset}..{src_end}/{src_size}, dst {dst_offset}..{dst_end}/{dst_size})"
                         )));
-                    }
-                    if src == dst && *size > 0 && src_offset < &dst_end && dst_offset < &src_end {
-                        return Err(mk_val(
-                            "copyBufferToBuffer within the same GPUBuffer must not overlap".to_owned(),
-                        ));
                     }
                 }
                 EncodedGpuCmd::ClearBuffer { buffer, offset, size } => {
-                    let vb = Self::require_unmapped_valid_buffer(
+                    let buf_size = Self::require_buffer_for_command(
                         client,
                         device_id,
                         *buffer,
                         buffer_usage::COPY_DST,
                         "clearBuffer",
+                        check_submit_state,
                     )?;
-                    if *offset > vb.size {
+                    if *offset > buf_size {
                         return Err(mk_val("clearBuffer offset exceeds buffer size".to_owned()));
                     }
-                    let eff_size = size.unwrap_or(vb.size - *offset);
+                    let eff_size = size.unwrap_or(buf_size - *offset);
                     if !offset.is_multiple_of(4) || !eff_size.is_multiple_of(4) {
                         return Err(mk_val("clearBuffer offset and size must be multiples of 4".to_owned()));
                     }
-                    if offset.checked_add(eff_size).is_none_or(|end| end > vb.size) {
+                    if offset.checked_add(eff_size).is_none_or(|end| end > buf_size) {
                         return Err(mk_val("clearBuffer range exceeds buffer size".to_owned()));
                     }
                 }
@@ -2986,12 +3316,13 @@ impl WebGpuRuntime {
                     destination,
                     destination_offset,
                 } => {
-                    let dst_vb = Self::require_unmapped_valid_buffer(
+                    let dst_size = Self::require_buffer_for_command(
                         client,
                         device_id,
                         *destination,
                         buffer_usage::QUERY_RESOLVE,
                         "resolveQuerySet",
+                        check_submit_state,
                     )?;
                     if !destination_offset.is_multiple_of(256) {
                         return Err(mk_val(
@@ -3005,7 +3336,10 @@ impl WebGpuRuntime {
                             ..
                         }) if *q_dev == device_id => *count,
                         Some(QuerySetRecord::Destroyed) => {
-                            return Err(mk_val("resolveQuerySet references destroyed QuerySet".to_owned()));
+                            if check_submit_state {
+                                return Err(mk_val("resolveQuerySet references destroyed QuerySet".to_owned()));
+                            }
+                            0
                         }
                         Some(QuerySetRecord::Invalid { reason }) => {
                             return Err(mk_val(format!("resolveQuerySet references invalid QuerySet: {reason}")));
@@ -3016,18 +3350,20 @@ impl WebGpuRuntime {
                             ));
                         }
                     };
-                    let q_end = first_query
-                        .checked_add(*query_count)
-                        .ok_or_else(|| mk_val("resolveQuerySet query range overflow".to_owned()))?;
-                    if q_end > qs_count {
-                        return Err(mk_val(format!(
-                            "resolveQuerySet range ({first_query}..{q_end}) exceeds QuerySet count ({qs_count})"
-                        )));
+                    if qs_count > 0 {
+                        let q_end = first_query
+                            .checked_add(*query_count)
+                            .ok_or_else(|| mk_val("resolveQuerySet query range overflow".to_owned()))?;
+                        if q_end > qs_count {
+                            return Err(mk_val(format!(
+                                "resolveQuerySet range ({first_query}..{q_end}) exceeds QuerySet count ({qs_count})"
+                            )));
+                        }
                     }
                     let byte_needed = u64::from(*query_count).saturating_mul(8);
                     if destination_offset
                         .checked_add(byte_needed)
-                        .is_none_or(|end| end > dst_vb.size)
+                        .is_none_or(|end| end > dst_size)
                     {
                         return Err(mk_val("resolveQuerySet destination buffer too small".to_owned()));
                     }
@@ -3107,12 +3443,13 @@ impl WebGpuRuntime {
                                     ..
                                 }) if *bg_dev == device_id => {
                                     for &(buf_id, _) in referenced_buffers {
-                                        Self::require_unmapped_valid_buffer(
+                                        Self::require_buffer_for_command(
                                             client,
                                             device_id,
                                             buf_id,
                                             0,
                                             "ComputePass bindGroup buffer",
+                                            check_submit_state,
                                         )?;
                                     }
                                 }
@@ -3152,15 +3489,16 @@ impl WebGpuRuntime {
                                             .to_owned(),
                                     ));
                                 }
-                                let vb = Self::require_unmapped_valid_buffer(
+                                let buf_size = Self::require_buffer_for_command(
                                     client,
                                     device_id,
                                     *indirect_buffer,
                                     buffer_usage::INDIRECT,
                                     "dispatchWorkgroupsIndirect",
+                                    check_submit_state,
                                 )?;
                                 if !indirect_offset.is_multiple_of(4)
-                                    || indirect_offset.checked_add(12).is_none_or(|end| end > vb.size)
+                                    || indirect_offset.checked_add(12).is_none_or(|end| end > buf_size)
                                 {
                                     return Err(mk_val(
                                         "dispatchWorkgroupsIndirect offset misaligned or out of bounds".to_owned(),

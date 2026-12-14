@@ -120,7 +120,7 @@ impl GPUBuffer {
             ClientBufferState::Unmapped
         };
 
-        Ok(allocate(vm, |_| Self {
+        let buf = allocate(vm, |_| Self {
             device,
             buffer_id,
             size,
@@ -130,7 +130,11 @@ impl GPUBuffer {
             map_generation: Cell::new(0),
             state: GcRefCell::new(initial_state),
             label: LabelSlot::new(label),
-        }))
+        });
+        if mapped_at_creation {
+            device.register_active_mapped_buffer(vm, buf);
+        }
+        Ok(buf)
     }
 
     pub(crate) fn device(&self) -> Ref<GPUDevice> {
@@ -295,6 +299,7 @@ impl GPUBuffer {
             offset,
             size: map_size,
         };
+        this.device.register_active_mapped_buffer(vm, *this);
 
         let buffer_root: CellRoot<EmbedderCell<Wrapped<Self>>> = CellRoot::new(*this);
         client.map_buffer_async(
@@ -309,7 +314,7 @@ impl GPUBuffer {
                 let buf = buffer_root.cell();
                 let realm = buf.device.realm();
                 settle_in_webgpu_realm(realm, |vm| {
-                    buf.complete_pending_map(vm, generation, status, &err_msg);
+                    GPUBuffer::complete_pending_map(&buf, vm, generation, status, &err_msg);
                 });
             }),
         );
@@ -317,9 +322,15 @@ impl GPUBuffer {
         Ok(promise.load(cx))
     }
 
-    fn complete_pending_map(&self, vm: &Vm, expected_generation: u64, status: MapAsyncStatus, err_msg: &str) {
+    fn complete_pending_map(
+        this: &Ref<Self>,
+        vm: &Vm,
+        expected_generation: u64,
+        status: MapAsyncStatus,
+        err_msg: &str,
+    ) {
         let pending_info = {
-            let current = self.state.borrow();
+            let current = this.state.borrow();
             match &*current {
                 ClientBufferState::Pending {
                     promise,
@@ -343,7 +354,7 @@ impl GPUBuffer {
                 } else {
                     Vec::new()
                 };
-                *self.state.borrow_mut(vm) = ClientBufferState::Mapped {
+                *this.state.borrow_mut(vm) = ClientBufferState::Mapped {
                     mode,
                     offset,
                     size,
@@ -354,7 +365,8 @@ impl GPUBuffer {
                 promise.resolve(vm, ());
             }
             MapAsyncStatus::Aborted => {
-                *self.state.borrow_mut(vm) = ClientBufferState::Unmapped;
+                *this.state.borrow_mut(vm) = ClientBufferState::Unmapped;
+                this.device.unregister_active_mapped_buffer(vm, *this);
                 promise.reject_with_exception(
                     vm,
                     Exception::Dom(
@@ -368,7 +380,8 @@ impl GPUBuffer {
                 );
             }
             MapAsyncStatus::ValidationError | MapAsyncStatus::DeviceLost => {
-                *self.state.borrow_mut(vm) = ClientBufferState::Unmapped;
+                *this.state.borrow_mut(vm) = ClientBufferState::Unmapped;
+                this.device.unregister_active_mapped_buffer(vm, *this);
                 promise.reject_with_exception(
                     vm,
                     Exception::Dom(
@@ -477,20 +490,27 @@ impl GPUBuffer {
         Ok(ab)
     }
 
-    pub(crate) fn unmap(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        self.unmap_internal(cx.vm(), true);
+    pub(crate) fn unmap(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        this.unmap_internal(cx.vm(), true);
+        this.device.unregister_active_mapped_buffer(cx.vm(), *this);
         Ok(())
     }
 
-    pub(crate) fn destroy(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    pub(crate) fn destroy(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         let vm = cx.vm();
-        self.unmap_internal(vm, false);
-        if !self.destroyed.replace(true)
-            && let Some(client) = self.device.live_client()
+        this.unmap_internal(vm, false);
+        this.device.unregister_active_mapped_buffer(vm, *this);
+        if !this.destroyed.replace(true)
+            && let Some(client) = this.device.live_client()
         {
-            client.destroy_buffer(self.buffer_id);
+            client.destroy_buffer(this.buffer_id);
         }
         Ok(())
+    }
+
+    pub(crate) fn detach_on_device_destroy(&self, vm: &Vm) {
+        self.unmap_internal(vm, false);
+        self.destroyed.set(true);
     }
 
     fn unmap_internal(&self, vm: &Vm, flush_writes: bool) {

@@ -11,6 +11,7 @@ use core::cell::RefCell;
 use libjs_rust::api::{Gc, Trace, TypedArrayBase, Vm};
 use libwebgpu_wire::{
     BindGroupId, ComputePassCmd, ComputePassTimestampWritesDesc, MAX_DYNAMIC_OFFSETS, MAX_OPS_PER_COMPUTE_PASS,
+    buffer_usage,
 };
 
 use crate::bindings::conversions::{BufferSource, UsvString, with_bytes_of_buffer};
@@ -236,13 +237,21 @@ impl GPUComputePassEncoder {
         workgroup_count_y: u32,
         workgroup_count_z: u32,
     ) -> WebIdlResult<()> {
+        let max_dim = self.encoder.device().raw_limits().max_compute_workgroups_per_dimension;
+        let err = if workgroup_count_x > max_dim || workgroup_count_y > max_dim || workgroup_count_z > max_dim {
+            Some(format!(
+                "dispatchWorkgroups({workgroup_count_x}, {workgroup_count_y}, {workgroup_count_z}) exceeds maxComputeWorkgroupsPerDimension ({max_dim})"
+            ))
+        } else {
+            None
+        };
         self.record_op(
             ComputePassCmd::DispatchWorkgroups {
                 x: workgroup_count_x,
                 y: workgroup_count_y,
                 z: workgroup_count_z,
             },
-            None,
+            err,
         );
         Ok(())
     }
@@ -257,6 +266,14 @@ impl GPUComputePassEncoder {
             Some("dispatchWorkgroupsIndirect() indirectBuffer belongs to another GPUDevice".to_owned())
         } else if indirect_buffer.is_invalid() {
             Some("dispatchWorkgroupsIndirect() indirectBuffer is invalid".to_owned())
+        } else if (indirect_buffer.usage_flags() & buffer_usage::INDIRECT) == 0 {
+            Some("dispatchWorkgroupsIndirect() indirectBuffer lacks INDIRECT usage".to_owned())
+        } else if !indirect_offset.is_multiple_of(4)
+            || indirect_offset
+                .checked_add(12)
+                .is_none_or(|end| end > indirect_buffer.byte_size())
+        {
+            Some("dispatchWorkgroupsIndirect() offset is misaligned or out of bounds".to_owned())
         } else {
             self.encoder.track_buffer(cx.vm(), indirect_buffer);
             None

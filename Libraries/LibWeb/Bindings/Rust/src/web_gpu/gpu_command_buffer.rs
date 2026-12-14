@@ -6,10 +6,10 @@
 
 //! GPUCommandBuffer, https://www.w3.org/TR/webgpu/#gpucommandbuffer
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 
 use libjs_rust::api::{Trace, Vm};
-use libwebgpu_wire::EncodedCommandBuffer;
+use libwebgpu_wire::CommandBufferId;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
@@ -29,7 +29,7 @@ pub(crate) struct GPUCommandBuffer {
     device: Ref<GPUDevice>,
     referenced_buffers: Vec<Ref<GPUBuffer>>,
     #[gc(untraced)]
-    encoded: RefCell<Option<EncodedCommandBuffer>>,
+    command_buffer_id: CommandBufferId,
     consumed: Cell<bool>,
     invalid: bool,
     #[gc(untraced)]
@@ -42,7 +42,7 @@ impl GPUCommandBuffer {
     pub(crate) fn create(
         vm: &Vm,
         device: Ref<GPUDevice>,
-        encoded: EncodedCommandBuffer,
+        command_buffer_id: CommandBufferId,
         referenced_buffers: Vec<Ref<GPUBuffer>>,
         invalid: bool,
         label: &UsvString,
@@ -50,7 +50,7 @@ impl GPUCommandBuffer {
         allocate(vm, |_| Self {
             device,
             referenced_buffers,
-            encoded: RefCell::new(Some(encoded)),
+            command_buffer_id,
             consumed: Cell::new(false),
             invalid,
             label: LabelSlot::new(label),
@@ -69,11 +69,11 @@ impl GPUCommandBuffer {
         &self.referenced_buffers
     }
 
-    pub(crate) fn mark_consumed_and_take(&self) -> Option<EncodedCommandBuffer> {
+    pub(crate) fn mark_consumed_and_take_id(&self) -> Option<CommandBufferId> {
         if self.consumed.replace(true) {
             return None;
         }
-        self.encoded.borrow_mut().take()
+        Some(self.command_buffer_id)
     }
 
     pub(crate) fn label(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {

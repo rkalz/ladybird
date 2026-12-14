@@ -72,7 +72,7 @@ impl GPUQueue {
         let dev = self.device();
 
         // Per W3C WebGPU §16.1, ALL passed command buffers become consumed on `submit()`, even if one fails validation.
-        let mut encoded_list = Vec::with_capacity(command_buffers.len());
+        let mut cmd_buf_ids = Vec::with_capacity(command_buffers.len());
         let mut validation_error: Option<String> = None;
 
         for cmd_buf in command_buffers.values().iter() {
@@ -90,14 +90,12 @@ impl GPUQueue {
                     );
                 }
             }
-            match cmd_buf.mark_consumed_and_take() {
-                Some(enc) => {
-                    if let Some(ref enc_err) = enc.encoder_validation_error
-                        && validation_error.is_none()
-                    {
-                        validation_error = Some(enc_err.clone());
+            match cmd_buf.mark_consumed_and_take_id() {
+                Some(cb_id) => {
+                    if !cb_id.is_valid() && validation_error.is_none() {
+                        validation_error = Some("GPUQueue.submit() command buffer is invalid".to_owned());
                     }
-                    encoded_list.push(enc);
+                    cmd_buf_ids.push(cb_id);
                 }
                 None => {
                     if validation_error.is_none() {
@@ -114,7 +112,7 @@ impl GPUQueue {
         }
 
         if let Some(client) = dev.live_client() {
-            client.submit_command_buffers(self.queue_id.get(), encoded_list);
+            client.submit_finished_command_buffers(self.queue_id.get(), cmd_buf_ids);
         }
         Ok(())
     }
