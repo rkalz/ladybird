@@ -66,20 +66,12 @@ impl LabelSlot {
         Self(RefCell::new(initial.clone()))
     }
 
-    pub(crate) fn from_utf8(initial: &str) -> Self {
-        Self(RefCell::new(UsvString::from_utf8(initial)))
-    }
-
     pub(crate) fn get(&self) -> UsvString {
         self.0.borrow().clone()
     }
 
     pub(crate) fn set(&self, value: UsvString) {
         *self.0.borrow_mut() = value;
-    }
-
-    pub(crate) fn to_utf8(&self) -> String {
-        self.0.borrow().to_utf8()
     }
 }
 

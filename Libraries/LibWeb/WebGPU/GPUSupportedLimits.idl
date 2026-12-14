@@ -1,4 +1,4 @@
-// https://www.w3.org/TR/webgpu/#gpusupportedlimits
+// https://gpuweb.github.io/gpuweb/#gpusupportedlimits
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUSupportedLimits {
     readonly attribute unsigned long maxTextureDimension1D;

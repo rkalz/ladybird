@@ -1,15 +1,15 @@
-// https://www.w3.org/TR/webgpu/#dictdef-gpuqueuedescriptor
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuqueuedescriptor
 dictionary GPUQueueDescriptor : GPUObjectDescriptorBase {
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpudevicedescriptor
+// https://gpuweb.github.io/gpuweb/#dictdef-gpudevicedescriptor
 dictionary GPUDeviceDescriptor : GPUObjectDescriptorBase {
     sequence<DOMString> requiredFeatures = [];
     record<DOMString, (GPUSize64 or undefined)> requiredLimits = {};
     GPUQueueDescriptor defaultQueue = {};
 };
 
-// https://www.w3.org/TR/webgpu/#gpuadapter
+// https://gpuweb.github.io/gpuweb/#gpuadapter
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUAdapter {
     [SameObject] readonly attribute GPUSupportedFeatures features;

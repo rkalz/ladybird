@@ -1,8 +1,8 @@
-// https://www.w3.org/TR/webgpu/#dictdef-gpucommandencoderdescriptor
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucommandencoderdescriptor
 dictionary GPUCommandEncoderDescriptor : GPUObjectDescriptorBase {
 };
 
-// https://www.w3.org/TR/webgpu/#gpucommandencoder
+// https://gpuweb.github.io/gpuweb/#gpucommandencoder
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUCommandEncoder {
     GPUComputePassEncoder beginComputePass(optional GPUComputePassDescriptor descriptor = {});

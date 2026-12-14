@@ -154,6 +154,10 @@ def rust_to_idl_value(
             )
         inner = rust_to_idl_value(inner_type, parameter_attributes, value, identifier, context, what)
         return f"if {value}.is_nullish() {{ Ok(None) }} else {{ {inner}.map(Some) }}"
+    optional_member = member_other_than_undefined(idl_type)
+    if optional_member is not None:
+        inner = rust_to_idl_value(optional_member, parameter_attributes, value, identifier, context, what)
+        return f"if {value}.is_undefined() {{ Ok(None) }} else {{ {inner}.map(Some) }}"
     # NB: A frozen array converts as a sequence does, https://webidl.spec.whatwg.org/#js-frozen-array, and the
     #     implementation gets the values instead of the array.
     if isinstance(idl_type, IDLParameterizedType) and idl_type.name in ("sequence", "FrozenArray"):
@@ -462,6 +466,10 @@ def rust_default_value(
         return f"Value::{constant}"
     if isinstance(member.type, IDLParameterizedType) and name == "sequence" and default_value == "[]":
         if is_sequence_of_cells(member.type, context):
+            return "MarkedVec::new(vm)"
+        return "Vec::new()"
+    if isinstance(member.type, IDLParameterizedType) and name == "record" and default_value == "{}":
+        if is_record_of_cells(member.type, context):
             return "MarkedVec::new(vm)"
         return "Vec::new()"
     dictionary = resolved_dictionary(member.type, context)

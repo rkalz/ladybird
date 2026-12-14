@@ -10,12 +10,12 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
+use crate::bindings::world::{BrandedCallContext, ToWorldValue};
 use crate::dom::event::EventInit;
 use crate::web_gpu::gpu_error::AnyGPUError;
 
@@ -72,7 +72,7 @@ impl GPUUncapturedErrorEvent {
         &self.event
     }
 
-    pub(crate) fn error<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
-        Ok(self.error.to_world_value(cx))
+    pub(crate) fn error(&self, cx: &mut BrandedCallContext<'_>) -> WebIdlResult<Value> {
+        Ok(self.error.to_world_value(cx).raw())
     }
 }

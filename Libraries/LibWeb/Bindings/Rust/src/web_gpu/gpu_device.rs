@@ -303,8 +303,9 @@ impl GPUDevice {
         Ok(())
     }
 
-    pub(crate) fn pop_error_scope(&self, cx: &mut BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
+    pub(crate) fn pop_error_scope<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
+        let promise = StoredPromise::create(vm, cx.realm());
         let Some(local_popped) = self.local_scopes.borrow_mut().pop() else {
             promise.reject_with_exception(
                 vm,
@@ -313,7 +314,7 @@ impl GPUDevice {
                     Utf16String::from_ascii(b"GPUDevice.popErrorScope() called with an empty error scope stack"),
                 ),
             );
-            return Ok(());
+            return Ok(promise.load(cx));
         };
 
         let Some(client) = self.live_client() else {
@@ -324,7 +325,7 @@ impl GPUDevice {
                 .as_ref()
                 .map(|payload| AnyGPUError::from_payload(vm, payload));
             promise.resolve(vm, local_err);
-            return Ok(());
+            return Ok(promise.load(cx));
         };
 
         let local_captured = local_popped.captured;
@@ -345,7 +346,7 @@ impl GPUDevice {
                 });
             }),
         );
-        Ok(())
+        Ok(promise.load(cx))
     }
 
     pub(crate) fn create_buffer(
@@ -704,21 +705,21 @@ impl GPUDevice {
         ))
     }
 
-    pub(crate) fn create_compute_pipeline_async(
+    pub(crate) fn create_compute_pipeline_async<'w>(
         this: &Ref<Self>,
-        cx: &mut BrandedCallContext<'_>,
-        promise: StoredPromise,
+        cx: &mut BrandedCallContext<'w>,
         descriptor: GPUComputePipelineDescriptor,
-    ) -> WebIdlResult<()> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
         let realm = cx.realm();
+        let promise = StoredPromise::create(vm, realm);
 
         let wire_desc = match Self::build_compute_pipeline_desc(this, &descriptor) {
             Ok(d) => d,
             Err(err) => {
                 let err_val = create_pipeline_error_stored(vm, realm, &err, GPUPipelineErrorReason::Validation);
                 promise.reject(vm, err_val);
-                return Ok(());
+                return Ok(promise.load(cx));
             }
         };
 
@@ -727,7 +728,7 @@ impl GPUDevice {
             let pipeline =
                 GPUComputePipeline::create(vm, *this, ComputePipelineId(0), false, &descriptor.parent.parent.label);
             promise.resolve(vm, pipeline);
-            return Ok(());
+            return Ok(promise.load(cx));
         };
 
         let label = descriptor.parent.parent.label;
@@ -761,7 +762,7 @@ impl GPUDevice {
             }),
         );
         shared_id.set(id);
-        Ok(())
+        Ok(promise.load(cx))
     }
 
     pub(crate) fn create_command_encoder(

@@ -14,7 +14,7 @@ use libwebgpu_wire::{QueueId, buffer_usage};
 
 use crate::bindings::conversions::{BufferSource, UsvString, with_bytes_of_buffer};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::world::{BrandedCallContext, StoredPromise};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::web_gpu::gpu_buffer::GPUBuffer;
 use crate::web_gpu::gpu_command_buffer::GPUCommandBuffer;
@@ -48,10 +48,6 @@ impl GPUQueue {
 
     fn device(&self) -> Ref<GPUDevice> {
         *self.device.get().expect("GPUQueue is bound to its owning GPUDevice")
-    }
-
-    pub(crate) fn id(&self) -> QueueId {
-        self.queue_id.get()
     }
 
     pub(crate) fn set_id(&self, id: QueueId) {
@@ -120,16 +116,16 @@ impl GPUQueue {
         Ok(())
     }
 
-    pub(crate) fn on_submitted_work_done(
+    pub(crate) fn on_submitted_work_done<'w>(
         &self,
-        cx: &mut BrandedCallContext<'_>,
-        promise: StoredPromise,
-    ) -> WebIdlResult<()> {
+        cx: &mut BrandedCallContext<'w>,
+    ) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
+        let promise = StoredPromise::create(vm, cx.realm());
         let dev = self.device();
         let Some(client) = dev.live_client() else {
             promise.resolve(vm, ());
-            return Ok(());
+            return Ok(promise.load(cx));
         };
 
         let rooted_promise = RootedPromise::new(vm, promise);
@@ -141,7 +137,7 @@ impl GPUQueue {
                 });
             }),
         );
-        Ok(())
+        Ok(promise.load(cx))
     }
 
     pub(crate) fn write_buffer(

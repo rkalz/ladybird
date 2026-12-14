@@ -1,4 +1,4 @@
-// https://www.w3.org/TR/webgpu/#integer-types
+// https://gpuweb.github.io/gpuweb/#integer-types
 typedef [EnforceRange] unsigned long GPUBufferDynamicOffset;
 typedef [EnforceRange] unsigned long GPUDepthBias;
 typedef [EnforceRange] unsigned long GPUFlagsConstant;
@@ -19,12 +19,12 @@ typedef unsigned long GPUShaderStageFlags;
 typedef unsigned long GPUTextureUsageFlags;
 typedef unsigned long GPUColorWriteFlags;
 
-// https://www.w3.org/TR/webgpu/#gpuobjectbase
+// https://gpuweb.github.io/gpuweb/#gpuobjectbase
 interface mixin GPUObjectBase {
     [ImplementedIn=Rust] attribute USVString label;
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpuobjectdescriptorbase
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuobjectdescriptorbase
 dictionary GPUObjectDescriptorBase {
     USVString label = "";
 };

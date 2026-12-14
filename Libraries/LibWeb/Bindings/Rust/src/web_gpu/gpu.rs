@@ -15,7 +15,7 @@ use libwebgpu_wire::PowerPreference;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::world::{BrandedCallContext, StoredPromise};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::web_gpu::RootedPromise;
 use crate::web_gpu::gpu_adapter::GPUAdapter;
 use crate::web_gpu::wgsl_language_features::WGSLLanguageFeatures;
@@ -112,24 +112,24 @@ impl GPU {
         }
     }
 
-    pub(crate) fn request_adapter(
+    pub(crate) fn request_adapter<'w>(
         &self,
-        cx: &mut BrandedCallContext<'_>,
-        promise: StoredPromise,
+        cx: &mut BrandedCallContext<'w>,
         options: GPURequestAdapterOptions,
-    ) -> WebIdlResult<()> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
+        let promise = StoredPromise::create(vm, cx.realm());
         let _ = options.xr_compatible;
 
         // Per W3C WebGPU §5.1, an unrecognized `featureLevel` resolves with `null` rather than throwing.
         if options.feature_level != "core" && options.feature_level != "compatibility" {
             promise.resolve(vm, Option::<Ref<GPUAdapter>>::None);
-            return Ok(());
+            return Ok(promise.load(cx));
         }
 
         let Ok(client) = WebGpuClient::acquire() else {
             promise.resolve(vm, Option::<Ref<GPUAdapter>>::None);
-            return Ok(());
+            return Ok(promise.load(cx));
         };
 
         let power_pref = match options.power_preference {
@@ -156,6 +156,6 @@ impl GPU {
             }),
         );
 
-        Ok(())
+        Ok(promise.load(cx))
     }
 }

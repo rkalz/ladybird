@@ -1,18 +1,18 @@
-// https://www.w3.org/TR/webgpu/#enumdef-gpubufferbindingtype
+// https://gpuweb.github.io/gpuweb/#enumdef-gpubufferbindingtype
 enum GPUBufferBindingType {
     "uniform",
     "storage",
     "read-only-storage",
 };
 
-// https://www.w3.org/TR/webgpu/#enumdef-gpusamplerbindingtype
+// https://gpuweb.github.io/gpuweb/#enumdef-gpusamplerbindingtype
 enum GPUSamplerBindingType {
     "filtering",
     "non-filtering",
     "comparison",
 };
 
-// https://www.w3.org/TR/webgpu/#enumdef-gputexturesampletype
+// https://gpuweb.github.io/gpuweb/#enumdef-gputexturesampletype
 enum GPUTextureSampleType {
     "float",
     "unfilterable-float",
@@ -21,7 +21,7 @@ enum GPUTextureSampleType {
     "uint",
 };
 
-// https://www.w3.org/TR/webgpu/#enumdef-gputextureviewdimension
+// https://gpuweb.github.io/gpuweb/#enumdef-gputextureviewdimension
 enum GPUTextureViewDimension {
     "1d",
     "2d",
@@ -31,40 +31,40 @@ enum GPUTextureViewDimension {
     "3d",
 };
 
-// https://www.w3.org/TR/webgpu/#enumdef-gpustoragetextureaccess
+// https://gpuweb.github.io/gpuweb/#enumdef-gpustoragetextureaccess
 enum GPUStorageTextureAccess {
     "write-only",
     "read-only",
     "read-write",
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpubufferbindinglayout
+// https://gpuweb.github.io/gpuweb/#dictdef-gpubufferbindinglayout
 dictionary GPUBufferBindingLayout {
     GPUBufferBindingType type = "uniform";
     boolean hasDynamicOffset = false;
     GPUSize64 minBindingSize = 0;
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpusamplerbindinglayout
+// https://gpuweb.github.io/gpuweb/#dictdef-gpusamplerbindinglayout
 dictionary GPUSamplerBindingLayout {
     GPUSamplerBindingType type = "filtering";
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gputexturebindinglayout
+// https://gpuweb.github.io/gpuweb/#dictdef-gputexturebindinglayout
 dictionary GPUTextureBindingLayout {
     GPUTextureSampleType sampleType = "float";
     GPUTextureViewDimension viewDimension = "2d";
     boolean multisampled = false;
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpustoragetexturebindinglayout
+// https://gpuweb.github.io/gpuweb/#dictdef-gpustoragetexturebindinglayout
 dictionary GPUStorageTextureBindingLayout {
     GPUStorageTextureAccess access = "write-only";
     required GPUTextureFormat format;
     GPUTextureViewDimension viewDimension = "2d";
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpubindgrouplayoutentry
+// https://gpuweb.github.io/gpuweb/#dictdef-gpubindgrouplayoutentry
 dictionary GPUBindGroupLayoutEntry {
     required GPUIndex32 binding;
     required GPUShaderStageFlags visibility;
@@ -75,12 +75,12 @@ dictionary GPUBindGroupLayoutEntry {
     GPUStorageTextureBindingLayout storageTexture;
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpubindgrouplayoutdescriptor
+// https://gpuweb.github.io/gpuweb/#dictdef-gpubindgrouplayoutdescriptor
 dictionary GPUBindGroupLayoutDescriptor : GPUObjectDescriptorBase {
     required sequence<GPUBindGroupLayoutEntry> entries;
 };
 
-// https://www.w3.org/TR/webgpu/#gpubindgrouplayout
+// https://gpuweb.github.io/gpuweb/#gpubindgrouplayout
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUBindGroupLayout {
 };

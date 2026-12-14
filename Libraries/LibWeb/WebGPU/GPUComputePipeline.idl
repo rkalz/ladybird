@@ -1,23 +1,23 @@
 typedef double GPUPipelineConstantValue;
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpuprogrammablestage
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuprogrammablestage
 dictionary GPUProgrammableStage {
     required GPUShaderModule module;
     USVString entryPoint;
     record<USVString, GPUPipelineConstantValue> constants = {};
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpupipelinedescriptorbase
+// https://gpuweb.github.io/gpuweb/#dictdef-gpupipelinedescriptorbase
 dictionary GPUPipelineDescriptorBase : GPUObjectDescriptorBase {
     required GPUPipelineLayoutOrAutoLayoutMode layout;
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpucomputepipelinedescriptor
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucomputepipelinedescriptor
 dictionary GPUComputePipelineDescriptor : GPUPipelineDescriptorBase {
     required GPUProgrammableStage compute;
 };
 
-// https://www.w3.org/TR/webgpu/#gpucomputepipeline
+// https://gpuweb.github.io/gpuweb/#gpucomputepipeline
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUComputePipeline {
     GPUBindGroupLayout getBindGroupLayout(unsigned long index);

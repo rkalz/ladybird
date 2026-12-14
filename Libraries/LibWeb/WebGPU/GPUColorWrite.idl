@@ -1,4 +1,4 @@
-// https://www.w3.org/TR/webgpu/#namespacedef-gpucolorwrite
+// https://gpuweb.github.io/gpuweb/#namespacedef-gpucolorwrite
 [Exposed=(Window, Worker), ImplementedIn=Rust]
 namespace GPUColorWrite {
     const GPUFlagsConstant RED = 0x1;

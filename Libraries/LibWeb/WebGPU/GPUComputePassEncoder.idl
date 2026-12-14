@@ -1,16 +1,16 @@
-// https://www.w3.org/TR/webgpu/#dictdef-gpucomputepasstimestampwrites
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucomputepasstimestampwrites
 dictionary GPUComputePassTimestampWrites {
     required GPUQuerySet querySet;
     GPUSize32 beginningOfPassWriteIndex;
     GPUSize32 endOfPassWriteIndex;
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpucomputepassdescriptor
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucomputepassdescriptor
 dictionary GPUComputePassDescriptor : GPUObjectDescriptorBase {
     GPUComputePassTimestampWrites timestampWrites;
 };
 
-// https://www.w3.org/TR/webgpu/#gpucomputepassencoder
+// https://gpuweb.github.io/gpuweb/#gpucomputepassencoder
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUComputePassEncoder {
     undefined setPipeline(GPUComputePipeline pipeline);

@@ -1,4 +1,4 @@
-// https://www.w3.org/TR/webgpu/#gpuqueue
+// https://gpuweb.github.io/gpuweb/#gpuqueue
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUQueue {
     undefined submit(sequence<GPUCommandBuffer> commandBuffers);

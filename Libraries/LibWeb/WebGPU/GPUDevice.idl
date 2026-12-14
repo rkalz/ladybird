@@ -1,4 +1,4 @@
-// https://www.w3.org/TR/webgpu/#gpudevice
+// https://gpuweb.github.io/gpuweb/#gpudevice
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUDevice : EventTarget {
     [SameObject] readonly attribute GPUSupportedFeatures features;

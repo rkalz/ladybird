@@ -1,11 +1,11 @@
-// https://www.w3.org/TR/webgpu/#enumdef-gpucompilationmessagetype
+// https://gpuweb.github.io/gpuweb/#enumdef-gpucompilationmessagetype
 enum GPUCompilationMessageType {
     "error",
     "warning",
     "info",
 };
 
-// https://www.w3.org/TR/webgpu/#gpucompilationmessage
+// https://gpuweb.github.io/gpuweb/#gpucompilationmessage
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUCompilationMessage {
     readonly attribute DOMString message;

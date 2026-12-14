@@ -1,4 +1,4 @@
-// https://www.w3.org/TR/webgpu/#gpuadapterinfo
+// https://gpuweb.github.io/gpuweb/#gpuadapterinfo
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUAdapterInfo {
     readonly attribute DOMString vendor;

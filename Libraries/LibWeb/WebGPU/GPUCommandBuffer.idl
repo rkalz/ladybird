@@ -1,8 +1,8 @@
-// https://www.w3.org/TR/webgpu/#dictdef-gpucommandbufferdescriptor
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucommandbufferdescriptor
 dictionary GPUCommandBufferDescriptor : GPUObjectDescriptorBase {
 };
 
-// https://www.w3.org/TR/webgpu/#gpucommandbuffer
+// https://gpuweb.github.io/gpuweb/#gpucommandbuffer
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUCommandBuffer {
 };

@@ -13,7 +13,7 @@ use libwebgpu_wire::{AdapterId, AdapterSummary};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
-use crate::bindings::world::{BrandedCallContext, StoredPromise};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::web_gpu::gpu_adapter_info::GPUAdapterInfo;
 use crate::web_gpu::gpu_device::GPUDevice;
@@ -81,14 +81,14 @@ impl GPUAdapter {
         Ok(self.info.is_fallback())
     }
 
-    pub(crate) fn request_device(
+    pub(crate) fn request_device<'w>(
         &self,
-        cx: &mut BrandedCallContext<'_>,
-        promise: StoredPromise,
+        cx: &mut BrandedCallContext<'w>,
         descriptor: GPUDeviceDescriptor,
-    ) -> WebIdlResult<()> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
         let realm = cx.realm();
+        let promise = StoredPromise::create(vm, realm);
 
         let mut required_features = Vec::with_capacity(descriptor.required_features.len());
         for feat in &descriptor.required_features {
@@ -116,7 +116,7 @@ impl GPUAdapter {
                 "WebGPU adapter lost prior to requestDevice()",
             );
             promise.resolve(vm, lost_device);
-            return Ok(());
+            return Ok(promise.load(cx));
         };
 
         let pre_device = GPUDevice::create_pending(
@@ -175,6 +175,6 @@ impl GPUAdapter {
             }),
         );
 
-        Ok(())
+        Ok(promise.load(cx))
     }
 }

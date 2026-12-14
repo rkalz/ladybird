@@ -12,7 +12,7 @@ use libwebgpu_wire::ShaderModuleId;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::world::{BrandedCallContext, StoredPromise};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::web_gpu::gpu_compilation_info::GPUCompilationInfo;
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
@@ -73,16 +73,13 @@ impl GPUShaderModule {
         Ok(())
     }
 
-    pub(crate) fn get_compilation_info(
-        &self,
-        cx: &mut BrandedCallContext<'_>,
-        promise: StoredPromise,
-    ) -> WebIdlResult<()> {
+    pub(crate) fn get_compilation_info<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
+        let promise = StoredPromise::create(vm, cx.realm());
         let Some(client) = self.device.live_client() else {
             let empty_info = GPUCompilationInfo::create_from_records(vm, &[]);
             promise.resolve(vm, empty_info);
-            return Ok(());
+            return Ok(promise.load(cx));
         };
 
         let rooted_promise = RootedPromise::new(vm, promise);
@@ -95,6 +92,6 @@ impl GPUShaderModule {
                 });
             }),
         );
-        Ok(())
+        Ok(promise.load(cx))
     }
 }

@@ -1,10 +1,10 @@
-// https://www.w3.org/TR/webgpu/#enumdef-gpupowerpreference
+// https://gpuweb.github.io/gpuweb/#enumdef-gpupowerpreference
 enum GPUPowerPreference {
     "low-power",
     "high-performance",
 };
 
-// https://www.w3.org/TR/webgpu/#enumdef-gputextureformat
+// https://gpuweb.github.io/gpuweb/#enumdef-gputextureformat
 enum GPUTextureFormat {
     "r8unorm",
     "r8snorm",
@@ -51,7 +51,7 @@ enum GPUTextureFormat {
     "depth32float-stencil8",
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpurequestadapteroptions
+// https://gpuweb.github.io/gpuweb/#dictdef-gpurequestadapteroptions
 dictionary GPURequestAdapterOptions {
     DOMString featureLevel = "core";
     GPUPowerPreference powerPreference;
@@ -59,7 +59,7 @@ dictionary GPURequestAdapterOptions {
     boolean xrCompatible = false;
 };
 
-// https://www.w3.org/TR/webgpu/#gpu-interface
+// https://gpuweb.github.io/gpuweb/#gpu-interface
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPU {
     Promise<GPUAdapter?> requestAdapter(optional GPURequestAdapterOptions options = {});

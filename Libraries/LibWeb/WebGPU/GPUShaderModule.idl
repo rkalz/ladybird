@@ -1,16 +1,16 @@
-// https://www.w3.org/TR/webgpu/#dictdef-gpushadermodulecompilationhint
+// https://gpuweb.github.io/gpuweb/#dictdef-gpushadermodulecompilationhint
 dictionary GPUShaderModuleCompilationHint {
     required USVString entryPoint;
     GPUPipelineLayoutOrAutoLayoutMode layout;
 };
 
-// https://www.w3.org/TR/webgpu/#dictdef-gpushadermoduledescriptor
+// https://gpuweb.github.io/gpuweb/#dictdef-gpushadermoduledescriptor
 dictionary GPUShaderModuleDescriptor : GPUObjectDescriptorBase {
     required USVString code;
     sequence<GPUShaderModuleCompilationHint> compilationHints = [];
 };
 
-// https://www.w3.org/TR/webgpu/#gpushadermodule
+// https://gpuweb.github.io/gpuweb/#gpushadermodule
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUShaderModule {
     Promise<GPUCompilationInfo> getCompilationInfo();

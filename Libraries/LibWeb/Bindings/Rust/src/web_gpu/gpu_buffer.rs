@@ -17,7 +17,7 @@ use libwebgpu_wire::{BufferId, MapAsyncStatus, buffer_usage, map_mode};
 
 use crate::bindings::conversions::{UsvString, with_bytes_of_buffer};
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
-use crate::bindings::world::{BrandedCallContext, StoredPromise, StoredValue};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
@@ -186,15 +186,15 @@ impl GPUBuffer {
         Ok(())
     }
 
-    pub(crate) fn map_async(
+    pub(crate) fn map_async<'w>(
         this: &Ref<Self>,
-        cx: &mut BrandedCallContext<'_>,
-        promise: StoredPromise,
+        cx: &mut BrandedCallContext<'w>,
         mode: u32,
         offset: u64,
         opt_size: Option<u64>,
-    ) -> WebIdlResult<()> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
+        let promise = StoredPromise::create(vm, cx.realm());
 
         // 1. If [[mapping]] / [[pending_map]] is not null, reject immediately with OperationError without mutating state.
         if !matches!(&*this.state.borrow(), ClientBufferState::Unmapped) {
@@ -205,7 +205,7 @@ impl GPUBuffer {
                     Utf16String::from_ascii(b"GPUBuffer is already mapped or has a mapAsync() pending"),
                 ),
             );
-            return Ok(());
+            return Ok(promise.load(cx));
         }
 
         let map_size = match opt_size {
@@ -221,7 +221,7 @@ impl GPUBuffer {
                             Utf16String::from_ascii(b"GPUBuffer.mapAsync() offset exceeds buffer size"),
                         ),
                     );
-                    return Ok(());
+                    return Ok(promise.load(cx));
                 };
                 rem
             }
@@ -246,7 +246,7 @@ impl GPUBuffer {
                     Utf16String::from_ascii(b"GPUBuffer.mapAsync() called on an invalid GPUBuffer"),
                 ),
             );
-            return Ok(());
+            return Ok(promise.load(cx));
         }
         if this.destroyed.get() {
             this.device
@@ -258,7 +258,7 @@ impl GPUBuffer {
                     Utf16String::from_ascii(b"GPUBuffer.mapAsync() called on a destroyed GPUBuffer"),
                 ),
             );
-            return Ok(());
+            return Ok(promise.load(cx));
         }
         if !valid_mode
             || (this.usage & required_usage) == 0
@@ -275,7 +275,7 @@ impl GPUBuffer {
                     Utf16String::from_ascii(b"GPUBuffer.mapAsync() validation failed"),
                 ),
             );
-            return Ok(());
+            return Ok(promise.load(cx));
         }
 
         let Some(client) = this.device.live_client() else {
@@ -283,7 +283,7 @@ impl GPUBuffer {
                 vm,
                 Exception::Dom("OperationError", Utf16String::from_ascii(b"GPUDevice is lost")),
             );
-            return Ok(());
+            return Ok(promise.load(cx));
         };
 
         let generation = this.map_generation.get().wrapping_add(1);
@@ -314,7 +314,7 @@ impl GPUBuffer {
             }),
         );
 
-        Ok(())
+        Ok(promise.load(cx))
     }
 
     fn complete_pending_map(&self, vm: &Vm, expected_generation: u64, status: MapAsyncStatus, err_msg: &str) {
