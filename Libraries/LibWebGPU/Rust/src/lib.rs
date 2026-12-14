@@ -341,6 +341,54 @@ mod tests {
         }
         rt.unmap_buffer(client, readback, None, None);
 
+        // 3b. Multi-thousand-pass command buffer (> Metal's 1,024-slot MTLCommandBuffer queue semaphore) must not deadlock.
+        let mut many_cmds: Vec<EncodedGpuCmd> = (0..1500)
+            .map(|_| EncodedGpuCmd::ComputePass {
+                timestamp_writes: None,
+                ops: vec![
+                    ComputePassCmd::SetPipeline(pipe_id),
+                    ComputePassCmd::SetBindGroup {
+                        index: 0,
+                        bind_group: bg_id,
+                        dynamic_offsets: Vec::new(),
+                    },
+                    ComputePassCmd::DispatchWorkgroups { x: 1, y: 1, z: 1 },
+                ],
+            })
+            .collect();
+        many_cmds.push(EncodedGpuCmd::CopyBufferToBuffer {
+            src: out_buf,
+            src_offset: 0,
+            dst: readback,
+            dst_offset: 0,
+            size: 64,
+        });
+        rt.submit_batch(
+            client,
+            q_id,
+            &SubmitBatch {
+                writes: Vec::new(),
+                command_buffers: vec![EncodedCommandBuffer {
+                    label: "many_passes".to_owned(),
+                    encoder_validation_error: None,
+                    commands: many_cmds,
+                }],
+            },
+        );
+        rt.map_buffer_async(client, 1003, readback, map_mode::READ, 0, 64, Some((SlabId(1), 64)));
+        let status3 = collector.wait_for(|evs| {
+            evs.iter().find_map(|e| match e {
+                RuntimeEvent::MapAsyncComplete {
+                    request_id: 1003,
+                    status,
+                    ..
+                } => Some(*status),
+                _ => None,
+            })
+        });
+        assert_eq!(status3, MapAsyncStatus::Success);
+        rt.unmap_buffer(client, readback, None, None);
+
         // 4. Nested error scopes + memory quota OOM enforcement + prompt reclamation on destroy()!
         rt.set_client_quota_config(
             client,

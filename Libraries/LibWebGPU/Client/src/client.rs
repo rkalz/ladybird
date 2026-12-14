@@ -490,6 +490,7 @@ impl WebGpuClient {
         let staged = self.slabs.borrow_mut().stage_upload_bytes(
             bytes,
             |sid, buf, writable| self.send_register_slab(sid, buf, writable),
+            |sid| self.send_unregister_slab(sid),
             || self.flush_pending_writes(queue_id),
         )?;
 
@@ -680,6 +681,7 @@ impl WebGpuClient {
         match self.slabs.borrow_mut().stage_upload_bytes(
             bytes,
             |sid, buf, writable| self.send_register_slab(sid, buf, writable),
+            |sid| self.send_unregister_slab(sid),
             || self.flush_pending_writes(queue_id),
         ) {
             Ok(staged) => {

@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping, WritableSharedMemoryMapping};
 use libwebgpu_wire::{BufferId, DeviceId, SlabId};
 
-/// Writes up to 1 KiB travel inline inside the single `SubmitBatch` IPC message; larger writes go via shared-memory slabs.
-pub const INLINE_WRITE_THRESHOLD_BYTES: usize = 1024;
+/// Writes up to 8 KiB travel inline inside the single `SubmitBatch` IPC message; larger writes go via shared-memory slabs.
+pub const INLINE_WRITE_THRESHOLD_BYTES: usize = 8192;
 
 /// Default size of each reusable shared-memory upload ring slab (16 MiB).
 pub const DEFAULT_UPLOAD_RING_BYTES: usize = 16 * 1024 * 1024;
@@ -21,9 +21,8 @@ pub const DEFAULT_UPLOAD_RING_BYTES: usize = 16 * 1024 * 1024;
 pub const SHARED_READBACK_SLAB_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PACKED_READBACK_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// Dedicated upload slabs larger than 32 MiB (e.g. initial 555 MB LLM weight loads) are unregistered after submission
+/// Dedicated upload slabs larger than 16 MiB are unregistered after submission
 /// so resting shared-memory footprint stays compact.
-const TRANSIENT_OVERSIZED_UPLOAD_THRESHOLD: usize = 32 * 1024 * 1024;
 
 struct UploadRingSlab {
     slab_id: SlabId,
@@ -61,7 +60,6 @@ pub struct ReadbackAllocation {
 pub struct SharedSlabPool {
     next_slab_id: u64,
     active_ring: Option<UploadRingSlab>,
-    standby_ring: Option<UploadRingSlab>,
     packed_readback_slabs: Vec<ReadbackSlabPoolEntry>,
     dedicated_readback_mappings: HashMap<SlabId, SharedMemoryMapping>,
     buffer_readbacks: HashMap<BufferId, ReadbackAllocation>,
@@ -78,7 +76,6 @@ impl SharedSlabPool {
         Self {
             next_slab_id: 1,
             active_ring: None,
-            standby_ring: None,
             packed_readback_slabs: Vec::new(),
             dedicated_readback_mappings: HashMap::new(),
             buffer_readbacks: HashMap::new(),
@@ -98,12 +95,14 @@ impl SharedSlabPool {
     /// Copy `bytes` into a reusable shared-memory upload slab, invoking `register_on_server` only when a new
     /// `AnonymousBuffer` backing slab is first created.
     ///
-    /// If the active 16 MiB ring does not have enough room left, invokes `on_before_ring_wrap()` so the client
-    /// flushes queued writes referencing the current ring window, then swaps to the standby 16 MiB ring!
+    /// If the active 16 MiB ring does not have enough room left, invokes `on_before_ring_wrap()` to flush queued
+    /// writes referencing it, then `unregister_on_server(old_slab_id)` so the server releases it after consuming the
+    /// flushed `SubmitBatch`, and allocates a fresh 16 MiB ring without ever overwriting in-flight shared memory.
     pub fn stage_upload_bytes(
         &mut self,
         bytes: &[u8],
         mut register_on_server: impl FnMut(SlabId, AnonymousBuffer, bool),
+        mut unregister_on_server: impl FnMut(SlabId),
         mut on_before_ring_wrap: impl FnMut(),
     ) -> Result<AllocatedUploadSlice, String> {
         let len = bytes.len();
@@ -129,12 +128,11 @@ impl SharedSlabPool {
                 .map_err(|_| "Failed to copy into upload slab: out of bounds".to_owned())?;
             let slab_id = self.alloc_slab_id();
             register_on_server(slab_id, anon, false);
-            let retire = (cap >= TRANSIENT_OVERSIZED_UPLOAD_THRESHOLD).then_some(slab_id);
             return Ok(AllocatedUploadSlice {
                 slab_id,
                 slab_offset: 0,
                 wrapped_previous_ring: false,
-                transient_slab_to_retire: retire,
+                transient_slab_to_retire: Some(slab_id),
             });
         }
 
@@ -153,18 +151,12 @@ impl SharedSlabPool {
         }
 
         if wrapped {
-            // Flush queued writes that point into `active_ring` before rotating to `standby_ring`.
+            // Flush queued writes that point into `active_ring`, then retire the old slab on the server
+            // before allocating a fresh ring so in-flight shared memory is never overwritten by the client.
             on_before_ring_wrap();
-            let mut old_active = self.active_ring.take().unwrap();
-            old_active.cursor = 0;
-            let next_active = match self.standby_ring.take() {
-                Some(mut standby) => {
-                    standby.cursor = 0;
-                    standby
-                }
-                None => self.create_ring_slab(&mut register_on_server)?,
-            };
-            self.standby_ring = Some(old_active);
+            let old_active = self.active_ring.take().unwrap();
+            unregister_on_server(old_active.slab_id);
+            let next_active = self.create_ring_slab(&mut register_on_server)?;
             self.active_ring = Some(next_active);
         }
 
