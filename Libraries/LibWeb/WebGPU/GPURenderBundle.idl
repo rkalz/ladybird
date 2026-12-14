@@ -1,0 +1,10 @@
+// https://gpuweb.github.io/gpuweb/#dictdef-gpurenderbundledescriptor
+dictionary GPURenderBundleDescriptor : GPUObjectDescriptorBase {
+};
+
+// https://gpuweb.github.io/gpuweb/#gpurenderbundle
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPURenderBundle {
+};
+
+GPURenderBundle includes GPUObjectBase;

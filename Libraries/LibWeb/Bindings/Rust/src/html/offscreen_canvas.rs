@@ -170,6 +170,7 @@ pub(crate) struct PlaceholderLink {
 enum Context {
     TwoD(Ref<OffscreenCanvasRenderingContext2D>),
     WebGL(ContextRef),
+    WebGPU(Ref<crate::web_gpu::gpu_canvas_context::GPUCanvasContext>),
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#offscreencanvas
@@ -338,6 +339,7 @@ impl OffscreenCanvas {
                 drawing_buffer_dimension(size.width),
                 drawing_buffer_dimension(size.height),
             ),
+            Some(Context::WebGPU(context)) => context.set_size(size),
             None => return,
         }
         Self::did_change_canvas_content(this);
@@ -394,6 +396,17 @@ impl OffscreenCanvas {
                 this.context.set(Some(Context::WebGL(context)));
                 Context::WebGL(context)
             }
+            (None, OffscreenRenderingContextId::Webgpu) => {
+                let context = allocate(vm, |defer_gc| {
+                    crate::web_gpu::gpu_canvas_context::GPUCanvasContext::new_for_offscreen(
+                        defer_gc,
+                        *this,
+                        this.bitmap_size(),
+                    )
+                });
+                this.context.set(Some(Context::WebGPU(context)));
+                Context::WebGPU(context)
+            }
             (Some(context), _) => context,
             (None, _) => return Ok(None),
         };
@@ -406,6 +419,9 @@ impl OffscreenCanvas {
             }
             (Context::WebGL(ContextRef::WebGL2(context)), OffscreenRenderingContextId::Webgl2) => {
                 Some(OffscreenRenderingContext::WebGL2RenderingContext(context))
+            }
+            (Context::WebGPU(context), OffscreenRenderingContextId::Webgpu) => {
+                Some(OffscreenRenderingContext::GPUCanvasContext(context))
             }
             _ => None,
         })
@@ -453,6 +469,7 @@ impl OffscreenCanvas {
                     .proxy
                     .read_back_drawing_buffer(0, 0, size.width, size.height)
             }
+            Some(Context::WebGPU(context)) => context.snapshot_frame().or_else(|| transparent_frame(size)),
             None => transparent_frame(size),
         }
     }
@@ -625,6 +642,7 @@ impl OffscreenCanvas {
         match context {
             Context::TwoD(context) => context.replace_bitmap_with_cleared_bitmap(),
             Context::WebGL(context) => context.state().proxy.clear_drawing_buffer(),
+            Context::WebGPU(context) => context.expire_after_transfer(),
         }
 
         // 5. Return image.
@@ -667,6 +685,10 @@ impl OffscreenCanvas {
                     state.proxy.present_canvas_for_compositing(preserve_drawing_buffer);
                     state.proxy.canvas_id()
                 }
+            }
+            Some(Context::WebGPU(context)) => {
+                context.prepare_for_compositing();
+                None
             }
             None => None,
         };

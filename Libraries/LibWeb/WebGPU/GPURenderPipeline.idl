@@ -1,0 +1,220 @@
+// https://gpuweb.github.io/gpuweb/#enumdef-gpuprimitivetopology
+enum GPUPrimitiveTopology {
+    "point-list",
+    "line-list",
+    "line-strip",
+    "triangle-list",
+    "triangle-strip",
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpufrontface
+enum GPUFrontFace {
+    "ccw",
+    "cw",
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpucullmode
+enum GPUCullMode {
+    "none",
+    "front",
+    "back",
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpuindexformat
+enum GPUIndexFormat {
+    "uint16",
+    "uint32",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuprimitivestate
+dictionary GPUPrimitiveState {
+    GPUPrimitiveTopology topology = "triangle-list";
+    GPUIndexFormat stripIndexFormat;
+    GPUFrontFace frontFace = "ccw";
+    GPUCullMode cullMode = "none";
+    boolean unclippedDepth = false;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpumultisamplestate
+dictionary GPUMultisampleState {
+    GPUSize32 count = 1;
+    GPUSampleMask mask = 0xFFFFFFFF;
+    boolean alphaToCoverageEnabled = false;
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpublendfactor
+enum GPUBlendFactor {
+    "zero",
+    "one",
+    "src",
+    "one-minus-src",
+    "src-alpha",
+    "one-minus-src-alpha",
+    "dst",
+    "one-minus-dst",
+    "dst-alpha",
+    "one-minus-dst-alpha",
+    "src-alpha-saturated",
+    "constant",
+    "one-minus-constant",
+    "src1",
+    "one-minus-src1",
+    "src1-alpha",
+    "one-minus-src1-alpha",
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpublendoperation
+enum GPUBlendOperation {
+    "add",
+    "subtract",
+    "reverse-subtract",
+    "min",
+    "max",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpublendcomponent
+dictionary GPUBlendComponent {
+    GPUBlendOperation operation = "add";
+    GPUBlendFactor srcFactor = "one";
+    GPUBlendFactor dstFactor = "zero";
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpublendstate
+dictionary GPUBlendState {
+    required GPUBlendComponent color;
+    required GPUBlendComponent alpha;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucolortargetstate
+dictionary GPUColorTargetState {
+    required GPUTextureFormat format;
+    GPUBlendState blend;
+    GPUColorWriteFlags writeMask = 0xF;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpufragmentstate
+dictionary GPUFragmentState : GPUProgrammableStage {
+    required sequence<GPUColorTargetState?> targets;
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpustenciloperation
+enum GPUStencilOperation {
+    "keep",
+    "zero",
+    "replace",
+    "invert",
+    "increment-clamp",
+    "decrement-clamp",
+    "increment-wrap",
+    "decrement-wrap",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpustencilfacestate
+dictionary GPUStencilFaceState {
+    GPUCompareFunction compare = "always";
+    GPUStencilOperation failOp = "keep";
+    GPUStencilOperation depthFailOp = "keep";
+    GPUStencilOperation passOp = "keep";
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpudepthstencilstate
+dictionary GPUDepthStencilState {
+    required GPUTextureFormat format;
+    boolean depthWriteEnabled;
+    GPUCompareFunction depthCompare;
+    GPUStencilFaceState stencilFront = {};
+    GPUStencilFaceState stencilBack = {};
+    GPUStencilValue stencilReadMask = 0xFFFFFFFF;
+    GPUStencilValue stencilWriteMask = 0xFFFFFFFF;
+    GPUDepthBias depthBias = 0;
+    float depthBiasSlopeScale = 0;
+    float depthBiasClamp = 0;
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpuvertexformat
+enum GPUVertexFormat {
+    "uint8",
+    "uint8x2",
+    "uint8x4",
+    "sint8",
+    "sint8x2",
+    "sint8x4",
+    "unorm8",
+    "unorm8x2",
+    "unorm8x4",
+    "snorm8",
+    "snorm8x2",
+    "snorm8x4",
+    "uint16",
+    "uint16x2",
+    "uint16x4",
+    "sint16",
+    "sint16x2",
+    "sint16x4",
+    "unorm16",
+    "unorm16x2",
+    "unorm16x4",
+    "snorm16",
+    "snorm16x2",
+    "snorm16x4",
+    "float16",
+    "float16x2",
+    "float16x4",
+    "float32",
+    "float32x2",
+    "float32x3",
+    "float32x4",
+    "uint32",
+    "uint32x2",
+    "uint32x3",
+    "uint32x4",
+    "sint32",
+    "sint32x2",
+    "sint32x3",
+    "sint32x4",
+    "unorm10-10-10-2",
+    "unorm8x4-bgra",
+    "snorm10-10-10-2",
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpuvertexstepmode
+enum GPUVertexStepMode {
+    "vertex",
+    "instance",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuvertexattribute
+dictionary GPUVertexAttribute {
+    required GPUVertexFormat format;
+    required GPUSize64 offset;
+    required GPUIndex32 shaderLocation;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuvertexbufferlayout
+dictionary GPUVertexBufferLayout {
+    required GPUSize64 arrayStride;
+    GPUVertexStepMode stepMode = "vertex";
+    required sequence<GPUVertexAttribute> attributes;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuvertexstate
+dictionary GPUVertexState : GPUProgrammableStage {
+    sequence<GPUVertexBufferLayout?> buffers = [];
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpurenderpipelinedescriptor
+dictionary GPURenderPipelineDescriptor : GPUPipelineDescriptorBase {
+    required GPUVertexState vertex;
+    GPUPrimitiveState primitive = {};
+    GPUDepthStencilState depthStencil;
+    GPUMultisampleState multisample = {};
+    GPUFragmentState fragment;
+};
+
+// https://gpuweb.github.io/gpuweb/#gpurenderpipeline
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPURenderPipeline {
+    GPUBindGroupLayout getBindGroupLayout(unsigned long index);
+};
+
+GPURenderPipeline includes GPUObjectBase;

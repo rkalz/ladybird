@@ -5,7 +5,7 @@ dictionary GPUBufferBinding {
     GPUSize64 size;
 };
 
-typedef (GPUBufferBinding or GPUBuffer) GPUBindingResource;
+typedef (GPUSampler or GPUTexture or GPUTextureView or GPUBuffer or GPUBufferBinding or GPUExternalTexture) GPUBindingResource;
 
 // https://gpuweb.github.io/gpuweb/#dictdef-gpubindgroupentry
 dictionary GPUBindGroupEntry {

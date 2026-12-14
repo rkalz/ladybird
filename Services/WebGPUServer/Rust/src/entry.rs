@@ -46,7 +46,8 @@ pub extern "C" fn webgpu_server_prepare_runtime() -> i32 {
                 RuntimeEvent::UncapturedError { client_id, .. }
                 | RuntimeEvent::DeviceLost { client_id, .. }
                 | RuntimeEvent::MapAsyncComplete { client_id, .. }
-                | RuntimeEvent::SubmittedWorkDone { client_id, .. } => *client_id,
+                | RuntimeEvent::SubmittedWorkDone { client_id, .. }
+                | RuntimeEvent::RenderPipelineAsyncComplete { client_id, .. } => *client_id,
             };
             let target = registry_for_events
                 .lock()

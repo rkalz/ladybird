@@ -230,6 +230,21 @@ impl GPUComputePassEncoder {
         );
     }
 
+    pub(crate) fn set_immediates(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _range_offset: u32,
+        _data: crate::webidl::buffers::AllowSharedBufferSource,
+        _data_offset: u64,
+        _data_size: Option<u64>,
+    ) -> WebIdlResult<()> {
+        self.record_op(
+            ComputePassCmd::DispatchWorkgroups { x: 0, y: 0, z: 0 },
+            Some("maxImmediateSize is 0".to_owned()),
+        );
+        Ok(())
+    }
+
     pub(crate) fn dispatch_workgroups(
         &self,
         _: &BrandedCallContext<'_>,

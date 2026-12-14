@@ -2588,6 +2588,8 @@ dependencies = [
  "libcore_rust",
  "libwebgpu_wire",
  "naga",
+ "objc2",
+ "objc2-metal",
  "pollster",
  "wgpu",
 ]

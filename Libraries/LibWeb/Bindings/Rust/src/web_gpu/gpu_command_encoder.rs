@@ -10,8 +10,9 @@ use core::cell::RefCell;
 
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libwebgpu_wire::{
-    CommandBufferId, ComputePassCmd, ComputePassTimestampWritesDesc, EncodedCommandBuffer, EncodedGpuCmd,
-    MAX_COMMANDS_PER_BUFFER, buffer_usage,
+    Color, CommandBufferId, ComputePassCmd, ComputePassTimestampWritesDesc, EncodedCommandBuffer, EncodedGpuCmd,
+    MAX_COMMANDS_PER_BUFFER, RenderPassColorAttachmentDesc, RenderPassDepthStencilAttachmentDesc,
+    TexelCopyBufferInfoDesc, TexelCopyBufferLayoutDesc, TexelCopyTextureInfoDesc, buffer_usage,
 };
 
 use crate::bindings::WebIdlResult;
@@ -25,6 +26,37 @@ use crate::web_gpu::gpu_compute_pass_encoder::{GPUComputePassDescriptor, GPUComp
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
 use crate::web_gpu::gpu_query_set::GPUQuerySet;
+use crate::web_gpu::gpu_render_pass_encoder::{GPURenderPassDescriptor, GPURenderPassEncoder, convert_gpu_color};
+use crate::web_gpu::gpu_texture::{GPUExtent3D, GPUOrigin3D, GPUTexture, convert_extent_3d, convert_origin_3d};
+use crate::web_gpu::gpu_texture_view::GPUTextureAspect;
+
+pub(crate) struct GPUTexelCopyBufferLayout {
+    pub(crate) offset: u64,
+    pub(crate) bytes_per_row: Option<u32>,
+    pub(crate) rows_per_image: Option<u32>,
+}
+
+pub(crate) struct GPUTexelCopyBufferInfo {
+    pub(crate) parent: GPUTexelCopyBufferLayout,
+    pub(crate) buffer: Ref<GPUBuffer>,
+}
+
+pub(crate) struct GPUTexelCopyTextureInfo {
+    pub(crate) texture: Ref<GPUTexture>,
+    pub(crate) mip_level: u32,
+    pub(crate) origin: GPUOrigin3D,
+    pub(crate) aspect: GPUTextureAspect,
+}
+
+impl From<&GPUTexelCopyBufferLayout> for TexelCopyBufferLayoutDesc {
+    fn from(l: &GPUTexelCopyBufferLayout) -> Self {
+        Self {
+            offset: l.offset,
+            bytes_per_row: l.bytes_per_row,
+            rows_per_image: l.rows_per_image,
+        }
+    }
+}
 
 pub(crate) struct GPUCommandEncoderDescriptor {
     pub(crate) parent: GPUObjectDescriptorBase,
@@ -92,6 +124,13 @@ impl GPUCommandEncoder {
         }
     }
 
+    pub(crate) fn unlock_from_pass(&self) {
+        let mut st = self.state.borrow_mut();
+        if st.status == EncoderStatus::Locked {
+            st.status = EncoderStatus::Open;
+        }
+    }
+
     pub(crate) fn complete_compute_pass(
         &self,
         timestamp_writes: Option<ComputePassTimestampWritesDesc>,
@@ -117,6 +156,23 @@ impl GPUCommandEncoder {
             return;
         }
         st.commands.push(EncodedGpuCmd::ComputePass { timestamp_writes, ops });
+    }
+
+    pub(crate) fn push_render_pass(&self, cmd: EncodedGpuCmd) {
+        let mut st = self.state.borrow_mut();
+        if st.status == EncoderStatus::Locked {
+            st.status = EncoderStatus::Open;
+        }
+        if st.validation_error.is_some() {
+            return;
+        }
+        if st.commands.len() >= MAX_COMMANDS_PER_BUFFER {
+            st.validation_error = Some(format!(
+                "GPUCommandEncoder exceeded maximum command count ({MAX_COMMANDS_PER_BUFFER})"
+            ));
+            return;
+        }
+        st.commands.push(cmd);
     }
 
     fn record_cmd(&self, cmd: EncodedGpuCmd, check_err: Option<String>) {
@@ -197,6 +253,136 @@ impl GPUCommandEncoder {
             cx.vm(),
             *this,
             ts_desc,
+            initial_error,
+            &descriptor.parent.label,
+        ))
+    }
+
+    pub(crate) fn begin_render_pass(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        descriptor: GPURenderPassDescriptor<'_>,
+    ) -> WebIdlResult<Ref<GPURenderPassEncoder>> {
+        let vm = cx.vm();
+        let mut initial_error = None;
+
+        let mut color_attachments = Vec::with_capacity(descriptor.color_attachments.len());
+        for opt_att in descriptor.color_attachments.values().iter() {
+            let Some(att) = opt_att else {
+                color_attachments.push(None);
+                continue;
+            };
+            let view = att.view.into_view(vm);
+            if view.device() != this.device || view.is_invalid() {
+                if initial_error.is_none() {
+                    initial_error =
+                        Some("beginRenderPass() colorAttachment.view is invalid or from another device".to_owned());
+                }
+            }
+            let resolve_target = match &att.resolve_target {
+                Some(rt) => {
+                    let rt_view = rt.into_view(vm);
+                    if (rt_view.device() != this.device || rt_view.is_invalid()) && initial_error.is_none() {
+                        initial_error = Some(
+                            "beginRenderPass() colorAttachment.resolveTarget is invalid or from another device"
+                                .to_owned(),
+                        );
+                    }
+                    Some(rt_view.id())
+                }
+                None => None,
+            };
+            let clear_value = match &att.clear_value {
+                Some(c) => convert_gpu_color(c)?,
+                None => Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
+            };
+            color_attachments.push(Some(RenderPassColorAttachmentDesc {
+                view: view.id(),
+                depth_slice: att.depth_slice,
+                resolve_target,
+                clear_value,
+                load_op: att.load_op.into(),
+                store_op: att.store_op.into(),
+            }));
+        }
+
+        let depth_stencil_attachment = if let Some(ds) = &descriptor.depth_stencil_attachment {
+            let view = ds.view.into_view(vm);
+            if (view.device() != this.device || view.is_invalid()) && initial_error.is_none() {
+                initial_error =
+                    Some("beginRenderPass() depthStencilAttachment.view is invalid or from another device".to_owned());
+            }
+            Some(RenderPassDepthStencilAttachmentDesc {
+                view: view.id(),
+                depth_clear_value: ds.depth_clear_value,
+                depth_load_op: ds.depth_load_op.map(Into::into),
+                depth_store_op: ds.depth_store_op.map(Into::into),
+                depth_read_only: ds.depth_read_only,
+                stencil_clear_value: ds.stencil_clear_value,
+                stencil_load_op: ds.stencil_load_op.map(Into::into),
+                stencil_store_op: ds.stencil_store_op.map(Into::into),
+                stencil_read_only: ds.stencil_read_only,
+            })
+        } else {
+            None
+        };
+
+        let occlusion_query_set = if let Some(qs) = descriptor.occlusion_query_set {
+            if (qs.device() != this.device || qs.is_invalid()) && initial_error.is_none() {
+                initial_error =
+                    Some("beginRenderPass() occlusionQuerySet is invalid or from another device".to_owned());
+            }
+            Some(qs.id())
+        } else {
+            None
+        };
+
+        let mut ts_desc = None;
+        if let Some(ts) = &descriptor.timestamp_writes {
+            if ts.query_set.device() != this.device || ts.query_set.is_invalid() {
+                if initial_error.is_none() {
+                    initial_error =
+                        Some("beginRenderPass() timestampWrites.querySet is invalid or from another device".to_owned());
+                }
+            } else {
+                ts_desc = Some(ComputePassTimestampWritesDesc {
+                    query_set: ts.query_set.id(),
+                    beginning_of_pass_write_index: ts.beginning_of_pass_write_index,
+                    end_of_pass_write_index: ts.end_of_pass_write_index,
+                });
+            }
+        }
+
+        {
+            let mut st = this.state.borrow_mut();
+            if st.status != EncoderStatus::Open {
+                let msg = "beginRenderPass() called while GPUCommandEncoder is locked or already finished";
+                if st.validation_error.is_none() {
+                    st.validation_error = Some(msg.to_owned());
+                }
+                initial_error = Some(msg.to_owned());
+            } else if let Some(ref err) = initial_error {
+                if st.validation_error.is_none() {
+                    st.validation_error = Some(err.clone());
+                }
+            } else {
+                st.status = EncoderStatus::Locked;
+            }
+        }
+
+        Ok(GPURenderPassEncoder::create(
+            vm,
+            *this,
+            color_attachments,
+            depth_stencil_attachment,
+            occlusion_query_set,
+            ts_desc,
+            descriptor.max_draw_count,
             initial_error,
             &descriptor.parent.label,
         ))
@@ -346,6 +532,130 @@ impl GPUCommandEncoder {
                 query_count,
                 destination: destination.id(),
                 destination_offset,
+            },
+            err,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn copy_buffer_to_texture(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        source: GPUTexelCopyBufferInfo,
+        destination: GPUTexelCopyTextureInfo,
+        copy_size: GPUExtent3D,
+    ) -> WebIdlResult<()> {
+        let vm = cx.vm();
+        let origin = convert_origin_3d(&destination.origin)?;
+        let size = convert_extent_3d(&copy_size)?;
+        let err = if source.buffer.device() != self.device || destination.texture.device() != self.device {
+            Some("copyBufferToTexture() source or destination belongs to another GPUDevice".to_owned())
+        } else if source.buffer.is_invalid()
+            || source.buffer.is_destroyed()
+            || destination.texture.is_invalid()
+            || destination.texture.is_destroyed()
+        {
+            Some("copyBufferToTexture() references an invalid or destroyed resource".to_owned())
+        } else {
+            self.track_buffer(vm, source.buffer);
+            None
+        };
+        self.record_cmd(
+            EncodedGpuCmd::CopyBufferToTexture {
+                source: TexelCopyBufferInfoDesc {
+                    layout: TexelCopyBufferLayoutDesc::from(&source.parent),
+                    buffer_id: source.buffer.id(),
+                },
+                destination: TexelCopyTextureInfoDesc {
+                    texture_id: destination.texture.id(),
+                    mip_level: destination.mip_level,
+                    origin,
+                    aspect: destination.aspect.into(),
+                },
+                copy_size: size,
+            },
+            err,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn copy_texture_to_buffer(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        source: GPUTexelCopyTextureInfo,
+        destination: GPUTexelCopyBufferInfo,
+        copy_size: GPUExtent3D,
+    ) -> WebIdlResult<()> {
+        let vm = cx.vm();
+        let origin = convert_origin_3d(&source.origin)?;
+        let size = convert_extent_3d(&copy_size)?;
+        let err = if source.texture.device() != self.device || destination.buffer.device() != self.device {
+            Some("copyTextureToBuffer() source or destination belongs to another GPUDevice".to_owned())
+        } else if source.texture.is_invalid()
+            || source.texture.is_destroyed()
+            || destination.buffer.is_invalid()
+            || destination.buffer.is_destroyed()
+        {
+            Some("copyTextureToBuffer() references an invalid or destroyed resource".to_owned())
+        } else {
+            self.track_buffer(vm, destination.buffer);
+            None
+        };
+        self.record_cmd(
+            EncodedGpuCmd::CopyTextureToBuffer {
+                source: TexelCopyTextureInfoDesc {
+                    texture_id: source.texture.id(),
+                    mip_level: source.mip_level,
+                    origin,
+                    aspect: source.aspect.into(),
+                },
+                destination: TexelCopyBufferInfoDesc {
+                    layout: TexelCopyBufferLayoutDesc::from(&destination.parent),
+                    buffer_id: destination.buffer.id(),
+                },
+                copy_size: size,
+            },
+            err,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn copy_texture_to_texture(
+        &self,
+        _: &BrandedCallContext<'_>,
+        source: GPUTexelCopyTextureInfo,
+        destination: GPUTexelCopyTextureInfo,
+        copy_size: GPUExtent3D,
+    ) -> WebIdlResult<()> {
+        let src_origin = convert_origin_3d(&source.origin)?;
+        let dst_origin = convert_origin_3d(&destination.origin)?;
+        let size = convert_extent_3d(&copy_size)?;
+        let err = if source.texture.device() != self.device || destination.texture.device() != self.device {
+            Some("copyTextureToTexture() source or destination belongs to another GPUDevice".to_owned())
+        } else if source.texture.is_invalid()
+            || source.texture.is_destroyed()
+            || destination.texture.is_invalid()
+            || destination.texture.is_destroyed()
+        {
+            Some("copyTextureToTexture() references an invalid or destroyed GPUTexture".to_owned())
+        } else {
+            None
+        };
+        self.record_cmd(
+            EncodedGpuCmd::CopyTextureToTexture {
+                source: TexelCopyTextureInfoDesc {
+                    texture_id: source.texture.id(),
+                    mip_level: source.mip_level,
+                    origin: src_origin,
+                    aspect: source.aspect.into(),
+                },
+                destination: TexelCopyTextureInfoDesc {
+                    texture_id: destination.texture.id(),
+                    mip_level: destination.mip_level,
+                    origin: dst_origin,
+                    aspect: destination.aspect.into(),
+                },
+                copy_size: size,
             },
             err,
         );

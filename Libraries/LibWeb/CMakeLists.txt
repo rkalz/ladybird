@@ -538,6 +538,7 @@ set(SOURCES
     WebExtensions/ContentScripts.cpp
     WebExtensions/ExtensionAPI.cpp
     WebGL/WebGLRenderingContextBase.cpp
+    WebGPU/GPUCanvasContext.cpp
     WebGPU/GPUPipelineError.cpp
     WebGPUClient/Client.cpp
     WebIDL/AbstractOperations.cpp

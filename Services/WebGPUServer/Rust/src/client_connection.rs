@@ -16,11 +16,13 @@ use libwebgpu_rust::{CreatePipelineFailure, EmptyErrorScopeStack, RequestDeviceF
 use libwebgpu_wire::{
     AdapterId, BindGroupId, BindGroupLayoutId, BufferId, ClientId, CommandBufferId, ComputePipelineId, DeviceId,
     ErrorFilter, MemoryQuotaConfig, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId,
-    ShaderModuleId, SlabId, decode_bind_group_entries, decode_bind_group_layout_entries, decode_command_buffer,
-    decode_compute_pipeline_desc, decode_submit_batch,
+    RenderBundleId, RenderPipelineId, SamplerId, ShaderModuleId, SharedSurfaceId, SlabId, TextureFormat, TextureId,
+    TextureViewId, decode_bind_group_entries, decode_bind_group_layout_entries, decode_command_buffer,
+    decode_compute_pipeline_desc, decode_render_bundle_create_desc, decode_render_pipeline_desc, decode_sampler_desc,
+    decode_submit_batch, decode_texture_desc, decode_texture_view_desc,
 };
 
-use crate::ipc_types::{web_gpuclient as web_gpu_client, web_gpuserver as web_gpu_server};
+use crate::ipc_types::{WebGPU_SurfaceHandle, web_gpuclient as web_gpu_client, web_gpuserver as web_gpu_server};
 
 pub type ClientOutboundConnection = Connection<web_gpu_server::Endpoint, web_gpu_client::Endpoint>;
 type ClientDispatcherSlot = DispatcherSlot<web_gpu_server::Endpoint, web_gpu_client::Endpoint>;
@@ -63,6 +65,18 @@ pub fn dispatch_runtime_event_to_client(connection: &ClientOutboundConnection, e
         }
         RuntimeEvent::SubmittedWorkDone { request_id, .. } => {
             let _ = connection.post(web_gpu_client::messages::SubmittedWorkDone { request_id });
+        }
+        RuntimeEvent::RenderPipelineAsyncComplete {
+            request_id,
+            status,
+            error_message,
+            ..
+        } => {
+            let _ = connection.post(web_gpu_client::messages::RenderPipelineAsyncResponse {
+                request_id,
+                status,
+                error_message: error_message.into(),
+            });
         }
     }
 }
@@ -515,6 +529,173 @@ impl web_gpu_server::Handler for Rc<WebGpuServerClientConnection> {
         self.runtime
             .destroy_query_set(self.client_id, QuerySetId(msg.query_set_id));
         Ok(())
+    }
+
+    fn create_texture(&mut self, msg: web_gpu_server::messages::CreateTexture) -> Result<(), Misbehavior> {
+        let desc = decode_texture_desc(&msg.encoded_desc).map_err(|_| Misbehavior("Malformed TextureDescriptor"))?;
+        self.runtime.create_texture(
+            self.client_id,
+            DeviceId(msg.device_id),
+            TextureId(msg.texture_id),
+            &desc,
+        );
+        Ok(())
+    }
+
+    fn destroy_texture(&mut self, msg: web_gpu_server::messages::DestroyTexture) -> Result<(), Misbehavior> {
+        self.runtime.destroy_texture(self.client_id, TextureId(msg.texture_id));
+        Ok(())
+    }
+
+    fn create_texture_view(&mut self, msg: web_gpu_server::messages::CreateTextureView) -> Result<(), Misbehavior> {
+        let desc =
+            decode_texture_view_desc(&msg.encoded_desc).map_err(|_| Misbehavior("Malformed TextureViewDescriptor"))?;
+        self.runtime.create_texture_view(
+            self.client_id,
+            TextureId(msg.texture_id),
+            TextureViewId(msg.view_id),
+            &desc,
+        );
+        Ok(())
+    }
+
+    fn create_sampler(&mut self, msg: web_gpu_server::messages::CreateSampler) -> Result<(), Misbehavior> {
+        let desc = decode_sampler_desc(&msg.encoded_desc).map_err(|_| Misbehavior("Malformed SamplerDescriptor"))?;
+        self.runtime.create_sampler(
+            self.client_id,
+            DeviceId(msg.device_id),
+            SamplerId(msg.sampler_id),
+            &desc,
+        );
+        Ok(())
+    }
+
+    fn create_render_pipeline(
+        &mut self,
+        msg: web_gpu_server::messages::CreateRenderPipeline,
+    ) -> Result<(), Misbehavior> {
+        let desc = decode_render_pipeline_desc(&msg.encoded_desc)
+            .map_err(|_| Misbehavior("Malformed RenderPipelineDescriptor"))?;
+        self.runtime.create_render_pipeline(
+            self.client_id,
+            DeviceId(msg.device_id),
+            RenderPipelineId(msg.pipeline_id),
+            &desc,
+        );
+        Ok(())
+    }
+
+    fn create_render_pipeline_async(
+        &mut self,
+        msg: web_gpu_server::messages::CreateRenderPipelineAsync,
+    ) -> Result<(), Misbehavior> {
+        let desc = decode_render_pipeline_desc(&msg.encoded_desc)
+            .map_err(|_| Misbehavior("Malformed RenderPipelineDescriptor"))?;
+        let runtime = Arc::clone(&self.runtime);
+        let client_id = self.client_id;
+        std::thread::spawn(move || {
+            runtime.create_render_pipeline_async(
+                client_id,
+                msg.request_id,
+                DeviceId(msg.device_id),
+                RenderPipelineId(msg.pipeline_id),
+                &desc,
+            );
+        });
+        Ok(())
+    }
+
+    fn get_render_pipeline_bind_group_layout(
+        &mut self,
+        msg: web_gpu_server::messages::GetRenderPipelineBindGroupLayout,
+    ) -> Result<(), Misbehavior> {
+        self.runtime.get_render_pipeline_bind_group_layout(
+            self.client_id,
+            RenderPipelineId(msg.pipeline_id),
+            msg.group_index,
+            BindGroupLayoutId(msg.out_layout_id),
+        );
+        Ok(())
+    }
+
+    fn create_render_bundle(&mut self, msg: web_gpu_server::messages::CreateRenderBundle) -> Result<(), Misbehavior> {
+        let desc = decode_render_bundle_create_desc(&msg.encoded_bundle)
+            .map_err(|_| Misbehavior("Malformed RenderBundleDescriptor"))?;
+        self.runtime.create_render_bundle(
+            self.client_id,
+            DeviceId(msg.device_id),
+            RenderBundleId(msg.bundle_id),
+            &desc,
+        );
+        Ok(())
+    }
+
+    fn register_shared_surface(
+        &mut self,
+        msg: web_gpu_server::messages::RegisterSharedSurface,
+    ) -> Result<(), Misbehavior> {
+        let Some(format) = TextureFormat::from_u8(msg.format) else {
+            return Err(Misbehavior("Invalid TextureFormat in register_shared_surface"));
+        };
+        let res = match msg.surface {
+            #[cfg(target_os = "macos")]
+            WebGPU_SurfaceHandle::IOSurface(port) => self.runtime.register_shared_surface_iosurface_port(
+                self.client_id,
+                SharedSurfaceId(msg.surface_id),
+                port.name(),
+                msg.width,
+                msg.height,
+                format,
+            ),
+            WebGPU_SurfaceHandle::SharedSlab { slab_id, buffer } => self.runtime.register_shared_surface_slab(
+                self.client_id,
+                SharedSurfaceId(msg.surface_id),
+                SlabId(slab_id),
+                buffer,
+                msg.width,
+                msg.height,
+                msg.bytes_per_row,
+                format,
+            ),
+        };
+        if res.is_err() {
+            return Err(Misbehavior("Failed to register shared surface"));
+        }
+        Ok(())
+    }
+
+    fn unregister_shared_surface(
+        &mut self,
+        msg: web_gpu_server::messages::UnregisterSharedSurface,
+    ) -> Result<(), Misbehavior> {
+        self.runtime
+            .unregister_shared_surface(self.client_id, SharedSurfaceId(msg.surface_id));
+        Ok(())
+    }
+
+    fn create_canvas_texture(&mut self, msg: web_gpu_server::messages::CreateCanvasTexture) -> Result<(), Misbehavior> {
+        let desc = decode_texture_desc(&msg.encoded_desc).map_err(|_| Misbehavior("Malformed TextureDescriptor"))?;
+        self.runtime.create_canvas_texture(
+            self.client_id,
+            DeviceId(msg.device_id),
+            TextureId(msg.texture_id),
+            SharedSurfaceId(msg.surface_id),
+            &desc,
+        );
+        Ok(())
+    }
+
+    fn present_canvas_texture(
+        &mut self,
+        msg: web_gpu_server::messages::PresentCanvasTexture,
+    ) -> Result<web_gpu_server::messages::PresentCanvasTextureResponse, Misbehavior> {
+        let ok = self.runtime.present_canvas_texture(
+            self.client_id,
+            DeviceId(msg.device_id),
+            TextureId(msg.texture_id),
+            SharedSurfaceId(msg.surface_id),
+        );
+        Ok(web_gpu_server::messages::PresentCanvasTextureResponse { ok })
     }
 
     fn submit_batch(&mut self, msg: web_gpu_server::messages::SubmitBatch) -> Result<(), Misbehavior> {

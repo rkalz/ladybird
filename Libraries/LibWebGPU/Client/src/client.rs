@@ -19,15 +19,19 @@ use libipc_rust::wire::{EndpointMessage, Misbehavior};
 use libwebgpu_wire::{
     AdapterId, AdapterSummary, BindGroupEntryDesc, BindGroupId, BindGroupLayoutEntryDesc, BindGroupLayoutId, BufferId,
     CommandBufferId, CompilationMessageKind, CompilationMessageRecord, ComputePipelineDesc, ComputePipelineId,
-    DeviceId, DeviceLostReason, EncodedCommandBuffer, ErrorFilter, GpuErrorKind, GpuErrorPayload, MapAsyncStatus,
-    MemoryQuotaConfig, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId, QueuedWriteOp,
-    ShaderModuleId, SlabId, SubmitBatch, WebGpuLimits, encode_bind_group_entries, encode_bind_group_layout_entries,
-    encode_command_buffer, encode_compute_pipeline_desc, encode_submit_batch,
+    DeviceId, DeviceLostReason, EncodedCommandBuffer, ErrorFilter, Extent3D, GpuErrorKind, GpuErrorPayload,
+    MapAsyncStatus, MemoryQuotaConfig, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId,
+    QueuedWriteOp, RenderBundleCreateDesc, RenderBundleId, RenderPipelineDesc, RenderPipelineId, SamplerDesc,
+    SamplerId, ShaderModuleId, SharedSurfaceId, SlabId, SubmitBatch, TexelCopyBufferLayoutDesc,
+    TexelCopyTextureInfoDesc, TextureDesc, TextureFormat, TextureId, TextureViewDesc, TextureViewId, WebGpuLimits,
+    encode_bind_group_entries, encode_bind_group_layout_entries, encode_command_buffer, encode_compute_pipeline_desc,
+    encode_render_bundle_create_desc, encode_render_pipeline_desc, encode_sampler_desc, encode_submit_batch,
+    encode_texture_desc, encode_texture_view_desc,
 };
 
 use crate::connection::{ServerConnection, ServerDispatcherSlot, notify_released_server, request_transport};
 use crate::event_loop::current_event_loop;
-use crate::ipc_types::{web_gpuclient as web_gpu_client, web_gpuserver as web_gpu_server};
+use crate::ipc_types::{WebGPU_SurfaceHandle, web_gpuclient as web_gpu_client, web_gpuserver as web_gpu_server};
 use crate::slabs::{INLINE_WRITE_THRESHOLD_BYTES, SharedSlabPool};
 
 const IDLE_EXIT_DELAY_MS: i64 = 30_000;
@@ -910,6 +914,241 @@ impl WebGpuClient {
             query_set_id: query_set_id.0,
         });
     }
+
+    pub fn create_texture(&self, device_id: DeviceId, desc: &TextureDesc) -> TextureId {
+        let id = TextureId(self.allocate_id());
+        self.post(web_gpu_server::messages::CreateTexture {
+            device_id: device_id.0,
+            texture_id: id.0,
+            encoded_desc: encode_texture_desc(desc),
+        });
+        id
+    }
+
+    pub fn destroy_texture(&self, texture_id: TextureId) {
+        self.post(web_gpu_server::messages::DestroyTexture {
+            texture_id: texture_id.0,
+        });
+    }
+
+    pub fn create_texture_view(&self, texture_id: TextureId, desc: &TextureViewDesc) -> TextureViewId {
+        let id = TextureViewId(self.allocate_id());
+        self.post(web_gpu_server::messages::CreateTextureView {
+            texture_id: texture_id.0,
+            view_id: id.0,
+            encoded_desc: encode_texture_view_desc(desc),
+        });
+        id
+    }
+
+    pub fn create_sampler(&self, device_id: DeviceId, desc: &SamplerDesc) -> SamplerId {
+        let id = SamplerId(self.allocate_id());
+        self.post(web_gpu_server::messages::CreateSampler {
+            device_id: device_id.0,
+            sampler_id: id.0,
+            encoded_desc: encode_sampler_desc(desc),
+        });
+        id
+    }
+
+    pub fn create_render_pipeline(&self, device_id: DeviceId, desc: &RenderPipelineDesc) -> RenderPipelineId {
+        let id = RenderPipelineId(self.allocate_id());
+        self.post(web_gpu_server::messages::CreateRenderPipeline {
+            device_id: device_id.0,
+            pipeline_id: id.0,
+            encoded_desc: encode_render_pipeline_desc(desc),
+        });
+        id
+    }
+
+    pub fn create_render_pipeline_async(
+        &self,
+        device_id: DeviceId,
+        desc: &RenderPipelineDesc,
+        callback: ComputePipelineAsyncCallback,
+    ) -> RenderPipelineId {
+        let id = RenderPipelineId(self.allocate_id());
+        if !self.is_open() {
+            callback(Err(PipelineAsyncError::Internal(
+                "WebGPU connection is closed".to_owned(),
+            )));
+            return id;
+        }
+        let request_id = self.allocate_id();
+        self.pending_pipelines.borrow_mut().insert(request_id, callback);
+        self.update_idle_timer();
+        self.post(web_gpu_server::messages::CreateRenderPipelineAsync {
+            request_id,
+            device_id: device_id.0,
+            pipeline_id: id.0,
+            encoded_desc: encode_render_pipeline_desc(desc),
+        });
+        id
+    }
+
+    pub fn get_render_pipeline_bind_group_layout(
+        &self,
+        pipeline_id: RenderPipelineId,
+        group_index: u32,
+    ) -> BindGroupLayoutId {
+        let out_id = BindGroupLayoutId(self.allocate_id());
+        self.post(web_gpu_server::messages::GetRenderPipelineBindGroupLayout {
+            pipeline_id: pipeline_id.0,
+            group_index,
+            out_layout_id: out_id.0,
+        });
+        out_id
+    }
+
+    pub fn create_render_bundle(&self, device_id: DeviceId, desc: &RenderBundleCreateDesc) -> RenderBundleId {
+        let id = RenderBundleId(self.allocate_id());
+        self.post(web_gpu_server::messages::CreateRenderBundle {
+            device_id: device_id.0,
+            bundle_id: id.0,
+            encoded_bundle: encode_render_bundle_create_desc(desc),
+        });
+        id
+    }
+
+    pub fn write_texture(
+        &self,
+        queue_id: QueueId,
+        destination: TexelCopyTextureInfoDesc,
+        data: &[u8],
+        layout: TexelCopyBufferLayoutDesc,
+        size: Extent3D,
+    ) {
+        if !self.is_open() {
+            return;
+        }
+        if data.len() <= INLINE_WRITE_THRESHOLD_BYTES {
+            self.pending_queue_writes
+                .borrow_mut()
+                .entry(queue_id)
+                .or_default()
+                .push(QueuedWriteOp::WriteTextureInline {
+                    destination,
+                    data: data.to_vec(),
+                    layout,
+                    size,
+                });
+            return;
+        }
+        let Ok(staged) = self.slabs.borrow_mut().stage_upload_bytes(
+            data,
+            |sid, buf, writable| self.send_register_slab(sid, buf, writable),
+            |sid| self.send_unregister_slab(sid),
+            || self.flush_pending_writes(queue_id),
+        ) else {
+            return;
+        };
+
+        self.pending_queue_writes
+            .borrow_mut()
+            .entry(queue_id)
+            .or_default()
+            .push(QueuedWriteOp::WriteTextureSlab {
+                destination,
+                slab_id: staged.slab_id,
+                slab_offset: staged.slab_offset,
+                byte_len: data.len() as u64,
+                layout,
+                size,
+            });
+
+        if let Some(transient) = staged.transient_slab_to_retire {
+            self.transient_slabs_after_flush
+                .borrow_mut()
+                .entry(queue_id)
+                .or_default()
+                .push(transient);
+            self.flush_pending_writes(queue_id);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn register_shared_surface_iosurface(
+        &self,
+        mach_port_name: u32,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+        format: TextureFormat,
+    ) -> SharedSurfaceId {
+        let surface_id = SharedSurfaceId(self.allocate_id());
+        let port = libipc_rust::mach::MachPort::adopt(mach_port_name, libipc_rust::mach::PortRight::Send);
+        self.post(web_gpu_server::messages::RegisterSharedSurface {
+            surface_id: surface_id.0,
+            surface: WebGPU_SurfaceHandle::IOSurface(port),
+            width,
+            height,
+            bytes_per_row,
+            format: format as u8,
+        });
+        surface_id
+    }
+
+    pub fn register_shared_surface_slab(
+        &self,
+        buffer: AnonymousBuffer,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+        format: TextureFormat,
+    ) -> SharedSurfaceId {
+        let surface_id = SharedSurfaceId(self.allocate_id());
+        let slab_id = self.allocate_id();
+        self.post(web_gpu_server::messages::RegisterSharedSurface {
+            surface_id: surface_id.0,
+            surface: WebGPU_SurfaceHandle::SharedSlab { slab_id, buffer },
+            width,
+            height,
+            bytes_per_row,
+            format: format as u8,
+        });
+        surface_id
+    }
+
+    pub fn unregister_shared_surface(&self, surface_id: SharedSurfaceId) {
+        self.post(web_gpu_server::messages::UnregisterSharedSurface {
+            surface_id: surface_id.0,
+        });
+    }
+
+    pub fn create_canvas_texture(
+        &self,
+        device_id: DeviceId,
+        surface_id: SharedSurfaceId,
+        desc: &TextureDesc,
+    ) -> TextureId {
+        let id = TextureId(self.allocate_id());
+        self.post(web_gpu_server::messages::CreateCanvasTexture {
+            device_id: device_id.0,
+            texture_id: id.0,
+            surface_id: surface_id.0,
+            encoded_desc: encode_texture_desc(desc),
+        });
+        id
+    }
+
+    pub fn present_canvas_texture(
+        &self,
+        device_id: DeviceId,
+        texture_id: TextureId,
+        surface_id: SharedSurfaceId,
+    ) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        self.flush_all_pending_writes();
+        self.connection
+            .request(web_gpu_server::messages::PresentCanvasTexture {
+                device_id: device_id.0,
+                texture_id: texture_id.0,
+                surface_id: surface_id.0,
+            })
+            .is_ok_and(|reply| reply.ok)
+    }
 }
 
 struct MessagesFromServer {
@@ -1025,6 +1264,23 @@ impl web_gpu_client::Handler for MessagesFromServer {
     fn compute_pipeline_async_response(
         &mut self,
         msg: web_gpu_client::messages::ComputePipelineAsyncResponse,
+    ) -> Result<(), Misbehavior> {
+        let Some(cb) = self.client.pending_pipelines.borrow_mut().remove(&msg.request_id) else {
+            return Ok(());
+        };
+        self.client.update_idle_timer();
+        let err = msg.error_message.into_string().unwrap_or_default();
+        match msg.status {
+            0 => cb(Ok(())),
+            1 => cb(Err(PipelineAsyncError::Validation(err))),
+            _ => cb(Err(PipelineAsyncError::Internal(err))),
+        }
+        Ok(())
+    }
+
+    fn render_pipeline_async_response(
+        &mut self,
+        msg: web_gpu_client::messages::RenderPipelineAsyncResponse,
     ) -> Result<(), Misbehavior> {
         let Some(cb) = self.client.pending_pipelines.borrow_mut().remove(&msg.request_id) else {
             return Ok(());

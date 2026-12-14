@@ -17,7 +17,8 @@ use libwebgpu_client::{PipelineAsyncError, WebGpuClient};
 use libwebgpu_wire::{
     BindGroupEntryDesc, BindGroupId, BindGroupLayoutId, BindGroupResourceDesc, BufferId, ComputePipelineDesc,
     ComputePipelineId, DeviceId, DeviceLostReason, ErrorFilter, GpuErrorKind, GpuErrorPayload, PipelineLayoutChoice,
-    PipelineLayoutId, QuerySetId, QueueId, WebGpuLimits, buffer_usage, features,
+    PipelineLayoutId, QuerySetId, QueueId, RenderBundleEncoderDesc, RenderPipelineDesc, RenderPipelineId, SamplerDesc,
+    SamplerId, TextureDesc, TextureFormat, TextureId, WebGpuLimits, buffer_usage, features,
 };
 
 use crate::bindings::conversions::UsvString;
@@ -33,15 +34,23 @@ use crate::web_gpu::gpu_command_encoder::{GPUCommandEncoder, GPUCommandEncoderDe
 use crate::web_gpu::gpu_compute_pipeline::{GPUComputePipeline, GPUComputePipelineDescriptor};
 use crate::web_gpu::gpu_device_lost_info::GPUDeviceLostInfo;
 use crate::web_gpu::gpu_error::{AnyGPUError, GPUErrorFilter};
+use crate::web_gpu::gpu_external_texture::{GPUExternalTexture, GPUExternalTextureDescriptor};
 use crate::web_gpu::gpu_pipeline_error::{GPUPipelineErrorReason, create_pipeline_error_stored};
 use crate::web_gpu::gpu_pipeline_layout::{
     GPUPipelineLayout, GPUPipelineLayoutDescriptor, GPUPipelineLayoutOrAutoLayoutMode,
 };
 use crate::web_gpu::gpu_query_set::{GPUQuerySet, GPUQuerySetDescriptor, GPUQueryType};
 use crate::web_gpu::gpu_queue::GPUQueue;
+use crate::web_gpu::gpu_render_bundle_encoder::{GPURenderBundleEncoder, GPURenderBundleEncoderDescriptor};
+use crate::web_gpu::gpu_render_pipeline::{
+    GPURenderPipeline, GPURenderPipelineDescriptor, convert_depth_stencil_state, convert_fragment_state,
+    convert_vertex_state,
+};
+use crate::web_gpu::gpu_sampler::{GPUSampler, GPUSamplerDescriptor};
 use crate::web_gpu::gpu_shader_module::{GPUShaderModule, GPUShaderModuleDescriptor};
 use crate::web_gpu::gpu_supported_features::GPUSupportedFeatures;
 use crate::web_gpu::gpu_supported_limits::GPUSupportedLimits;
+use crate::web_gpu::gpu_texture::{GPUTexture, GPUTextureDescriptor, convert_extent_3d};
 use crate::web_gpu::gpu_uncaptured_error_event::GPUUncapturedErrorEvent;
 use crate::web_gpu::{LabelSlot, RootedPromise};
 
@@ -194,6 +203,10 @@ impl GPUDevice {
 
     pub(crate) fn raw_limits(&self) -> WebGpuLimits {
         *self.limits.borrow().raw()
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost_flag.get()
     }
 
     pub(crate) fn register_active_mapped_buffer(&self, vm: &Vm, buffer: Ref<GPUBuffer>) {
@@ -602,30 +615,113 @@ impl GPUDevice {
 
         let mut wire_entries = Vec::with_capacity(descriptor.entries.len());
         for entry in descriptor.entries.values().iter() {
-            let (buf, offset, size) = match &entry.resource {
-                GPUBindingResource::GPUBuffer(b) => (*b, 0, None),
-                GPUBindingResource::GPUBufferBinding(bb) => (bb.buffer, bb.offset, bb.size),
+            let res = match &entry.resource {
+                GPUBindingResource::GPUBuffer(b) => {
+                    if b.device() != *this || b.is_invalid() {
+                        this.record_client_validation_error(
+                            vm,
+                            "GPUDevice.createBindGroup(): bound GPUBuffer is invalid or belongs to another GPUDevice",
+                        );
+                        return Ok(GPUBindGroup::create(
+                            vm,
+                            *this,
+                            BindGroupId(0),
+                            true,
+                            &descriptor.parent.label,
+                        ));
+                    }
+                    BindGroupResourceDesc::Buffer {
+                        buffer_id: b.id(),
+                        offset: 0,
+                        size: None,
+                    }
+                }
+                GPUBindingResource::GPUBufferBinding(bb) => {
+                    if bb.buffer.device() != *this || bb.buffer.is_invalid() {
+                        this.record_client_validation_error(
+                            vm,
+                            "GPUDevice.createBindGroup(): bound GPUBuffer is invalid or belongs to another GPUDevice",
+                        );
+                        return Ok(GPUBindGroup::create(
+                            vm,
+                            *this,
+                            BindGroupId(0),
+                            true,
+                            &descriptor.parent.label,
+                        ));
+                    }
+                    BindGroupResourceDesc::Buffer {
+                        buffer_id: bb.buffer.id(),
+                        offset: bb.offset,
+                        size: bb.size,
+                    }
+                }
+                GPUBindingResource::GPUSampler(s) => {
+                    if s.device() != *this || s.is_invalid() {
+                        this.record_client_validation_error(
+                            vm,
+                            "GPUDevice.createBindGroup(): bound GPUSampler is invalid or belongs to another GPUDevice",
+                        );
+                        return Ok(GPUBindGroup::create(
+                            vm,
+                            *this,
+                            BindGroupId(0),
+                            true,
+                            &descriptor.parent.label,
+                        ));
+                    }
+                    BindGroupResourceDesc::Sampler(s.id())
+                }
+                GPUBindingResource::GPUTextureView(v) => {
+                    if v.device() != *this || v.is_invalid() {
+                        this.record_client_validation_error(
+                            vm,
+                            "GPUDevice.createBindGroup(): bound GPUTextureView is invalid or belongs to another GPUDevice",
+                        );
+                        return Ok(GPUBindGroup::create(
+                            vm,
+                            *this,
+                            BindGroupId(0),
+                            true,
+                            &descriptor.parent.label,
+                        ));
+                    }
+                    BindGroupResourceDesc::TextureView(v.id())
+                }
+                GPUBindingResource::GPUTexture(t) => {
+                    if t.device() != *this || t.is_invalid() {
+                        this.record_client_validation_error(
+                            vm,
+                            "GPUDevice.createBindGroup(): bound GPUTexture is invalid or belongs to another GPUDevice",
+                        );
+                        return Ok(GPUBindGroup::create(
+                            vm,
+                            *this,
+                            BindGroupId(0),
+                            true,
+                            &descriptor.parent.label,
+                        ));
+                    }
+                    let view = GPUTexture::create_default_view(t, vm);
+                    BindGroupResourceDesc::TextureView(view.id())
+                }
+                GPUBindingResource::GPUExternalTexture(_) => {
+                    this.record_client_validation_error(
+                        vm,
+                        "GPUDevice.createBindGroup(): GPUExternalTexture binding is not yet supported",
+                    );
+                    return Ok(GPUBindGroup::create(
+                        vm,
+                        *this,
+                        BindGroupId(0),
+                        true,
+                        &descriptor.parent.label,
+                    ));
+                }
             };
-            if buf.device() != *this || buf.is_invalid() {
-                this.record_client_validation_error(
-                    vm,
-                    "GPUDevice.createBindGroup(): bound GPUBuffer is invalid or belongs to another GPUDevice",
-                );
-                return Ok(GPUBindGroup::create(
-                    vm,
-                    *this,
-                    BindGroupId(0),
-                    true,
-                    &descriptor.parent.label,
-                ));
-            }
             wire_entries.push(BindGroupEntryDesc {
                 binding: entry.binding,
-                resource: BindGroupResourceDesc::Buffer {
-                    buffer_id: buf.id(),
-                    offset,
-                    size,
-                },
+                resource: res,
             });
         }
 
@@ -842,6 +938,277 @@ impl GPUDevice {
             descriptor.count,
             false,
             &descriptor.parent.label,
+        ))
+    }
+
+    pub(crate) fn create_texture(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        descriptor: GPUTextureDescriptor,
+    ) -> WebIdlResult<Ref<GPUTexture>> {
+        let vm = cx.vm();
+        let size = convert_extent_3d(&descriptor.size)?;
+        let tex_desc = TextureDesc {
+            label: descriptor.parent.label.to_utf8(),
+            size,
+            mip_level_count: descriptor.mip_level_count,
+            sample_count: descriptor.sample_count,
+            dimension: descriptor.dimension.into(),
+            format: descriptor.format.into(),
+            usage: descriptor.usage,
+            view_formats: descriptor.view_formats.iter().copied().map(Into::into).collect(),
+            texture_binding_view_dimension: descriptor.texture_binding_view_dimension.map(Into::into),
+        };
+        let Some(client) = this.live_client() else {
+            return Ok(GPUTexture::create(
+                vm,
+                *this,
+                TextureId::INVALID,
+                &tex_desc,
+                descriptor.format,
+                descriptor.dimension,
+                descriptor.texture_binding_view_dimension,
+                false,
+                &descriptor.parent.label,
+            ));
+        };
+        let id = client.create_texture(this.device_id.get(), &tex_desc);
+        Ok(GPUTexture::create(
+            vm,
+            *this,
+            id,
+            &tex_desc,
+            descriptor.format,
+            descriptor.dimension,
+            descriptor.texture_binding_view_dimension,
+            false,
+            &descriptor.parent.label,
+        ))
+    }
+
+    pub(crate) fn create_sampler(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        descriptor: GPUSamplerDescriptor,
+    ) -> WebIdlResult<Ref<GPUSampler>> {
+        let vm = cx.vm();
+        let sampler_desc = SamplerDesc {
+            label: descriptor.parent.label.to_utf8(),
+            address_mode_u: descriptor.address_mode_u.into(),
+            address_mode_v: descriptor.address_mode_v.into(),
+            address_mode_w: descriptor.address_mode_w.into(),
+            mag_filter: descriptor.mag_filter.into(),
+            min_filter: descriptor.min_filter.into(),
+            mipmap_filter: descriptor.mipmap_filter.into(),
+            lod_min_clamp: descriptor.lod_min_clamp,
+            lod_max_clamp: descriptor.lod_max_clamp,
+            compare: descriptor.compare.map(Into::into),
+            max_anisotropy: descriptor.max_anisotropy,
+        };
+        let Some(client) = this.live_client() else {
+            return Ok(GPUSampler::create(
+                vm,
+                *this,
+                SamplerId::INVALID,
+                false,
+                &descriptor.parent.label,
+            ));
+        };
+        let id = client.create_sampler(this.device_id.get(), &sampler_desc);
+        Ok(GPUSampler::create(vm, *this, id, false, &descriptor.parent.label))
+    }
+
+    pub(crate) fn import_external_texture(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        descriptor: GPUExternalTextureDescriptor,
+    ) -> WebIdlResult<Ref<GPUExternalTexture>> {
+        let _ = descriptor.source;
+        let _ = descriptor.color_space;
+        Ok(GPUExternalTexture::create(cx.vm(), *this, &descriptor.parent.label))
+    }
+
+    fn build_render_pipeline_desc(
+        this: &Ref<Self>,
+        descriptor: &GPURenderPipelineDescriptor,
+    ) -> Result<(RenderPipelineDesc, bool, Vec<BindGroupLayoutId>), String> {
+        let (layout, is_auto) = match descriptor.parent.layout {
+            GPUPipelineLayoutOrAutoLayoutMode::GPUAutoLayoutMode(_) => (PipelineLayoutChoice::Auto, true),
+            GPUPipelineLayoutOrAutoLayoutMode::GPUPipelineLayout(pl) => {
+                if pl.device() != *this || pl.is_invalid() {
+                    return Err(
+                        "GPURenderPipelineDescriptor.layout is invalid or belongs to another GPUDevice".to_owned(),
+                    );
+                }
+                (PipelineLayoutChoice::Explicit(pl.id()), false)
+            }
+        };
+        if descriptor.vertex.parent.module.device() != *this {
+            return Err("GPURenderPipelineDescriptor.vertex.module belongs to another GPUDevice".to_owned());
+        }
+        if let Some(frag) = &descriptor.fragment
+            && frag.parent.module.device() != *this
+        {
+            return Err("GPURenderPipelineDescriptor.fragment.module belongs to another GPUDevice".to_owned());
+        }
+        let auto_ids = Vec::new();
+        let desc = RenderPipelineDesc {
+            label: descriptor.parent.parent.label.to_utf8(),
+            layout,
+            vertex: convert_vertex_state(&descriptor.vertex),
+            primitive: (&descriptor.primitive).into(),
+            depth_stencil: descriptor.depth_stencil.as_ref().map(convert_depth_stencil_state),
+            multisample: (&descriptor.multisample).into(),
+            fragment: descriptor.fragment.as_ref().map(convert_fragment_state),
+            auto_bind_group_layout_ids: auto_ids.clone(),
+        };
+        Ok((desc, is_auto, auto_ids))
+    }
+
+    pub(crate) fn create_render_pipeline(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        descriptor: GPURenderPipelineDescriptor,
+    ) -> WebIdlResult<Ref<GPURenderPipeline>> {
+        let vm = cx.vm();
+        let (wire_desc, is_auto, auto_ids) = match Self::build_render_pipeline_desc(this, &descriptor) {
+            Ok(v) => v,
+            Err(err) => {
+                this.record_client_validation_error(vm, &err);
+                return Ok(GPURenderPipeline::create(
+                    vm,
+                    *this,
+                    RenderPipelineId::INVALID,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                    &descriptor.parent.parent.label,
+                ));
+            }
+        };
+        let Some(client) = this.live_client() else {
+            return Ok(GPURenderPipeline::create(
+                vm,
+                *this,
+                RenderPipelineId::INVALID,
+                is_auto,
+                auto_ids,
+                Vec::new(),
+                false,
+                &descriptor.parent.parent.label,
+            ));
+        };
+        let id = client.create_render_pipeline(this.device_id.get(), &wire_desc);
+        Ok(GPURenderPipeline::create(
+            vm,
+            *this,
+            id,
+            is_auto,
+            auto_ids,
+            Vec::new(),
+            false,
+            &descriptor.parent.parent.label,
+        ))
+    }
+
+    pub(crate) fn create_render_pipeline_async<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        descriptor: GPURenderPipelineDescriptor,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let vm = cx.vm();
+        let realm = cx.realm();
+        let promise = StoredPromise::create(vm, realm);
+        let label = descriptor.parent.parent.label.clone();
+
+        let (wire_desc, is_auto, auto_ids) = match Self::build_render_pipeline_desc(this, &descriptor) {
+            Ok(v) => v,
+            Err(err) => {
+                let ex = create_pipeline_error_stored(vm, realm, &err, GPUPipelineErrorReason::Validation);
+                promise.reject(vm, ex);
+                return Ok(promise.load(cx));
+            }
+        };
+
+        let Some(client) = this.live_client() else {
+            let pipeline = GPURenderPipeline::create(
+                vm,
+                *this,
+                RenderPipelineId::INVALID,
+                is_auto,
+                auto_ids,
+                Vec::new(),
+                false,
+                &label,
+            );
+            promise.resolve(vm, pipeline);
+            return Ok(promise.load(cx));
+        };
+
+        let dev_root = libjs_rust::api::CellRoot::new(*this);
+        let rooted = RootedPromise::new(vm, promise);
+        let label_for_cb = label;
+        let pipeline_id_cell = Rc::new(Cell::new(RenderPipelineId::INVALID));
+        let pipeline_id_cb = Rc::clone(&pipeline_id_cell);
+        let pid = client.create_render_pipeline_async(
+            this.device_id.get(),
+            &wire_desc,
+            Box::new(move |res| {
+                let dev = dev_root.cell();
+                rooted.settle(|vm, p| match res {
+                    Ok(()) => {
+                        let pipeline = GPURenderPipeline::create(
+                            vm,
+                            dev,
+                            pipeline_id_cb.get(),
+                            is_auto,
+                            auto_ids,
+                            Vec::new(),
+                            false,
+                            &label_for_cb,
+                        );
+                        p.resolve(vm, pipeline);
+                    }
+                    Err(PipelineAsyncError::Validation(msg)) => {
+                        let ex = create_pipeline_error_stored(vm, p.realm(), &msg, GPUPipelineErrorReason::Validation);
+                        p.reject(vm, ex);
+                    }
+                    Err(PipelineAsyncError::Internal(msg)) => {
+                        let ex = create_pipeline_error_stored(vm, p.realm(), &msg, GPUPipelineErrorReason::Internal);
+                        p.reject(vm, ex);
+                    }
+                });
+            }),
+        );
+        pipeline_id_cell.set(pid);
+        Ok(promise.load(cx))
+    }
+
+    pub(crate) fn create_render_bundle_encoder(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        descriptor: GPURenderBundleEncoderDescriptor,
+    ) -> WebIdlResult<Ref<GPURenderBundleEncoder>> {
+        let vm = cx.vm();
+        let desc = RenderBundleEncoderDesc {
+            label: descriptor.parent.parent.label.to_utf8(),
+            color_formats: descriptor
+                .parent
+                .color_formats
+                .iter()
+                .map(|opt| opt.map(TextureFormat::from))
+                .collect(),
+            depth_stencil_format: descriptor.parent.depth_stencil_format.map(TextureFormat::from),
+            sample_count: descriptor.parent.sample_count,
+            depth_read_only: descriptor.depth_read_only,
+            stencil_read_only: descriptor.stencil_read_only,
+        };
+        Ok(GPURenderBundleEncoder::create(
+            vm,
+            *this,
+            desc,
+            &descriptor.parent.parent.label,
         ))
     }
 }

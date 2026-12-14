@@ -16,17 +16,24 @@ use std::thread::{self, JoinHandle};
 
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping, WritableSharedMemoryMapping};
 use libwebgpu_wire::{
-    AdapterId, AdapterSummary, BindGroupEntryDesc, BindGroupId, BindGroupLayoutEntryDesc, BindGroupLayoutId,
-    BindGroupResourceDesc, BindingLayoutKindDesc, BufferBindingKind, BufferId, ClientId, CommandBufferId,
-    CompilationMessageRecord, ComputePassCmd, ComputePipelineDesc, ComputePipelineId, DeviceId, DeviceLostReason,
-    EncodedCommandBuffer, EncodedGpuCmd, ErrorFilter, GpuErrorKind, GpuErrorPayload, MapAsyncStatus, MemoryQuotaConfig,
-    MemoryQuotaSnapshot, PipelineLayoutChoice, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId,
-    QueuedWriteOp, ShaderModuleId, SlabId, SubmitBatch, WebGpuLimits, buffer_usage, features, map_mode, shader_stage,
+    AdapterId, AdapterSummary, AddressMode, BindGroupEntryDesc, BindGroupId, BindGroupLayoutEntryDesc,
+    BindGroupLayoutId, BindGroupResourceDesc, BindingLayoutKindDesc, BlendComponentDesc, BlendFactor, BlendOperation,
+    BlendStateDesc, BufferBindingKind, BufferId, ClientId, CommandBufferId, CompareFunction, CompilationMessageRecord,
+    ComputePassCmd, ComputePipelineDesc, ComputePipelineId, CullMode, DeviceId, DeviceLostReason, EncodedCommandBuffer,
+    EncodedGpuCmd, ErrorFilter, Extent3D, FilterMode, FrontFace, GpuErrorKind, GpuErrorPayload, IndexFormat, LoadOp,
+    MapAsyncStatus, MemoryQuotaConfig, MemoryQuotaSnapshot, PipelineLayoutChoice, PipelineLayoutId, PowerPreference,
+    PrimitiveTopology, QuerySetId, QuerySetKind, QueueId, QueuedWriteOp, RenderBundleCmd, RenderBundleCreateDesc,
+    RenderBundleId, RenderPassCmd, RenderPipelineDesc, RenderPipelineId, SamplerDesc, SamplerId, ShaderModuleId,
+    SharedSurfaceId, SlabId, StencilFaceStateDesc, StencilOperation, StoreOp, SubmitBatch, TexelCopyBufferLayoutDesc,
+    TexelCopyTextureInfoDesc, TextureAspect, TextureDesc, TextureDimension, TextureFormat, TextureId, TextureViewDesc,
+    TextureViewDimension, TextureViewId, VertexFormat, VertexStepMode, WebGpuLimits, buffer_usage, features, map_mode,
+    shader_stage, texture_usage,
 };
 
 use crate::quotas::QuotaTracker;
 use crate::shader_validation::{
-    ValidatedWgslModule, validate_compute_entry_point, validate_pipeline_overrides, validate_wgsl_shader,
+    ValidatedWgslModule, validate_compute_entry_point, validate_pipeline_overrides, validate_render_entry_point,
+    validate_wgsl_shader,
 };
 
 #[derive(Clone, Debug)]
@@ -52,6 +59,12 @@ pub enum RuntimeEvent {
     SubmittedWorkDone {
         client_id: ClientId,
         request_id: u64,
+    },
+    RenderPipelineAsyncComplete {
+        client_id: ClientId,
+        request_id: u64,
+        status: u8,
+        error_message: String,
     },
 }
 
@@ -180,10 +193,85 @@ enum BindGroupRecord {
         device_id: DeviceId,
         bind_group: wgpu::BindGroup,
         referenced_buffers: Vec<(BufferId, u32)>,
+        referenced_textures: Vec<TextureId>,
     },
     Invalid {
         reason: String,
     },
+}
+
+struct ValidTexture {
+    device_id: DeviceId,
+    texture: wgpu::Texture,
+    desc: TextureDesc,
+    byte_size: u64,
+}
+
+enum TextureRecord {
+    Valid(ValidTexture),
+    Invalid { device_id: DeviceId, reason: String },
+    Destroyed { device_id: DeviceId },
+}
+
+struct ValidTextureView {
+    device_id: DeviceId,
+    texture_id: TextureId,
+    view: wgpu::TextureView,
+    format: TextureFormat,
+    sample_count: u32,
+}
+
+enum TextureViewRecord {
+    Valid(ValidTextureView),
+    Invalid { reason: String },
+}
+
+enum SamplerRecord {
+    Valid {
+        device_id: DeviceId,
+        sampler: wgpu::Sampler,
+    },
+    Invalid {
+        reason: String,
+    },
+}
+
+enum RenderPipelineRecord {
+    Valid {
+        device_id: DeviceId,
+        pipeline: wgpu::RenderPipeline,
+    },
+    Invalid {
+        device_id: DeviceId,
+        reason: String,
+    },
+}
+
+enum RenderBundleRecord {
+    Valid {
+        device_id: DeviceId,
+        bundle: wgpu::RenderBundle,
+        referenced_buffers: Vec<BufferId>,
+        referenced_textures: Vec<TextureId>,
+    },
+    Invalid {
+        reason: String,
+    },
+}
+
+enum SharedSurfaceBacking {
+    #[cfg(target_os = "macos")]
+    IOSurface(crate::macos_iosurface::OwnedIOSurface),
+    SharedSlab {
+        slab_id: SlabId,
+        bytes_per_row: u32,
+    },
+}
+
+struct SharedSurfaceRecord {
+    width: u32,
+    height: u32,
+    backing: SharedSurfaceBacking,
 }
 
 enum ComputePipelineRecord {
@@ -238,14 +326,20 @@ struct ClientTable {
     devices: HashMap<DeviceId, DeviceRecord>,
     queue_to_device: HashMap<QueueId, DeviceId>,
     buffers: HashMap<BufferId, BufferRecord>,
+    textures: HashMap<TextureId, TextureRecord>,
+    texture_views: HashMap<TextureViewId, TextureViewRecord>,
+    samplers: HashMap<SamplerId, SamplerRecord>,
     shader_modules: HashMap<ShaderModuleId, ShaderModuleRecord>,
     bind_group_layouts: HashMap<BindGroupLayoutId, BindGroupLayoutRecord>,
     pipeline_layouts: HashMap<PipelineLayoutId, PipelineLayoutRecord>,
     bind_groups: HashMap<BindGroupId, BindGroupRecord>,
     compute_pipelines: HashMap<ComputePipelineId, ComputePipelineRecord>,
+    render_pipelines: HashMap<RenderPipelineId, RenderPipelineRecord>,
+    render_bundles: HashMap<RenderBundleId, RenderBundleRecord>,
     command_buffers: HashMap<CommandBufferId, CommandBufferRecord>,
     query_sets: HashMap<QuerySetId, QuerySetRecord>,
     slabs: HashMap<SlabId, Arc<Mutex<SharedSlabMapping>>>,
+    shared_surfaces: HashMap<SharedSurfaceId, SharedSurfaceRecord>,
 }
 
 struct RuntimeInner {
@@ -380,6 +474,497 @@ fn wire_buffer_usage_to_wgpu(usage: u32) -> wgpu::BufferUsages {
         out |= wgpu::BufferUsages::QUERY_RESOLVE;
     }
     out
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "keeps uniform Option<wgpu::TextureFormat> conversion"
+)]
+fn wire_texture_format_to_wgpu(f: TextureFormat) -> Option<wgpu::TextureFormat> {
+    Some(match f {
+        TextureFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
+        TextureFormat::R8Snorm => wgpu::TextureFormat::R8Snorm,
+        TextureFormat::R8Uint => wgpu::TextureFormat::R8Uint,
+        TextureFormat::R8Sint => wgpu::TextureFormat::R8Sint,
+        TextureFormat::R16Unorm => wgpu::TextureFormat::R16Unorm,
+        TextureFormat::R16Snorm => wgpu::TextureFormat::R16Snorm,
+        TextureFormat::R16Uint => wgpu::TextureFormat::R16Uint,
+        TextureFormat::R16Sint => wgpu::TextureFormat::R16Sint,
+        TextureFormat::R16Float => wgpu::TextureFormat::R16Float,
+        TextureFormat::Rg8Unorm => wgpu::TextureFormat::Rg8Unorm,
+        TextureFormat::Rg8Snorm => wgpu::TextureFormat::Rg8Snorm,
+        TextureFormat::Rg8Uint => wgpu::TextureFormat::Rg8Uint,
+        TextureFormat::Rg8Sint => wgpu::TextureFormat::Rg8Sint,
+        TextureFormat::R32Uint => wgpu::TextureFormat::R32Uint,
+        TextureFormat::R32Sint => wgpu::TextureFormat::R32Sint,
+        TextureFormat::R32Float => wgpu::TextureFormat::R32Float,
+        TextureFormat::Rg16Unorm => wgpu::TextureFormat::Rg16Unorm,
+        TextureFormat::Rg16Snorm => wgpu::TextureFormat::Rg16Snorm,
+        TextureFormat::Rg16Uint => wgpu::TextureFormat::Rg16Uint,
+        TextureFormat::Rg16Sint => wgpu::TextureFormat::Rg16Sint,
+        TextureFormat::Rg16Float => wgpu::TextureFormat::Rg16Float,
+        TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        TextureFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        TextureFormat::Rgba8Snorm => wgpu::TextureFormat::Rgba8Snorm,
+        TextureFormat::Rgba8Uint => wgpu::TextureFormat::Rgba8Uint,
+        TextureFormat::Rgba8Sint => wgpu::TextureFormat::Rgba8Sint,
+        TextureFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+        TextureFormat::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgb9e5Ufloat => wgpu::TextureFormat::Rgb9e5Ufloat,
+        TextureFormat::Rgb10a2Uint => wgpu::TextureFormat::Rgb10a2Uint,
+        TextureFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
+        TextureFormat::Rg11b10Ufloat => wgpu::TextureFormat::Rg11b10Ufloat,
+        TextureFormat::Rg32Uint => wgpu::TextureFormat::Rg32Uint,
+        TextureFormat::Rg32Sint => wgpu::TextureFormat::Rg32Sint,
+        TextureFormat::Rg32Float => wgpu::TextureFormat::Rg32Float,
+        TextureFormat::Rgba16Unorm => wgpu::TextureFormat::Rgba16Unorm,
+        TextureFormat::Rgba16Snorm => wgpu::TextureFormat::Rgba16Snorm,
+        TextureFormat::Rgba16Uint => wgpu::TextureFormat::Rgba16Uint,
+        TextureFormat::Rgba16Sint => wgpu::TextureFormat::Rgba16Sint,
+        TextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        TextureFormat::Rgba32Uint => wgpu::TextureFormat::Rgba32Uint,
+        TextureFormat::Rgba32Sint => wgpu::TextureFormat::Rgba32Sint,
+        TextureFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+        TextureFormat::Stencil8 => wgpu::TextureFormat::Stencil8,
+        TextureFormat::Depth16Unorm => wgpu::TextureFormat::Depth16Unorm,
+        TextureFormat::Depth24Plus => wgpu::TextureFormat::Depth24Plus,
+        TextureFormat::Depth24PlusStencil8 => wgpu::TextureFormat::Depth24PlusStencil8,
+        TextureFormat::Depth32Float => wgpu::TextureFormat::Depth32Float,
+        TextureFormat::Depth32FloatStencil8 => wgpu::TextureFormat::Depth32FloatStencil8,
+        TextureFormat::Bc1RgbaUnorm => wgpu::TextureFormat::Bc1RgbaUnorm,
+        TextureFormat::Bc1RgbaUnormSrgb => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        TextureFormat::Bc2RgbaUnorm => wgpu::TextureFormat::Bc2RgbaUnorm,
+        TextureFormat::Bc2RgbaUnormSrgb => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+        TextureFormat::Bc3RgbaUnorm => wgpu::TextureFormat::Bc3RgbaUnorm,
+        TextureFormat::Bc3RgbaUnormSrgb => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+        TextureFormat::Bc4RUnorm => wgpu::TextureFormat::Bc4RUnorm,
+        TextureFormat::Bc4RSnorm => wgpu::TextureFormat::Bc4RSnorm,
+        TextureFormat::Bc5RgUnorm => wgpu::TextureFormat::Bc5RgUnorm,
+        TextureFormat::Bc5RgSnorm => wgpu::TextureFormat::Bc5RgSnorm,
+        TextureFormat::Bc6hRgbUfloat => wgpu::TextureFormat::Bc6hRgbUfloat,
+        TextureFormat::Bc6hRgbFloat => wgpu::TextureFormat::Bc6hRgbFloat,
+        TextureFormat::Bc7RgbaUnorm => wgpu::TextureFormat::Bc7RgbaUnorm,
+        TextureFormat::Bc7RgbaUnormSrgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        TextureFormat::Etc2Rgb8Unorm => wgpu::TextureFormat::Etc2Rgb8Unorm,
+        TextureFormat::Etc2Rgb8UnormSrgb => wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
+        TextureFormat::Etc2Rgb8A1Unorm => wgpu::TextureFormat::Etc2Rgb8A1Unorm,
+        TextureFormat::Etc2Rgb8A1UnormSrgb => wgpu::TextureFormat::Etc2Rgb8A1UnormSrgb,
+        TextureFormat::Etc2Rgba8Unorm => wgpu::TextureFormat::Etc2Rgba8Unorm,
+        TextureFormat::Etc2Rgba8UnormSrgb => wgpu::TextureFormat::Etc2Rgba8UnormSrgb,
+        TextureFormat::EacR11Unorm => wgpu::TextureFormat::EacR11Unorm,
+        TextureFormat::EacR11Snorm => wgpu::TextureFormat::EacR11Snorm,
+        TextureFormat::EacRg11Unorm => wgpu::TextureFormat::EacRg11Unorm,
+        TextureFormat::EacRg11Snorm => wgpu::TextureFormat::EacRg11Snorm,
+        TextureFormat::Astc4x4Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc4x4UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc5x4Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B5x4,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc5x4UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B5x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc5x5Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B5x5,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc5x5UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B5x5,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc6x5Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x5,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc6x5UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x5,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc6x6Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc6x6UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc8x5Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x5,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc8x5UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x5,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc8x6Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc8x6UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc8x8Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x8,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc8x8UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B8x8,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc10x5Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x5,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc10x5UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x5,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc10x6Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc10x6UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc10x8Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x8,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc10x8UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x8,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc10x10Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x10,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc10x10UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B10x10,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc12x10Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B12x10,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc12x10UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B12x10,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        TextureFormat::Astc12x12Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B12x12,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        TextureFormat::Astc12x12UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B12x12,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+    })
+}
+
+fn wire_texture_usage_to_wgpu(usage: u32) -> wgpu::TextureUsages {
+    let mut out = wgpu::TextureUsages::empty();
+    if (usage & texture_usage::COPY_SRC) != 0 {
+        out |= wgpu::TextureUsages::COPY_SRC;
+    }
+    if (usage & texture_usage::COPY_DST) != 0 {
+        out |= wgpu::TextureUsages::COPY_DST;
+    }
+    if (usage & texture_usage::TEXTURE_BINDING) != 0 {
+        out |= wgpu::TextureUsages::TEXTURE_BINDING;
+    }
+    if (usage & texture_usage::STORAGE_BINDING) != 0 {
+        out |= wgpu::TextureUsages::STORAGE_BINDING;
+    }
+    if (usage & texture_usage::RENDER_ATTACHMENT) != 0 {
+        out |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+    }
+    out
+}
+
+fn wire_texture_dimension_to_wgpu(d: TextureDimension) -> wgpu::TextureDimension {
+    match d {
+        TextureDimension::D1 => wgpu::TextureDimension::D1,
+        TextureDimension::D2 => wgpu::TextureDimension::D2,
+        TextureDimension::D3 => wgpu::TextureDimension::D3,
+    }
+}
+
+fn wire_texture_view_dimension_to_wgpu(d: TextureViewDimension) -> wgpu::TextureViewDimension {
+    match d {
+        TextureViewDimension::D1 => wgpu::TextureViewDimension::D1,
+        TextureViewDimension::D2 => wgpu::TextureViewDimension::D2,
+        TextureViewDimension::D2Array => wgpu::TextureViewDimension::D2Array,
+        TextureViewDimension::Cube => wgpu::TextureViewDimension::Cube,
+        TextureViewDimension::CubeArray => wgpu::TextureViewDimension::CubeArray,
+        TextureViewDimension::D3 => wgpu::TextureViewDimension::D3,
+    }
+}
+
+fn wire_texture_aspect_to_wgpu(a: TextureAspect) -> wgpu::TextureAspect {
+    match a {
+        TextureAspect::All => wgpu::TextureAspect::All,
+        TextureAspect::StencilOnly => wgpu::TextureAspect::StencilOnly,
+        TextureAspect::DepthOnly => wgpu::TextureAspect::DepthOnly,
+    }
+}
+
+fn wire_address_mode_to_wgpu(m: AddressMode) -> wgpu::AddressMode {
+    match m {
+        AddressMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+        AddressMode::Repeat => wgpu::AddressMode::Repeat,
+        AddressMode::MirrorRepeat => wgpu::AddressMode::MirrorRepeat,
+    }
+}
+
+fn wire_filter_mode_to_wgpu(m: FilterMode) -> wgpu::FilterMode {
+    match m {
+        FilterMode::Nearest => wgpu::FilterMode::Nearest,
+        FilterMode::Linear => wgpu::FilterMode::Linear,
+    }
+}
+
+fn wire_compare_function_to_wgpu(c: CompareFunction) -> wgpu::CompareFunction {
+    match c {
+        CompareFunction::Never => wgpu::CompareFunction::Never,
+        CompareFunction::Less => wgpu::CompareFunction::Less,
+        CompareFunction::Equal => wgpu::CompareFunction::Equal,
+        CompareFunction::LessEqual => wgpu::CompareFunction::LessEqual,
+        CompareFunction::Greater => wgpu::CompareFunction::Greater,
+        CompareFunction::NotEqual => wgpu::CompareFunction::NotEqual,
+        CompareFunction::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+        CompareFunction::Always => wgpu::CompareFunction::Always,
+    }
+}
+
+fn wire_primitive_topology_to_wgpu(t: PrimitiveTopology) -> wgpu::PrimitiveTopology {
+    match t {
+        PrimitiveTopology::PointList => wgpu::PrimitiveTopology::PointList,
+        PrimitiveTopology::LineList => wgpu::PrimitiveTopology::LineList,
+        PrimitiveTopology::LineStrip => wgpu::PrimitiveTopology::LineStrip,
+        PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
+        PrimitiveTopology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
+    }
+}
+
+fn wire_index_format_to_wgpu(f: IndexFormat) -> wgpu::IndexFormat {
+    match f {
+        IndexFormat::Uint16 => wgpu::IndexFormat::Uint16,
+        IndexFormat::Uint32 => wgpu::IndexFormat::Uint32,
+    }
+}
+
+fn wire_front_face_to_wgpu(f: FrontFace) -> wgpu::FrontFace {
+    match f {
+        FrontFace::Ccw => wgpu::FrontFace::Ccw,
+        FrontFace::Cw => wgpu::FrontFace::Cw,
+    }
+}
+
+fn wire_cull_mode_to_wgpu(c: CullMode) -> Option<wgpu::Face> {
+    match c {
+        CullMode::None => None,
+        CullMode::Front => Some(wgpu::Face::Front),
+        CullMode::Back => Some(wgpu::Face::Back),
+    }
+}
+
+fn wire_vertex_step_mode_to_wgpu(s: VertexStepMode) -> wgpu::VertexStepMode {
+    match s {
+        VertexStepMode::Vertex => wgpu::VertexStepMode::Vertex,
+        VertexStepMode::Instance => wgpu::VertexStepMode::Instance,
+    }
+}
+
+fn wire_vertex_format_to_wgpu(f: VertexFormat) -> wgpu::VertexFormat {
+    match f {
+        VertexFormat::Uint8 => wgpu::VertexFormat::Uint8,
+        VertexFormat::Uint8x2 => wgpu::VertexFormat::Uint8x2,
+        VertexFormat::Uint8x4 => wgpu::VertexFormat::Uint8x4,
+        VertexFormat::Sint8 => wgpu::VertexFormat::Sint8,
+        VertexFormat::Sint8x2 => wgpu::VertexFormat::Sint8x2,
+        VertexFormat::Sint8x4 => wgpu::VertexFormat::Sint8x4,
+        VertexFormat::Unorm8 => wgpu::VertexFormat::Unorm8,
+        VertexFormat::Unorm8x2 => wgpu::VertexFormat::Unorm8x2,
+        VertexFormat::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
+        VertexFormat::Snorm8 => wgpu::VertexFormat::Snorm8,
+        VertexFormat::Snorm8x2 => wgpu::VertexFormat::Snorm8x2,
+        VertexFormat::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
+        VertexFormat::Uint16 => wgpu::VertexFormat::Uint16,
+        VertexFormat::Uint16x2 => wgpu::VertexFormat::Uint16x2,
+        VertexFormat::Uint16x4 => wgpu::VertexFormat::Uint16x4,
+        VertexFormat::Sint16 => wgpu::VertexFormat::Sint16,
+        VertexFormat::Sint16x2 => wgpu::VertexFormat::Sint16x2,
+        VertexFormat::Sint16x4 => wgpu::VertexFormat::Sint16x4,
+        VertexFormat::Unorm16 => wgpu::VertexFormat::Unorm16,
+        VertexFormat::Unorm16x2 => wgpu::VertexFormat::Unorm16x2,
+        VertexFormat::Unorm16x4 => wgpu::VertexFormat::Unorm16x4,
+        VertexFormat::Snorm16 => wgpu::VertexFormat::Snorm16,
+        VertexFormat::Snorm16x2 => wgpu::VertexFormat::Snorm16x2,
+        VertexFormat::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
+        VertexFormat::Float16 => wgpu::VertexFormat::Float16,
+        VertexFormat::Float16x2 => wgpu::VertexFormat::Float16x2,
+        VertexFormat::Float16x4 => wgpu::VertexFormat::Float16x4,
+        VertexFormat::Float32 => wgpu::VertexFormat::Float32,
+        VertexFormat::Float32x2 => wgpu::VertexFormat::Float32x2,
+        VertexFormat::Float32x3 => wgpu::VertexFormat::Float32x3,
+        VertexFormat::Float32x4 => wgpu::VertexFormat::Float32x4,
+        VertexFormat::Uint32 => wgpu::VertexFormat::Uint32,
+        VertexFormat::Uint32x2 => wgpu::VertexFormat::Uint32x2,
+        VertexFormat::Uint32x3 => wgpu::VertexFormat::Uint32x3,
+        VertexFormat::Uint32x4 => wgpu::VertexFormat::Uint32x4,
+        VertexFormat::Sint32 => wgpu::VertexFormat::Sint32,
+        VertexFormat::Sint32x2 => wgpu::VertexFormat::Sint32x2,
+        VertexFormat::Sint32x3 => wgpu::VertexFormat::Sint32x3,
+        VertexFormat::Sint32x4 => wgpu::VertexFormat::Sint32x4,
+        VertexFormat::Unorm10_10_10_2 => wgpu::VertexFormat::Unorm10_10_10_2,
+        VertexFormat::Unorm8x4Bgra => wgpu::VertexFormat::Unorm8x4Bgra,
+        VertexFormat::Snorm10_10_10_2 => wgpu::VertexFormat::Snorm10_10_10_2,
+    }
+}
+
+fn wire_stencil_face_to_wgpu(f: StencilFaceStateDesc) -> wgpu::StencilFaceState {
+    let map_op = |op: StencilOperation| match op {
+        StencilOperation::Keep => wgpu::StencilOperation::Keep,
+        StencilOperation::Zero => wgpu::StencilOperation::Zero,
+        StencilOperation::Replace => wgpu::StencilOperation::Replace,
+        StencilOperation::Invert => wgpu::StencilOperation::Invert,
+        StencilOperation::IncrementClamp => wgpu::StencilOperation::IncrementClamp,
+        StencilOperation::DecrementClamp => wgpu::StencilOperation::DecrementClamp,
+        StencilOperation::IncrementWrap => wgpu::StencilOperation::IncrementWrap,
+        StencilOperation::DecrementWrap => wgpu::StencilOperation::DecrementWrap,
+    };
+    wgpu::StencilFaceState {
+        compare: wire_compare_function_to_wgpu(f.compare),
+        fail_op: map_op(f.fail_op),
+        depth_fail_op: map_op(f.depth_fail_op),
+        pass_op: map_op(f.pass_op),
+    }
+}
+
+fn wire_blend_state_to_wgpu(b: BlendStateDesc) -> wgpu::BlendState {
+    let map_comp = |c: BlendComponentDesc| wgpu::BlendComponent {
+        operation: match c.operation {
+            BlendOperation::Add => wgpu::BlendOperation::Add,
+            BlendOperation::Subtract => wgpu::BlendOperation::Subtract,
+            BlendOperation::ReverseSubtract => wgpu::BlendOperation::ReverseSubtract,
+            BlendOperation::Min => wgpu::BlendOperation::Min,
+            BlendOperation::Max => wgpu::BlendOperation::Max,
+        },
+        src_factor: wire_blend_factor_to_wgpu(c.src_factor),
+        dst_factor: wire_blend_factor_to_wgpu(c.dst_factor),
+    };
+    wgpu::BlendState {
+        color: map_comp(b.color),
+        alpha: map_comp(b.alpha),
+    }
+}
+
+fn wire_blend_factor_to_wgpu(f: BlendFactor) -> wgpu::BlendFactor {
+    match f {
+        BlendFactor::Zero => wgpu::BlendFactor::Zero,
+        BlendFactor::One => wgpu::BlendFactor::One,
+        BlendFactor::Src => wgpu::BlendFactor::Src,
+        BlendFactor::OneMinusSrc => wgpu::BlendFactor::OneMinusSrc,
+        BlendFactor::SrcAlpha => wgpu::BlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha => wgpu::BlendFactor::OneMinusSrcAlpha,
+        BlendFactor::Dst => wgpu::BlendFactor::Dst,
+        BlendFactor::OneMinusDst => wgpu::BlendFactor::OneMinusDst,
+        BlendFactor::DstAlpha => wgpu::BlendFactor::DstAlpha,
+        BlendFactor::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
+        BlendFactor::SrcAlphaSaturated => wgpu::BlendFactor::SrcAlphaSaturated,
+        BlendFactor::Constant => wgpu::BlendFactor::Constant,
+        BlendFactor::OneMinusConstant => wgpu::BlendFactor::OneMinusConstant,
+        BlendFactor::Src1 => wgpu::BlendFactor::Src1,
+        BlendFactor::OneMinusSrc1 => wgpu::BlendFactor::OneMinusSrc1,
+        BlendFactor::Src1Alpha => wgpu::BlendFactor::Src1Alpha,
+        BlendFactor::OneMinusSrc1Alpha => wgpu::BlendFactor::OneMinusSrc1Alpha,
+    }
+}
+
+fn wire_color_write_to_wgpu(mask: u32) -> wgpu::ColorWrites {
+    wgpu::ColorWrites::from_bits_truncate(mask)
+}
+
+fn wire_load_op_to_wgpu_color(op: LoadOp, clear: libwebgpu_wire::Color) -> wgpu::LoadOp<wgpu::Color> {
+    match op {
+        LoadOp::Load => wgpu::LoadOp::Load,
+        LoadOp::Clear => wgpu::LoadOp::Clear(wgpu::Color {
+            r: clear.r,
+            g: clear.g,
+            b: clear.b,
+            a: clear.a,
+        }),
+    }
+}
+
+fn wire_store_op_to_wgpu(op: StoreOp) -> wgpu::StoreOp {
+    match op {
+        StoreOp::Store => wgpu::StoreOp::Store,
+        StoreOp::Discard => wgpu::StoreOp::Discard,
+    }
+}
+
+fn estimate_texture_byte_size(desc: &TextureDesc) -> u64 {
+    let (bw, bh) = desc.format.block_dimensions();
+    let bpb = u64::from(desc.format.bytes_per_block());
+    let mut total: u64 = 0;
+    let layers = if desc.dimension == TextureDimension::D3 {
+        1
+    } else {
+        u64::from(desc.size.depth_or_array_layers.max(1))
+    };
+    for mip in 0..desc.mip_level_count.max(1) {
+        let w = (desc.size.width >> mip).max(1);
+        let h = if desc.dimension == TextureDimension::D1 {
+            1
+        } else {
+            (desc.size.height >> mip).max(1)
+        };
+        let d = if desc.dimension == TextureDimension::D3 {
+            (desc.size.depth_or_array_layers >> mip).max(1)
+        } else {
+            1
+        };
+        let bx = u64::from(w.div_ceil(bw));
+        let by = u64::from(h.div_ceil(bh));
+        let mip_bytes = bx
+            .saturating_mul(by)
+            .saturating_mul(u64::from(d))
+            .saturating_mul(layers)
+            .saturating_mul(bpb)
+            .saturating_mul(u64::from(desc.sample_count.max(1)));
+        total = total.saturating_add(mip_bytes);
+    }
+    total.max(64)
+}
+
+fn f16_bits_to_u8(bits: u16) -> u8 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+    let f = if exp == 0 {
+        if frac == 0 {
+            0.0f32
+        } else {
+            let val = (frac as f32) / 1024.0 * 2.0f32.powi(-14);
+            if sign != 0 { -val } else { val }
+        }
+    } else if exp == 31 {
+        0.0f32
+    } else {
+        let f32_bits = (sign << 31) | ((exp + 112) << 23) | (frac << 13);
+        f32::from_bits(f32_bits)
+    };
+    (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
 fn wire_shader_stage_to_wgpu(visibility: u32) -> wgpu::ShaderStages {
@@ -2517,11 +3102,18 @@ impl WebGpuRuntime {
         layout_id: BindGroupLayoutId,
         entries: &[BindGroupEntryDesc],
     ) {
-        struct ResolvedBufEntry {
+        enum ResolvedBinding {
+            Buffer {
+                buffer: wgpu::Buffer,
+                offset: u64,
+                size: Option<NonZeroU64>,
+            },
+            Sampler(wgpu::Sampler),
+            TextureView(wgpu::TextureView),
+        }
+        struct ResolvedEntry {
             binding: u32,
-            buffer: wgpu::Buffer,
-            offset: u64,
-            size: Option<NonZeroU64>,
+            resource: ResolvedBinding,
         }
 
         let prep = {
@@ -2554,7 +3146,8 @@ impl WebGpuRuntime {
                 Err(msg) => Err(msg),
                 Ok(layout) => {
                     let mut resolved = Vec::with_capacity(entries.len());
-                    let mut referenced_buffers = Vec::with_capacity(entries.len());
+                    let mut referenced_buffers = Vec::new();
+                    let mut referenced_textures = Vec::new();
                     let mut bad = None;
                     for e in entries {
                         match e.resource {
@@ -2576,17 +3169,16 @@ impl WebGpuRuntime {
                                         break;
                                     }
                                     referenced_buffers.push((buffer_id, vb.usage));
-                                    resolved.push(ResolvedBufEntry {
+                                    resolved.push(ResolvedEntry {
                                         binding: e.binding,
-                                        buffer: vb.buffer.clone(),
-                                        offset,
-                                        size: size.and_then(NonZeroU64::new),
+                                        resource: ResolvedBinding::Buffer {
+                                            buffer: vb.buffer.clone(),
+                                            offset,
+                                            size: size.and_then(NonZeroU64::new),
+                                        },
                                     });
                                 }
                                 Some(BufferRecord::Destroyed { .. }) => {
-                                    // Per WebGPU spec, creating a BindGroup with an already-destroyed buffer IS allowed
-                                    // at createBindGroup time if valid, OR fails at submit time!Wait: destroyed buffers
-                                    // lose their wgpu::Buffer in our Destroyed variant unless we validate at submit.
                                     bad = Some("BindGroup references destroyed GPUBuffer".to_owned());
                                     break;
                                 }
@@ -2599,21 +3191,54 @@ impl WebGpuRuntime {
                                     break;
                                 }
                             },
-                            _ => {
-                                bad = Some("Unsupported non-buffer resource in compute BindGroup".to_owned());
-                                break;
-                            }
+                            BindGroupResourceDesc::Sampler(sampler_id) => match client.samplers.get(&sampler_id) {
+                                Some(SamplerRecord::Valid {
+                                    device_id: s_dev,
+                                    sampler,
+                                }) if *s_dev == device_id => {
+                                    resolved.push(ResolvedEntry {
+                                        binding: e.binding,
+                                        resource: ResolvedBinding::Sampler(sampler.clone()),
+                                    });
+                                }
+                                Some(SamplerRecord::Invalid { reason, .. }) => {
+                                    bad = Some(format!("BindGroup references invalid GPUSampler: {reason}"));
+                                    break;
+                                }
+                                _ => {
+                                    bad = Some("BindGroup references unknown or cross-device GPUSampler".to_owned());
+                                    break;
+                                }
+                            },
+                            BindGroupResourceDesc::TextureView(view_id) => match client.texture_views.get(&view_id) {
+                                Some(TextureViewRecord::Valid(vv)) if vv.device_id == device_id => {
+                                    referenced_textures.push(vv.texture_id);
+                                    resolved.push(ResolvedEntry {
+                                        binding: e.binding,
+                                        resource: ResolvedBinding::TextureView(vv.view.clone()),
+                                    });
+                                }
+                                Some(TextureViewRecord::Invalid { reason, .. }) => {
+                                    bad = Some(format!("BindGroup references invalid GPUTextureView: {reason}"));
+                                    break;
+                                }
+                                _ => {
+                                    bad =
+                                        Some("BindGroup references unknown or cross-device GPUTextureView".to_owned());
+                                    break;
+                                }
+                            },
                         }
                     }
                     match bad {
                         Some(msg) => Err(msg),
-                        None => Ok((wgpu_dev, layout, resolved, referenced_buffers)),
+                        None => Ok((wgpu_dev, layout, resolved, referenced_buffers, referenced_textures)),
                     }
                 }
             }
         };
 
-        let (wgpu_dev, layout, resolved, referenced_buffers) = match prep {
+        let (wgpu_dev, layout, resolved, referenced_buffers, referenced_textures) = match prep {
             Ok(ok) => ok,
             Err(reason) => {
                 let ev = {
@@ -2642,11 +3267,17 @@ impl WebGpuRuntime {
             .iter()
             .map(|r| wgpu::BindGroupEntry {
                 binding: r.binding,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &r.buffer,
-                    offset: r.offset,
-                    size: r.size,
-                }),
+                resource: match &r.resource {
+                    ResolvedBinding::Buffer { buffer, offset, size } => {
+                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer,
+                            offset: *offset,
+                            size: *size,
+                        })
+                    }
+                    ResolvedBinding::Sampler(sampler) => wgpu::BindingResource::Sampler(sampler),
+                    ResolvedBinding::TextureView(view) => wgpu::BindingResource::TextureView(view),
+                },
             })
             .collect();
 
@@ -2667,6 +3298,7 @@ impl WebGpuRuntime {
                         device_id,
                         bind_group,
                         referenced_buffers,
+                        referenced_textures,
                     },
                 );
             }
@@ -2684,6 +3316,1417 @@ impl WebGpuRuntime {
                 self.emit_single(ev);
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn register_shared_surface_iosurface_port(
+        &self,
+        client_id: ClientId,
+        surface_id: SharedSurfaceId,
+        mach_port_name: u32,
+        width: u32,
+        height: u32,
+        _format: TextureFormat,
+    ) -> Result<(), String> {
+        let surface = crate::macos_iosurface::OwnedIOSurface::from_mach_port_name(mach_port_name)?;
+        let mut guard = self.inner.lock().unwrap();
+        guard.clients.entry(client_id).or_default().shared_surfaces.insert(
+            surface_id,
+            SharedSurfaceRecord {
+                width,
+                height,
+                backing: SharedSurfaceBacking::IOSurface(surface),
+            },
+        );
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn register_shared_surface_slab(
+        &self,
+        client_id: ClientId,
+        surface_id: SharedSurfaceId,
+        slab_id: SlabId,
+        buffer: AnonymousBuffer,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+        _format: TextureFormat,
+    ) -> Result<(), String> {
+        let mapping = buffer
+            .map_read_write()
+            .map_err(|e| format!("Failed to map shared surface slab: {e:?}"))?;
+        let mut guard = self.inner.lock().unwrap();
+        let client = guard.clients.entry(client_id).or_default();
+        client
+            .slabs
+            .insert(slab_id, Arc::new(Mutex::new(SharedSlabMapping::ReadWrite(mapping))));
+        client.shared_surfaces.insert(
+            surface_id,
+            SharedSurfaceRecord {
+                width,
+                height,
+                backing: SharedSurfaceBacking::SharedSlab { slab_id, bytes_per_row },
+            },
+        );
+        Ok(())
+    }
+
+    pub fn unregister_shared_surface(&self, client_id: ClientId, surface_id: SharedSurfaceId) {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(client) = guard.clients.get_mut(&client_id) else {
+            return;
+        };
+        if let Some(rec) = client.shared_surfaces.remove(&surface_id)
+            && let SharedSurfaceBacking::SharedSlab { slab_id, .. } = rec.backing
+        {
+            client.slabs.remove(&slab_id);
+        }
+    }
+
+    fn validate_texture_descriptor(
+        desc: &TextureDesc,
+        limits: &WebGpuLimits,
+        _features_mask: u32,
+    ) -> Result<wgpu::TextureFormat, String> {
+        if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
+            return Err("GPUTexture size dimensions must all be > 0".to_owned());
+        }
+        if desc.mip_level_count == 0 {
+            return Err("GPUTexture mipLevelCount must be >= 1".to_owned());
+        }
+        if !matches!(desc.sample_count, 1 | 4) {
+            return Err(format!("GPUTexture sampleCount={} must be 1 or 4", desc.sample_count));
+        }
+        if (desc.usage & texture_usage::ALL_VALID) != desc.usage || desc.usage == 0 {
+            return Err("GPUTexture usage flags must be non-zero and valid".to_owned());
+        }
+        match desc.dimension {
+            TextureDimension::D1 => {
+                if desc.size.width > limits.max_texture_dimension_1d
+                    || desc.size.height != 1
+                    || desc.size.depth_or_array_layers != 1
+                {
+                    return Err("1D GPUTexture dimensions exceed limits or height/depth != 1".to_owned());
+                }
+            }
+            TextureDimension::D2 => {
+                if desc.size.width > limits.max_texture_dimension_2d
+                    || desc.size.height > limits.max_texture_dimension_2d
+                    || desc.size.depth_or_array_layers > limits.max_texture_array_layers
+                {
+                    return Err("2D GPUTexture dimensions exceed device limits".to_owned());
+                }
+            }
+            TextureDimension::D3 => {
+                if desc.size.width > limits.max_texture_dimension_3d
+                    || desc.size.height > limits.max_texture_dimension_3d
+                    || desc.size.depth_or_array_layers > limits.max_texture_dimension_3d
+                {
+                    return Err("3D GPUTexture dimensions exceed device limits".to_owned());
+                }
+            }
+        }
+        let wgpu_fmt = wire_texture_format_to_wgpu(desc.format)
+            .ok_or_else(|| format!("Unsupported GPUTextureFormat {:?}", desc.format))?;
+        Ok(wgpu_fmt)
+    }
+
+    pub fn create_texture(&self, client_id: ClientId, device_id: DeviceId, texture_id: TextureId, desc: &TextureDesc) {
+        self.create_texture_with_optional_surface(client_id, device_id, texture_id, None, desc);
+    }
+
+    pub fn create_canvas_texture(
+        &self,
+        client_id: ClientId,
+        device_id: DeviceId,
+        texture_id: TextureId,
+        surface_id: SharedSurfaceId,
+        desc: &TextureDesc,
+    ) {
+        self.create_texture_with_optional_surface(client_id, device_id, texture_id, Some(surface_id), desc);
+    }
+
+    fn create_texture_with_optional_surface(
+        &self,
+        client_id: ClientId,
+        device_id: DeviceId,
+        texture_id: TextureId,
+        surface_id: Option<SharedSurfaceId>,
+        desc: &TextureDesc,
+    ) {
+        let prep = {
+            let mut guard = self.inner.lock().unwrap();
+            let Some((wgpu_dev, limits, features_mask)) = guard.clients.get(&client_id).and_then(|c| {
+                c.devices.get(&device_id).and_then(|d| {
+                    if d.is_lost {
+                        None
+                    } else {
+                        d.device.clone().map(|dev| (dev, d.limits, d.features_mask))
+                    }
+                })
+            }) else {
+                return;
+            };
+
+            let wgpu_fmt = match Self::validate_texture_descriptor(desc, &limits, features_mask) {
+                Ok(f) => f,
+                Err(msg) => {
+                    guard.clients.entry(client_id).or_default().textures.insert(
+                        texture_id,
+                        TextureRecord::Invalid {
+                            device_id,
+                            reason: msg.clone(),
+                        },
+                    );
+                    let ev = guard.record_device_error(
+                        client_id,
+                        device_id,
+                        GpuErrorPayload {
+                            kind: GpuErrorKind::Validation,
+                            message: msg,
+                        },
+                    );
+                    drop(guard);
+                    self.emit_single(ev);
+                    return;
+                }
+            };
+
+            let byte_size = estimate_texture_byte_size(desc);
+            if let Err(oom_err) = guard.quotas.try_reserve_gpu_bytes(client_id, device_id, byte_size) {
+                let oom_msg = format!("{oom_err:?}");
+                guard.clients.entry(client_id).or_default().textures.insert(
+                    texture_id,
+                    TextureRecord::Invalid {
+                        device_id,
+                        reason: oom_msg.clone(),
+                    },
+                );
+                let ev = guard.record_device_error(
+                    client_id,
+                    device_id,
+                    GpuErrorPayload {
+                        kind: GpuErrorKind::OutOfMemory,
+                        message: oom_msg,
+                    },
+                );
+                drop(guard);
+                self.emit_single(ev);
+                return;
+            }
+            (wgpu_dev, wgpu_fmt, byte_size)
+        };
+
+        let (wgpu_dev, wgpu_fmt, byte_size) = prep;
+        let view_formats: Vec<wgpu::TextureFormat> = desc
+            .view_formats
+            .iter()
+            .filter_map(|&f| wire_texture_format_to_wgpu(f))
+            .collect();
+        let wgpu_desc = wgpu::TextureDescriptor {
+            label: (!desc.label.is_empty()).then_some(desc.label.as_str()),
+            size: wgpu::Extent3d {
+                width: desc.size.width,
+                height: desc.size.height,
+                depth_or_array_layers: desc.size.depth_or_array_layers,
+            },
+            mip_level_count: desc.mip_level_count,
+            sample_count: desc.sample_count,
+            dimension: wire_texture_dimension_to_wgpu(desc.dimension),
+            format: wgpu_fmt,
+            usage: wire_texture_usage_to_wgpu(desc.usage)
+                | if surface_id.is_some() {
+                    wgpu::TextureUsages::COPY_SRC
+                } else {
+                    wgpu::TextureUsages::empty()
+                },
+            view_formats: &view_formats,
+            texture_binding_view_dimension: desc
+                .texture_binding_view_dimension
+                .map(wire_texture_view_dimension_to_wgpu),
+        };
+
+        // On macOS, directly import IOSurface into Metal `MTLTexture` when the format is BGRA8/RGBA8
+        // so rendering goes straight into the compositor's GPU surface with zero CPU readback.
+        #[cfg(target_os = "macos")]
+        let direct_iosurface_tex: Option<Result<wgpu::Texture, String>> = surface_id.and_then(|sid| {
+            if !matches!(
+                desc.format,
+                TextureFormat::Bgra8Unorm
+                    | TextureFormat::Bgra8UnormSrgb
+                    | TextureFormat::Rgba8Unorm
+                    | TextureFormat::Rgba8UnormSrgb
+            ) {
+                return None;
+            }
+            let guard = self.inner.lock().unwrap();
+            let client = guard.clients.get(&client_id)?;
+            let surf = client.shared_surfaces.get(&sid)?;
+            if let SharedSurfaceBacking::IOSurface(ref iosurface) = surf.backing {
+                Some(crate::macos_iosurface::create_wgpu_texture_from_iosurface(
+                    &wgpu_dev, iosurface, &wgpu_desc,
+                ))
+            } else {
+                None
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
+        let direct_iosurface_tex: Option<Result<wgpu::Texture, String>> = None;
+
+        let created = match direct_iosurface_tex {
+            Some(Ok(tex)) => Ok(tex),
+            Some(Err(_)) | None => run_scoped_wgpu_op(&wgpu_dev, || wgpu_dev.create_texture(&wgpu_desc)),
+        };
+
+        match created {
+            Ok(texture) => {
+                let mut guard = self.inner.lock().unwrap();
+                guard.clients.entry(client_id).or_default().textures.insert(
+                    texture_id,
+                    TextureRecord::Valid(ValidTexture {
+                        device_id,
+                        texture,
+                        desc: desc.clone(),
+                        byte_size,
+                    }),
+                );
+            }
+            Err(err) => {
+                let ev = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.quotas.release_gpu_bytes(client_id, device_id, byte_size);
+                    guard.clients.entry(client_id).or_default().textures.insert(
+                        texture_id,
+                        TextureRecord::Invalid {
+                            device_id,
+                            reason: err.message.clone(),
+                        },
+                    );
+                    guard.record_device_error(client_id, device_id, err)
+                };
+                self.emit_single(ev);
+            }
+        }
+    }
+
+    pub fn present_canvas_texture(
+        &self,
+        client_id: ClientId,
+        device_id: DeviceId,
+        texture_id: TextureId,
+        surface_id: SharedSurfaceId,
+    ) -> bool {
+        enum PresentMode {
+            DirectFlushOnly {
+                wgpu_dev: wgpu::Device,
+                wgpu_queue: wgpu::Queue,
+            },
+            CopyToSlab {
+                wgpu_dev: wgpu::Device,
+                wgpu_queue: wgpu::Queue,
+                texture: wgpu::Texture,
+                width: u32,
+                height: u32,
+                format: TextureFormat,
+                slab: Arc<Mutex<SharedSlabMapping>>,
+                dst_bytes_per_row: u32,
+            },
+        }
+
+        let mode = {
+            let guard = self.inner.lock().unwrap();
+            let Some(client) = guard.clients.get(&client_id) else {
+                return false;
+            };
+            let Some(dev) = client.devices.get(&device_id) else {
+                return false;
+            };
+            if dev.is_lost {
+                return false;
+            }
+            let (Some(wgpu_dev), Some(wgpu_queue)) = (dev.device.clone(), dev.queue.clone()) else {
+                return false;
+            };
+            let Some(TextureRecord::Valid(vt)) = client.textures.get(&texture_id) else {
+                return false;
+            };
+            let Some(surf) = client.shared_surfaces.get(&surface_id) else {
+                return false;
+            };
+            match &surf.backing {
+                #[cfg(target_os = "macos")]
+                SharedSurfaceBacking::IOSurface(_)
+                    if matches!(
+                        vt.desc.format,
+                        TextureFormat::Bgra8Unorm
+                            | TextureFormat::Bgra8UnormSrgb
+                            | TextureFormat::Rgba8Unorm
+                            | TextureFormat::Rgba8UnormSrgb
+                    ) =>
+                {
+                    PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue }
+                }
+                SharedSurfaceBacking::SharedSlab { slab_id, bytes_per_row } => {
+                    let Some(slab) = client.slabs.get(slab_id).cloned() else {
+                        return false;
+                    };
+                    PresentMode::CopyToSlab {
+                        wgpu_dev,
+                        wgpu_queue,
+                        texture: vt.texture.clone(),
+                        width: surf.width,
+                        height: surf.height,
+                        format: vt.desc.format,
+                        slab,
+                        dst_bytes_per_row: *bytes_per_row,
+                    }
+                }
+                _ => PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue },
+            }
+        };
+
+        match mode {
+            PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue } => {
+                wgpu_queue.submit([]);
+                let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
+                true
+            }
+            PresentMode::CopyToSlab {
+                wgpu_dev,
+                wgpu_queue,
+                texture,
+                width,
+                height,
+                format,
+                slab,
+                dst_bytes_per_row,
+            } => {
+                if width == 0 || height == 0 {
+                    return true;
+                }
+                let src_bpp = format.bytes_per_block();
+                let aligned_bpr = (width * src_bpp).div_ceil(256) * 256;
+                let buf_size = u64::from(aligned_bpr) * u64::from(height);
+                let staging = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("webgpu-canvas-present-staging"),
+                    size: buf_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut enc = wgpu_dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("webgpu-canvas-present-copy"),
+                });
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(aligned_bpr),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                wgpu_queue.submit([enc.finish()]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
+                if !matches!(rx.recv(), Ok(Ok(()))) {
+                    return false;
+                }
+                let Ok(view) = staging.slice(..).get_mapped_range() else {
+                    return false;
+                };
+                let slab_guard = slab.lock().unwrap();
+                if format == TextureFormat::Rgba16Float {
+                    let mut row_buf = vec![0u8; (width * 4) as usize];
+                    for y in 0..height as usize {
+                        let src_off = y * aligned_bpr as usize;
+                        for x in 0..width as usize {
+                            let p = src_off + x * 8;
+                            let r = f16_bits_to_u8(u16::from_le_bytes([view[p], view[p + 1]]));
+                            let g = f16_bits_to_u8(u16::from_le_bytes([view[p + 2], view[p + 3]]));
+                            let b = f16_bits_to_u8(u16::from_le_bytes([view[p + 4], view[p + 5]]));
+                            let a = f16_bits_to_u8(u16::from_le_bytes([view[p + 6], view[p + 7]]));
+                            let dst_p = x * 4;
+                            row_buf[dst_p] = r;
+                            row_buf[dst_p + 1] = g;
+                            row_buf[dst_p + 2] = b;
+                            row_buf[dst_p + 3] = a;
+                        }
+                        let dst_off = y * dst_bytes_per_row as usize;
+                        let _ = slab_guard.copy_from(dst_off, &row_buf);
+                    }
+                } else {
+                    let row_bytes = (width * 4) as usize;
+                    for y in 0..height as usize {
+                        let src_off = y * aligned_bpr as usize;
+                        let dst_off = y * dst_bytes_per_row as usize;
+                        let _ = slab_guard.copy_from(dst_off, &view[src_off..src_off + row_bytes]);
+                    }
+                }
+                drop(view);
+                staging.unmap();
+                true
+            }
+        }
+    }
+
+    pub fn destroy_texture(&self, client_id: ClientId, texture_id: TextureId) {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(client) = guard.clients.get_mut(&client_id) else {
+            return;
+        };
+        if let Some(rec) = client.textures.get_mut(&texture_id)
+            && let TextureRecord::Valid(vt) = rec
+        {
+            let device_id = vt.device_id;
+            let bytes = vt.byte_size;
+            vt.texture.destroy();
+            *rec = TextureRecord::Destroyed { device_id };
+            guard.quotas.release_gpu_bytes(client_id, device_id, bytes);
+        }
+    }
+
+    pub fn create_texture_view(
+        &self,
+        client_id: ClientId,
+        texture_id: TextureId,
+        view_id: TextureViewId,
+        desc: &TextureViewDesc,
+    ) {
+        let prep = {
+            let guard = self.inner.lock().unwrap();
+            let Some(client) = guard.clients.get(&client_id) else {
+                return;
+            };
+            match client.textures.get(&texture_id) {
+                Some(TextureRecord::Valid(vt)) => {
+                    let Some(dev) = client.devices.get(&vt.device_id) else {
+                        return;
+                    };
+                    if dev.is_lost {
+                        return;
+                    }
+                    let Some(wgpu_dev) = dev.device.clone() else {
+                        return;
+                    };
+                    Ok((vt.device_id, wgpu_dev, vt.texture.clone(), vt.desc.clone()))
+                }
+                Some(TextureRecord::Invalid { device_id, reason }) => {
+                    Err((*device_id, format!("createView on invalid GPUTexture: {reason}")))
+                }
+                Some(TextureRecord::Destroyed { device_id }) => {
+                    Err((*device_id, "createView on destroyed GPUTexture".to_owned()))
+                }
+                None => return,
+            }
+        };
+
+        let (device_id, wgpu_dev, texture, tex_desc) = match prep {
+            Ok(v) => v,
+            Err((device_id, reason)) => {
+                let ev = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard
+                        .clients
+                        .entry(client_id)
+                        .or_default()
+                        .texture_views
+                        .insert(view_id, TextureViewRecord::Invalid { reason: reason.clone() });
+                    guard.record_device_error(
+                        client_id,
+                        device_id,
+                        GpuErrorPayload {
+                            kind: GpuErrorKind::Validation,
+                            message: reason,
+                        },
+                    )
+                };
+                self.emit_single(ev);
+                return;
+            }
+        };
+
+        let effective_format = desc.format.unwrap_or(tex_desc.format);
+        let wgpu_view_desc = wgpu::TextureViewDescriptor {
+            label: (!desc.label.is_empty()).then_some(desc.label.as_str()),
+            format: desc.format.and_then(wire_texture_format_to_wgpu),
+            dimension: desc.dimension.map(wire_texture_view_dimension_to_wgpu),
+            usage: (desc.usage != 0).then(|| wire_texture_usage_to_wgpu(desc.usage)),
+            aspect: wire_texture_aspect_to_wgpu(desc.aspect),
+            base_mip_level: desc.base_mip_level,
+            mip_level_count: desc.mip_level_count,
+            base_array_layer: desc.base_array_layer,
+            array_layer_count: desc.array_layer_count,
+            swizzle: wgpu::TextureComponentSwizzle::default(),
+        };
+
+        let created = run_scoped_wgpu_op(&wgpu_dev, || texture.create_view(&wgpu_view_desc));
+        match created {
+            Ok(view) => {
+                let mut guard = self.inner.lock().unwrap();
+                guard.clients.entry(client_id).or_default().texture_views.insert(
+                    view_id,
+                    TextureViewRecord::Valid(ValidTextureView {
+                        device_id,
+                        texture_id,
+                        view,
+                        format: effective_format,
+                        sample_count: tex_desc.sample_count,
+                    }),
+                );
+            }
+            Err(err) => {
+                let ev = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.clients.entry(client_id).or_default().texture_views.insert(
+                        view_id,
+                        TextureViewRecord::Invalid {
+                            reason: err.message.clone(),
+                        },
+                    );
+                    guard.record_device_error(client_id, device_id, err)
+                };
+                self.emit_single(ev);
+            }
+        }
+    }
+
+    pub fn create_sampler(&self, client_id: ClientId, device_id: DeviceId, sampler_id: SamplerId, desc: &SamplerDesc) {
+        let wgpu_dev = {
+            let guard = self.inner.lock().unwrap();
+            let Some(dev) = guard.clients.get(&client_id).and_then(|c| c.devices.get(&device_id)) else {
+                return;
+            };
+            if dev.is_lost {
+                return;
+            }
+            let Some(d) = dev.device.clone() else {
+                return;
+            };
+            d
+        };
+
+        if desc.lod_min_clamp < 0.0 || desc.lod_max_clamp < desc.lod_min_clamp || desc.max_anisotropy < 1 {
+            let reason = "Invalid GPUSampler lodMinClamp, lodMaxClamp, or maxAnisotropy".to_owned();
+            let ev = {
+                let mut guard = self.inner.lock().unwrap();
+                guard
+                    .clients
+                    .entry(client_id)
+                    .or_default()
+                    .samplers
+                    .insert(sampler_id, SamplerRecord::Invalid { reason: reason.clone() });
+                guard.record_device_error(
+                    client_id,
+                    device_id,
+                    GpuErrorPayload {
+                        kind: GpuErrorKind::Validation,
+                        message: reason,
+                    },
+                )
+            };
+            self.emit_single(ev);
+            return;
+        }
+
+        let created = run_scoped_wgpu_op(&wgpu_dev, || {
+            wgpu_dev.create_sampler(&wgpu::SamplerDescriptor {
+                label: (!desc.label.is_empty()).then_some(desc.label.as_str()),
+                address_mode_u: wire_address_mode_to_wgpu(desc.address_mode_u),
+                address_mode_v: wire_address_mode_to_wgpu(desc.address_mode_v),
+                address_mode_w: wire_address_mode_to_wgpu(desc.address_mode_w),
+                mag_filter: wire_filter_mode_to_wgpu(desc.mag_filter),
+                min_filter: wire_filter_mode_to_wgpu(desc.min_filter),
+                mipmap_filter: match desc.mipmap_filter {
+                    FilterMode::Nearest => wgpu::MipmapFilterMode::Nearest,
+                    FilterMode::Linear => wgpu::MipmapFilterMode::Linear,
+                },
+                lod_min_clamp: desc.lod_min_clamp,
+                lod_max_clamp: desc.lod_max_clamp,
+                compare: desc.compare.map(wire_compare_function_to_wgpu),
+                anisotropy_clamp: desc.max_anisotropy,
+                border_color: None,
+            })
+        });
+
+        match created {
+            Ok(sampler) => {
+                let mut guard = self.inner.lock().unwrap();
+                guard
+                    .clients
+                    .entry(client_id)
+                    .or_default()
+                    .samplers
+                    .insert(sampler_id, SamplerRecord::Valid { device_id, sampler });
+            }
+            Err(err) => {
+                let ev = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.clients.entry(client_id).or_default().samplers.insert(
+                        sampler_id,
+                        SamplerRecord::Invalid {
+                            reason: err.message.clone(),
+                        },
+                    );
+                    guard.record_device_error(client_id, device_id, err)
+                };
+                self.emit_single(ev);
+            }
+        }
+    }
+
+    pub fn create_render_pipeline_inner(
+        &self,
+        client_id: ClientId,
+        device_id: DeviceId,
+        pipeline_id: RenderPipelineId,
+        desc: &RenderPipelineDesc,
+    ) -> Result<(), CreatePipelineFailure> {
+        let (wgpu_dev, limits, _features_mask, layout, v_mod, f_mod) = {
+            let guard = self.inner.lock().unwrap();
+            let client = guard
+                .clients
+                .get(&client_id)
+                .ok_or_else(|| CreatePipelineFailure::Validation("Unknown client".to_owned()))?;
+            let dev = client
+                .devices
+                .get(&device_id)
+                .ok_or_else(|| CreatePipelineFailure::Validation("Unknown device".to_owned()))?;
+            if dev.is_lost {
+                return Err(CreatePipelineFailure::Validation("Device is lost".to_owned()));
+            }
+            let wgpu_dev = dev
+                .device
+                .clone()
+                .ok_or_else(|| CreatePipelineFailure::Internal("Missing wgpu device".to_owned()))?;
+
+            let layout = match desc.layout {
+                PipelineLayoutChoice::Auto => None,
+                PipelineLayoutChoice::Explicit(pl_id) => match client.pipeline_layouts.get(&pl_id) {
+                    Some(PipelineLayoutRecord::Valid {
+                        device_id: pl_dev,
+                        layout,
+                    }) if *pl_dev == device_id => Some(layout.clone()),
+                    Some(PipelineLayoutRecord::Invalid { reason }) => {
+                        return Err(CreatePipelineFailure::Validation(format!(
+                            "Invalid PipelineLayout: {reason}"
+                        )));
+                    }
+                    _ => {
+                        return Err(CreatePipelineFailure::Validation(
+                            "Unknown or cross-device PipelineLayout".to_owned(),
+                        ));
+                    }
+                },
+            };
+
+            let v_mod = match client.shader_modules.get(&desc.vertex.module) {
+                Some(ShaderModuleRecord::Valid(sm)) if sm.device_id == device_id => {
+                    (sm.module.clone(), sm.validated.clone())
+                }
+                Some(ShaderModuleRecord::Invalid { reason, .. }) => {
+                    return Err(CreatePipelineFailure::Validation(format!(
+                        "Invalid vertex ShaderModule: {reason}"
+                    )));
+                }
+                _ => {
+                    return Err(CreatePipelineFailure::Validation(
+                        "Unknown or cross-device vertex ShaderModule".to_owned(),
+                    ));
+                }
+            };
+
+            let f_mod = match &desc.fragment {
+                Some(frag) => match client.shader_modules.get(&frag.module) {
+                    Some(ShaderModuleRecord::Valid(sm)) if sm.device_id == device_id => {
+                        Some((sm.module.clone(), sm.validated.clone()))
+                    }
+                    Some(ShaderModuleRecord::Invalid { reason, .. }) => {
+                        return Err(CreatePipelineFailure::Validation(format!(
+                            "Invalid fragment ShaderModule: {reason}"
+                        )));
+                    }
+                    _ => {
+                        return Err(CreatePipelineFailure::Validation(
+                            "Unknown or cross-device fragment ShaderModule".to_owned(),
+                        ));
+                    }
+                },
+                None => None,
+            };
+
+            (wgpu_dev, dev.limits, dev.features_mask, layout, v_mod, f_mod)
+        };
+
+        let v_ep = validate_render_entry_point(
+            &v_mod.1.vertex_entry_points,
+            "vertex",
+            desc.vertex.entry_point.as_deref(),
+            &limits,
+        )
+        .map_err(CreatePipelineFailure::Validation)?;
+        validate_pipeline_overrides(&v_mod.1, &desc.vertex.constants).map_err(CreatePipelineFailure::Validation)?;
+
+        if desc.vertex.buffers.len() > limits.max_vertex_buffers as usize {
+            return Err(CreatePipelineFailure::Validation(format!(
+                "Vertex buffer count {} exceeds maxVertexBuffers={}",
+                desc.vertex.buffers.len(),
+                limits.max_vertex_buffers
+            )));
+        }
+        let mut total_attrs = 0usize;
+        for vb in desc.vertex.buffers.iter().flatten() {
+            if vb.array_stride > u64::from(limits.max_vertex_buffer_array_stride) {
+                return Err(CreatePipelineFailure::Validation(format!(
+                    "Vertex buffer stride {} exceeds maxVertexBufferArrayStride={}",
+                    vb.array_stride, limits.max_vertex_buffer_array_stride
+                )));
+            }
+            total_attrs += vb.attributes.len();
+        }
+        if total_attrs > limits.max_vertex_attributes as usize {
+            return Err(CreatePipelineFailure::Validation(format!(
+                "Vertex attribute count {total_attrs} exceeds maxVertexAttributes={}",
+                limits.max_vertex_attributes
+            )));
+        }
+
+        let v_constants: Vec<(&str, f64)> = desc.vertex.constants.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+
+        let owned_attrs: Vec<Vec<wgpu::VertexAttribute>> = desc
+            .vertex
+            .buffers
+            .iter()
+            .map(|opt_vb| {
+                opt_vb
+                    .as_ref()
+                    .map(|vb| {
+                        vb.attributes
+                            .iter()
+                            .map(|a| wgpu::VertexAttribute {
+                                format: wire_vertex_format_to_wgpu(a.format),
+                                offset: a.offset,
+                                shader_location: a.shader_location,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        let vertex_buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = desc
+            .vertex
+            .buffers
+            .iter()
+            .enumerate()
+            .map(|(i, opt_vb)| {
+                opt_vb.as_ref().map(|vb| wgpu::VertexBufferLayout {
+                    array_stride: vb.array_stride,
+                    step_mode: wire_vertex_step_mode_to_wgpu(vb.step_mode),
+                    attributes: &owned_attrs[i],
+                })
+            })
+            .collect();
+
+        let f_ep_name: Option<String>;
+        let f_constants: Vec<(&str, f64)>;
+        let color_targets: Vec<Option<wgpu::ColorTargetState>>;
+
+        if let (Some(frag), Some((_, f_validated))) = (&desc.fragment, &f_mod) {
+            let f_ep = validate_render_entry_point(
+                &f_validated.fragment_entry_points,
+                "fragment",
+                frag.entry_point.as_deref(),
+                &limits,
+            )
+            .map_err(CreatePipelineFailure::Validation)?;
+            validate_pipeline_overrides(f_validated, &frag.constants).map_err(CreatePipelineFailure::Validation)?;
+            if frag.targets.len() > limits.max_color_attachments as usize {
+                return Err(CreatePipelineFailure::Validation(format!(
+                    "Color target count {} exceeds maxColorAttachments={}",
+                    frag.targets.len(),
+                    limits.max_color_attachments
+                )));
+            }
+            f_ep_name = Some(f_ep.name.clone());
+            f_constants = frag.constants.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            color_targets = frag
+                .targets
+                .iter()
+                .map(|opt_t| {
+                    opt_t
+                        .map(|t| {
+                            let fmt = wire_texture_format_to_wgpu(t.format).ok_or_else(|| {
+                                CreatePipelineFailure::Validation(format!("Unsupported target format {:?}", t.format))
+                            })?;
+                            Ok(wgpu::ColorTargetState {
+                                format: fmt,
+                                blend: t.blend.map(wire_blend_state_to_wgpu),
+                                write_mask: wire_color_write_to_wgpu(t.write_mask),
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        } else {
+            f_ep_name = None;
+            f_constants = Vec::new();
+            color_targets = Vec::new();
+        }
+
+        let depth_stencil = match desc.depth_stencil {
+            Some(ds) => {
+                let fmt = wire_texture_format_to_wgpu(ds.format).ok_or_else(|| {
+                    CreatePipelineFailure::Validation(format!("Unsupported depthStencil format {:?}", ds.format))
+                })?;
+                Some(wgpu::DepthStencilState {
+                    format: fmt,
+                    depth_write_enabled: ds.depth_write_enabled,
+                    depth_compare: ds.depth_compare.map(wire_compare_function_to_wgpu),
+                    stencil: wgpu::StencilState {
+                        front: wire_stencil_face_to_wgpu(ds.stencil_front),
+                        back: wire_stencil_face_to_wgpu(ds.stencil_back),
+                        read_mask: ds.stencil_read_mask,
+                        write_mask: ds.stencil_write_mask,
+                    },
+                    bias: wgpu::DepthBiasState {
+                        constant: ds.depth_bias,
+                        slope_scale: ds.depth_bias_slope_scale,
+                        clamp: ds.depth_bias_clamp,
+                    },
+                })
+            }
+            None => None,
+        };
+
+        let created = run_scoped_wgpu_op(&wgpu_dev, || {
+            wgpu_dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: (!desc.label.is_empty()).then_some(desc.label.as_str()),
+                layout: layout.as_ref(),
+                vertex: wgpu::VertexState {
+                    module: &v_mod.0,
+                    entry_point: Some(v_ep.name.as_str()),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &v_constants,
+                        zero_initialize_workgroup_memory: true,
+                    },
+                    buffers: &vertex_buffers,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wire_primitive_topology_to_wgpu(desc.primitive.topology),
+                    strip_index_format: desc.primitive.strip_index_format.map(wire_index_format_to_wgpu),
+                    front_face: wire_front_face_to_wgpu(desc.primitive.front_face),
+                    cull_mode: wire_cull_mode_to_wgpu(desc.primitive.cull_mode),
+                    unclipped_depth: desc.primitive.unclipped_depth,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState {
+                    count: desc.multisample.count,
+                    mask: u64::from(desc.multisample.mask),
+                    alpha_to_coverage_enabled: desc.multisample.alpha_to_coverage_enabled,
+                },
+                fragment: f_mod.as_ref().map(|(fm, _)| wgpu::FragmentState {
+                    module: fm,
+                    entry_point: f_ep_name.as_deref(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &f_constants,
+                        zero_initialize_workgroup_memory: true,
+                    },
+                    targets: &color_targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+
+        match created {
+            Ok(pipeline) => {
+                let mut auto_bgls = Vec::new();
+                if matches!(desc.layout, PipelineLayoutChoice::Auto) {
+                    for (idx, &bgl_id) in desc.auto_bind_group_layout_ids.iter().enumerate() {
+                        if !bgl_id.is_valid() {
+                            continue;
+                        }
+                        let extracted = run_scoped_wgpu_op(&wgpu_dev, || pipeline.get_bind_group_layout(idx as u32));
+                        auto_bgls.push((bgl_id, extracted));
+                    }
+                }
+                let mut guard = self.inner.lock().unwrap();
+                let client = guard.clients.entry(client_id).or_default();
+                for (bgl_id, res) in auto_bgls {
+                    match res {
+                        Ok(layout) => {
+                            client
+                                .bind_group_layouts
+                                .insert(bgl_id, BindGroupLayoutRecord::Valid { device_id, layout });
+                        }
+                        Err(e) => {
+                            client
+                                .bind_group_layouts
+                                .insert(bgl_id, BindGroupLayoutRecord::Invalid { reason: e.message });
+                        }
+                    }
+                }
+                client
+                    .render_pipelines
+                    .insert(pipeline_id, RenderPipelineRecord::Valid { device_id, pipeline });
+                Ok(())
+            }
+            Err(err) => {
+                let mut guard = self.inner.lock().unwrap();
+                let client = guard.clients.entry(client_id).or_default();
+                client.render_pipelines.insert(
+                    pipeline_id,
+                    RenderPipelineRecord::Invalid {
+                        device_id,
+                        reason: err.message.clone(),
+                    },
+                );
+                for &bgl_id in &desc.auto_bind_group_layout_ids {
+                    if bgl_id.is_valid() {
+                        client.bind_group_layouts.insert(
+                            bgl_id,
+                            BindGroupLayoutRecord::Invalid {
+                                reason: format!("Derived from invalid RenderPipeline: {}", err.message),
+                            },
+                        );
+                    }
+                }
+                Err(match err.kind {
+                    GpuErrorKind::Internal => CreatePipelineFailure::Internal(err.message),
+                    _ => CreatePipelineFailure::Validation(err.message),
+                })
+            }
+        }
+    }
+
+    pub fn create_render_pipeline(
+        &self,
+        client_id: ClientId,
+        device_id: DeviceId,
+        pipeline_id: RenderPipelineId,
+        desc: &RenderPipelineDesc,
+    ) {
+        if let Err(failure) = self.create_render_pipeline_inner(client_id, device_id, pipeline_id, desc) {
+            let (kind, msg) = match failure {
+                CreatePipelineFailure::Validation(m) => (GpuErrorKind::Validation, m),
+                CreatePipelineFailure::Internal(m) => (GpuErrorKind::Internal, m),
+            };
+            let ev = {
+                let mut guard = self.inner.lock().unwrap();
+                let client = guard.clients.entry(client_id).or_default();
+                client.render_pipelines.insert(
+                    pipeline_id,
+                    RenderPipelineRecord::Invalid {
+                        device_id,
+                        reason: msg.clone(),
+                    },
+                );
+                for &bgl_id in &desc.auto_bind_group_layout_ids {
+                    if bgl_id.is_valid() {
+                        client.bind_group_layouts.insert(
+                            bgl_id,
+                            BindGroupLayoutRecord::Invalid {
+                                reason: format!("Derived from invalid RenderPipeline: {msg}"),
+                            },
+                        );
+                    }
+                }
+                guard.record_device_error(client_id, device_id, GpuErrorPayload { kind, message: msg })
+            };
+            self.emit_single(ev);
+        }
+    }
+
+    pub fn create_render_pipeline_async(
+        &self,
+        client_id: ClientId,
+        request_id: u64,
+        device_id: DeviceId,
+        pipeline_id: RenderPipelineId,
+        desc: &RenderPipelineDesc,
+    ) {
+        let res = self.create_render_pipeline_inner(client_id, device_id, pipeline_id, desc);
+        let (status, error_message) = match res {
+            Ok(()) => (0, String::new()),
+            Err(CreatePipelineFailure::Validation(m)) => (1, m),
+            Err(CreatePipelineFailure::Internal(m)) => (2, m),
+        };
+        self.emit_single(Some(RuntimeEvent::RenderPipelineAsyncComplete {
+            client_id,
+            request_id,
+            status,
+            error_message,
+        }));
+    }
+
+    pub fn get_render_pipeline_bind_group_layout(
+        &self,
+        client_id: ClientId,
+        pipeline_id: RenderPipelineId,
+        group_index: u32,
+        out_layout_id: BindGroupLayoutId,
+    ) {
+        let prep = {
+            let guard = self.inner.lock().unwrap();
+            let Some(client) = guard.clients.get(&client_id) else {
+                return;
+            };
+            match client.render_pipelines.get(&pipeline_id) {
+                Some(RenderPipelineRecord::Valid { device_id, pipeline }) => {
+                    let Some(dev) = client.devices.get(device_id) else {
+                        return;
+                    };
+                    if dev.is_lost {
+                        return;
+                    }
+                    let Some(wgpu_dev) = dev.device.clone() else {
+                        return;
+                    };
+                    if u64::from(group_index) >= u64::from(dev.limits.max_bind_groups) {
+                        Err((*device_id, format!("BindGroup index {group_index} out of range")))
+                    } else {
+                        Ok((*device_id, wgpu_dev, pipeline.clone()))
+                    }
+                }
+                Some(RenderPipelineRecord::Invalid { device_id, reason }) => {
+                    Err((*device_id, format!("RenderPipeline is invalid: {reason}")))
+                }
+                None => return,
+            }
+        };
+
+        match prep {
+            Ok((device_id, wgpu_dev, pipeline)) => {
+                match run_scoped_wgpu_op(&wgpu_dev, || pipeline.get_bind_group_layout(group_index)) {
+                    Ok(layout) => {
+                        let mut guard = self.inner.lock().unwrap();
+                        guard
+                            .clients
+                            .entry(client_id)
+                            .or_default()
+                            .bind_group_layouts
+                            .insert(out_layout_id, BindGroupLayoutRecord::Valid { device_id, layout });
+                    }
+                    Err(err) => {
+                        let ev = {
+                            let mut guard = self.inner.lock().unwrap();
+                            guard.clients.entry(client_id).or_default().bind_group_layouts.insert(
+                                out_layout_id,
+                                BindGroupLayoutRecord::Invalid {
+                                    reason: err.message.clone(),
+                                },
+                            );
+                            guard.record_device_error(client_id, device_id, err)
+                        };
+                        self.emit_single(ev);
+                    }
+                }
+            }
+            Err((device_id, reason)) => {
+                let ev = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard
+                        .clients
+                        .entry(client_id)
+                        .or_default()
+                        .bind_group_layouts
+                        .insert(out_layout_id, BindGroupLayoutRecord::Invalid { reason: reason.clone() });
+                    guard.record_device_error(
+                        client_id,
+                        device_id,
+                        GpuErrorPayload {
+                            kind: GpuErrorKind::Validation,
+                            message: reason,
+                        },
+                    )
+                };
+                self.emit_single(ev);
+            }
+        }
+    }
+
+    pub fn create_render_bundle(
+        &self,
+        client_id: ClientId,
+        device_id: DeviceId,
+        bundle_id: RenderBundleId,
+        desc: &RenderBundleCreateDesc,
+    ) {
+        let mut referenced_buffers = Vec::new();
+        let mut referenced_textures = Vec::new();
+
+        let ev = {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(client) = guard.clients.get(&client_id) else {
+                return;
+            };
+            let Some(dev) = client.devices.get(&device_id) else {
+                return;
+            };
+            if dev.is_lost {
+                return;
+            }
+            let Some(wgpu_dev) = dev.device.clone() else {
+                return;
+            };
+
+            let res: Result<wgpu::RenderBundle, GpuErrorPayload> = (|| {
+                let mk_err = |msg: String| GpuErrorPayload {
+                    kind: GpuErrorKind::Validation,
+                    message: msg,
+                };
+                let color_formats: Vec<Option<wgpu::TextureFormat>> = desc
+                    .descriptor
+                    .color_formats
+                    .iter()
+                    .map(|cf| {
+                        cf.map(|f| {
+                            wire_texture_format_to_wgpu(f)
+                                .ok_or_else(|| mk_err(format!("Unsupported colorFormat {f:?}")))
+                        })
+                        .transpose()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let depth_stencil = match desc.descriptor.depth_stencil_format {
+                    Some(f) => {
+                        let wf = wire_texture_format_to_wgpu(f)
+                            .ok_or_else(|| mk_err(format!("Unsupported depthStencilFormat {f:?}")))?;
+                        Some(wgpu::RenderBundleDepthStencil {
+                            format: wf,
+                            depth_read_only: desc.descriptor.depth_read_only,
+                            stencil_read_only: desc.descriptor.stencil_read_only,
+                        })
+                    }
+                    None => None,
+                };
+
+                for cmd in &desc.commands {
+                    match cmd {
+                        RenderBundleCmd::ValidationError(msg) => return Err(mk_err(msg.clone())),
+                        RenderBundleCmd::SetPipeline(pid) => match client.render_pipelines.get(pid) {
+                            Some(RenderPipelineRecord::Valid { device_id: p_dev, .. }) if *p_dev == device_id => {}
+                            Some(RenderPipelineRecord::Invalid { reason, .. }) => {
+                                return Err(mk_err(format!("RenderBundle invalid pipeline: {reason}")));
+                            }
+                            _ => return Err(mk_err("RenderBundle unknown pipeline".to_owned())),
+                        },
+                        RenderBundleCmd::SetBindGroup {
+                            bind_group: Some(bg_id),
+                            ..
+                        } => match client.bind_groups.get(bg_id) {
+                            Some(BindGroupRecord::Valid {
+                                device_id: b_dev,
+                                referenced_buffers: rbufs,
+                                referenced_textures: rtexs,
+                                ..
+                            }) if *b_dev == device_id => {
+                                referenced_buffers.extend(rbufs.iter().map(|&(id, _)| id));
+                                referenced_textures.extend(rtexs.iter().copied());
+                            }
+                            Some(BindGroupRecord::Invalid { reason, .. }) => {
+                                return Err(mk_err(format!("RenderBundle invalid bindGroup: {reason}")));
+                            }
+                            _ => return Err(mk_err("RenderBundle unknown bindGroup".to_owned())),
+                        },
+                        RenderBundleCmd::SetVertexBuffer {
+                            buffer: Some(buf_id), ..
+                        } => {
+                            let _ = Self::require_buffer_for_command(
+                                client,
+                                device_id,
+                                *buf_id,
+                                buffer_usage::VERTEX,
+                                "RenderBundle.setVertexBuffer",
+                                false,
+                            )?;
+                            referenced_buffers.push(*buf_id);
+                        }
+                        RenderBundleCmd::SetIndexBuffer { buffer, .. } => {
+                            let _ = Self::require_buffer_for_command(
+                                client,
+                                device_id,
+                                *buffer,
+                                buffer_usage::INDEX,
+                                "RenderBundle.setIndexBuffer",
+                                false,
+                            )?;
+                            referenced_buffers.push(*buffer);
+                        }
+                        RenderBundleCmd::DrawIndirect { indirect_buffer, .. }
+                        | RenderBundleCmd::DrawIndexedIndirect { indirect_buffer, .. } => {
+                            let _ = Self::require_buffer_for_command(
+                                client,
+                                device_id,
+                                *indirect_buffer,
+                                buffer_usage::INDIRECT,
+                                "RenderBundle.drawIndirect",
+                                false,
+                            )?;
+                            referenced_buffers.push(*indirect_buffer);
+                        }
+                        _ => {}
+                    }
+                }
+
+                run_scoped_wgpu_op(&wgpu_dev, || {
+                    let mut enc = wgpu_dev.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                        label: (!desc.descriptor.label.is_empty()).then_some(desc.descriptor.label.as_str()),
+                        color_formats: &color_formats,
+                        depth_stencil,
+                        sample_count: desc.descriptor.sample_count,
+                        multiview: None,
+                    });
+                    for cmd in &desc.commands {
+                        match cmd {
+                            RenderBundleCmd::SetPipeline(pid) => {
+                                let Some(RenderPipelineRecord::Valid { pipeline, .. }) =
+                                    client.render_pipelines.get(pid)
+                                else {
+                                    unreachable!()
+                                };
+                                enc.set_pipeline(pipeline);
+                            }
+                            RenderBundleCmd::SetBindGroup {
+                                index,
+                                bind_group,
+                                dynamic_offsets,
+                            } => {
+                                let bg = bind_group.and_then(|id| match client.bind_groups.get(&id) {
+                                    Some(BindGroupRecord::Valid { bind_group, .. }) => Some(bind_group),
+                                    _ => None,
+                                });
+                                enc.set_bind_group(*index, bg, dynamic_offsets);
+                            }
+                            RenderBundleCmd::SetVertexBuffer {
+                                slot,
+                                buffer,
+                                offset,
+                                size,
+                            } => {
+                                if let Some(buf_id) = buffer
+                                    && let Some(BufferRecord::Valid(vb)) = client.buffers.get(buf_id)
+                                {
+                                    let end = size.map(|s| *offset + s);
+                                    let slice = match end {
+                                        Some(e) => vb.buffer.slice(*offset..e),
+                                        None => vb.buffer.slice(*offset..),
+                                    };
+                                    enc.set_vertex_buffer(*slot, slice);
+                                }
+                            }
+                            RenderBundleCmd::SetIndexBuffer {
+                                buffer,
+                                index_format,
+                                offset,
+                                size,
+                            } => {
+                                let Some(BufferRecord::Valid(vb)) = client.buffers.get(buffer) else {
+                                    unreachable!()
+                                };
+                                let slice = match size {
+                                    Some(s) => vb.buffer.slice(*offset..(*offset + *s)),
+                                    None => vb.buffer.slice(*offset..),
+                                };
+                                enc.set_index_buffer(slice, wire_index_format_to_wgpu(*index_format));
+                            }
+                            RenderBundleCmd::Draw {
+                                vertex_count,
+                                instance_count,
+                                first_vertex,
+                                first_instance,
+                            } => {
+                                enc.draw(
+                                    *first_vertex..(*first_vertex + *vertex_count),
+                                    *first_instance..(*first_instance + *instance_count),
+                                );
+                            }
+                            RenderBundleCmd::DrawIndexed {
+                                index_count,
+                                instance_count,
+                                first_index,
+                                base_vertex,
+                                first_instance,
+                            } => {
+                                enc.draw_indexed(
+                                    *first_index..(*first_index + *index_count),
+                                    *base_vertex,
+                                    *first_instance..(*first_instance + *instance_count),
+                                );
+                            }
+                            RenderBundleCmd::DrawIndirect {
+                                indirect_buffer,
+                                indirect_offset,
+                            } => {
+                                let Some(BufferRecord::Valid(vb)) = client.buffers.get(indirect_buffer) else {
+                                    unreachable!()
+                                };
+                                enc.draw_indirect(&vb.buffer, *indirect_offset);
+                            }
+                            RenderBundleCmd::DrawIndexedIndirect {
+                                indirect_buffer,
+                                indirect_offset,
+                            } => {
+                                let Some(BufferRecord::Valid(vb)) = client.buffers.get(indirect_buffer) else {
+                                    unreachable!()
+                                };
+                                enc.draw_indexed_indirect(&vb.buffer, *indirect_offset);
+                            }
+                            RenderBundleCmd::PushDebugGroup(label) => enc.push_debug_group(label),
+                            RenderBundleCmd::PopDebugGroup => enc.pop_debug_group(),
+                            RenderBundleCmd::InsertDebugMarker(label) => enc.insert_debug_marker(label),
+                            RenderBundleCmd::ValidationError(_) => {}
+                        }
+                    }
+                    enc.finish(&wgpu::RenderBundleDescriptor {
+                        label: (!desc.finish_label.is_empty()).then_some(desc.finish_label.as_str()),
+                    })
+                })
+            })();
+
+            match res {
+                Ok(bundle) => {
+                    guard.clients.entry(client_id).or_default().render_bundles.insert(
+                        bundle_id,
+                        RenderBundleRecord::Valid {
+                            device_id,
+                            bundle,
+                            referenced_buffers,
+                            referenced_textures,
+                        },
+                    );
+                    None
+                }
+                Err(err) => {
+                    guard.clients.entry(client_id).or_default().render_bundles.insert(
+                        bundle_id,
+                        RenderBundleRecord::Invalid {
+                            reason: err.message.clone(),
+                        },
+                    );
+                    guard.record_device_error(client_id, device_id, err)
+                }
+            }
+        };
+        self.emit_single(ev);
     }
 
     pub fn create_query_set(
@@ -2949,6 +4992,51 @@ impl WebGpuRuntime {
                             }
                             wgpu_queue.write_buffer(&vb.buffer, *buffer_offset, bytes);
                             Ok(())
+                        }
+                        QueuedWriteOp::WriteTextureSlab {
+                            destination,
+                            slab_id,
+                            slab_offset,
+                            byte_len,
+                            layout,
+                            size,
+                        } => {
+                            let vt = Self::validate_texture_for_queue_write(client, device_id, destination, size)?;
+                            let slab = client
+                                .slabs
+                                .get(slab_id)
+                                .ok_or_else(|| format!("Unknown shared-memory upload slab {}", slab_id.0))?;
+                            let mut tmp = vec![0u8; *byte_len as usize];
+                            slab.lock()
+                                .unwrap()
+                                .copy_to(*slab_offset as usize, &mut tmp)
+                                .map_err(str::to_owned)?;
+                            run_scoped_wgpu_op(&wgpu_dev, || {
+                                wgpu_queue.write_texture(
+                                    Self::to_wgpu_texel_copy_texture(&vt.texture, destination),
+                                    &tmp,
+                                    Self::to_wgpu_texel_copy_layout(layout),
+                                    Self::to_wgpu_extent3d(size),
+                                );
+                            })
+                            .map_err(|e| e.message)
+                        }
+                        QueuedWriteOp::WriteTextureInline {
+                            destination,
+                            data,
+                            layout,
+                            size,
+                        } => {
+                            let vt = Self::validate_texture_for_queue_write(client, device_id, destination, size)?;
+                            run_scoped_wgpu_op(&wgpu_dev, || {
+                                wgpu_queue.write_texture(
+                                    Self::to_wgpu_texel_copy_texture(&vt.texture, destination),
+                                    data,
+                                    Self::to_wgpu_texel_copy_layout(layout),
+                                    Self::to_wgpu_extent3d(size),
+                                );
+                            })
+                            .map_err(|e| e.message)
                         }
                     }
                 })();
@@ -3229,6 +5317,144 @@ impl WebGpuRuntime {
         }
     }
 
+    fn validate_texture_for_queue_write<'a>(
+        client: &'a ClientTable,
+        device_id: DeviceId,
+        dest: &TexelCopyTextureInfoDesc,
+        size: &Extent3D,
+    ) -> Result<&'a ValidTexture, String> {
+        let Some(rec) = client.textures.get(&dest.texture_id) else {
+            return Err("writeTexture target GPUTexture does not exist".to_owned());
+        };
+        match rec {
+            TextureRecord::Invalid { reason, .. } => {
+                Err(format!("writeTexture target GPUTexture is invalid: {reason}"))
+            }
+            TextureRecord::Destroyed { .. } => Err("writeTexture target GPUTexture is destroyed".to_owned()),
+            TextureRecord::Valid(vt) => {
+                if vt.device_id != device_id {
+                    return Err("writeTexture target GPUTexture belongs to a different GPUDevice".to_owned());
+                }
+                if (vt.desc.usage & texture_usage::COPY_DST) == 0 {
+                    return Err("writeTexture target GPUTexture lacks COPY_DST usage".to_owned());
+                }
+                if dest.mip_level >= vt.desc.mip_level_count {
+                    return Err("writeTexture mipLevel out of bounds".to_owned());
+                }
+                let _ = size;
+                Ok(vt)
+            }
+        }
+    }
+
+    fn to_wgpu_extent3d(e: &Extent3D) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: e.width,
+            height: e.height,
+            depth_or_array_layers: e.depth_or_array_layers,
+        }
+    }
+
+    fn to_wgpu_texel_copy_layout(l: &TexelCopyBufferLayoutDesc) -> wgpu::TexelCopyBufferLayout {
+        wgpu::TexelCopyBufferLayout {
+            offset: l.offset,
+            bytes_per_row: l.bytes_per_row,
+            rows_per_image: l.rows_per_image,
+        }
+    }
+
+    fn to_wgpu_texel_copy_texture<'a>(
+        tex: &'a wgpu::Texture,
+        info: &TexelCopyTextureInfoDesc,
+    ) -> wgpu::TexelCopyTextureInfo<'a> {
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: info.mip_level,
+            origin: wgpu::Origin3d {
+                x: info.origin.x,
+                y: info.origin.y,
+                z: info.origin.z,
+            },
+            aspect: wire_texture_aspect_to_wgpu(info.aspect),
+        }
+    }
+
+    fn require_texture_for_command<'a>(
+        client: &'a ClientTable,
+        device_id: DeviceId,
+        texture_id: TextureId,
+        required_usage: u32,
+        op_name: &str,
+        check_submit_state: bool,
+    ) -> Result<Option<&'a ValidTexture>, GpuErrorPayload> {
+        let mk_err = |msg: String| GpuErrorPayload {
+            kind: GpuErrorKind::Validation,
+            message: msg,
+        };
+        match client.textures.get(&texture_id) {
+            Some(TextureRecord::Invalid { reason, .. }) => {
+                Err(mk_err(format!("{op_name}: GPUTexture is invalid ({reason})")))
+            }
+            Some(TextureRecord::Destroyed { device_id: t_dev }) => {
+                if *t_dev != device_id {
+                    return Err(mk_err(format!("{op_name}: GPUTexture belongs to another GPUDevice")));
+                }
+                if check_submit_state {
+                    return Err(mk_err(format!("{op_name}: GPUTexture was destroyed")));
+                }
+                Ok(None)
+            }
+            Some(TextureRecord::Valid(vt)) => {
+                if vt.device_id != device_id {
+                    return Err(mk_err(format!("{op_name}: GPUTexture belongs to another GPUDevice")));
+                }
+                if (vt.desc.usage & required_usage) != required_usage {
+                    return Err(mk_err(format!(
+                        "{op_name}: GPUTexture usage 0x{:x} missing required flags 0x{required_usage:x}",
+                        vt.desc.usage
+                    )));
+                }
+                Ok(Some(vt))
+            }
+            None => Err(mk_err(format!("{op_name}: unknown GPUTexture handle"))),
+        }
+    }
+
+    fn require_texture_view_for_render_pass<'a>(
+        client: &'a ClientTable,
+        device_id: DeviceId,
+        view_id: TextureViewId,
+        op_name: &str,
+        check_submit_state: bool,
+    ) -> Result<&'a ValidTextureView, GpuErrorPayload> {
+        let mk_err = |msg: String| GpuErrorPayload {
+            kind: GpuErrorKind::Validation,
+            message: msg,
+        };
+        match client.texture_views.get(&view_id) {
+            Some(TextureViewRecord::Invalid { reason, .. }) => {
+                Err(mk_err(format!("{op_name}: GPUTextureView is invalid ({reason})")))
+            }
+            Some(TextureViewRecord::Valid(vv)) => {
+                if vv.device_id != device_id {
+                    return Err(mk_err(format!(
+                        "{op_name}: GPUTextureView belongs to another GPUDevice"
+                    )));
+                }
+                let _ = Self::require_texture_for_command(
+                    client,
+                    device_id,
+                    vv.texture_id,
+                    texture_usage::RENDER_ATTACHMENT,
+                    op_name,
+                    check_submit_state,
+                )?;
+                Ok(vv)
+            }
+            None => Err(mk_err(format!("{op_name}: unknown GPUTextureView handle"))),
+        }
+    }
+
     fn prevalidate_command_buffer(
         client: &ClientTable,
         device_id: DeviceId,
@@ -3440,6 +5666,7 @@ impl WebGpuRuntime {
                                 Some(BindGroupRecord::Valid {
                                     device_id: bg_dev,
                                     referenced_buffers,
+                                    referenced_textures,
                                     ..
                                 }) if *bg_dev == device_id => {
                                     for &(buf_id, _) in referenced_buffers {
@@ -3449,6 +5676,16 @@ impl WebGpuRuntime {
                                             buf_id,
                                             0,
                                             "ComputePass bindGroup buffer",
+                                            check_submit_state,
+                                        )?;
+                                    }
+                                    for &tex_id in referenced_textures {
+                                        Self::require_texture_for_command(
+                                            client,
+                                            device_id,
+                                            tex_id,
+                                            0,
+                                            "ComputePass bindGroup texture",
                                             check_submit_state,
                                         )?;
                                     }
@@ -3507,6 +5744,314 @@ impl WebGpuRuntime {
                             }
                         }
                     }
+                }
+                EncodedGpuCmd::RenderPass {
+                    color_attachments,
+                    depth_stencil_attachment,
+                    occlusion_query_set,
+                    timestamp_writes,
+                    max_draw_count,
+                    ops,
+                    ..
+                } => {
+                    if color_attachments.iter().all(Option::is_none) && depth_stencil_attachment.is_none() {
+                        return Err(mk_val(
+                            "RenderPass must have at least one color or depthStencil attachment".to_owned(),
+                        ));
+                    }
+                    for att in color_attachments.iter().flatten() {
+                        let vv = Self::require_texture_view_for_render_pass(
+                            client,
+                            device_id,
+                            att.view,
+                            "RenderPass colorAttachment.view",
+                            check_submit_state,
+                        )?;
+                        if let Some(res_id) = att.resolve_target {
+                            let rv = Self::require_texture_view_for_render_pass(
+                                client,
+                                device_id,
+                                res_id,
+                                "RenderPass colorAttachment.resolveTarget",
+                                check_submit_state,
+                            )?;
+                            if vv.sample_count <= 1 || rv.sample_count != 1 || vv.format != rv.format {
+                                return Err(mk_val(
+                                    "RenderPass resolveTarget requires multisampled source and single-sampled matching format"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(ds) = depth_stencil_attachment {
+                        let _ = Self::require_texture_view_for_render_pass(
+                            client,
+                            device_id,
+                            ds.view,
+                            "RenderPass depthStencilAttachment.view",
+                            check_submit_state,
+                        )?;
+                    }
+                    if let Some(qs_id) = occlusion_query_set {
+                        match client.query_sets.get(qs_id) {
+                            Some(QuerySetRecord::Valid {
+                                device_id: q_dev,
+                                kind: QuerySetKind::Occlusion,
+                                ..
+                            }) if *q_dev == device_id => {}
+                            Some(QuerySetRecord::Destroyed) if !check_submit_state => {}
+                            _ => {
+                                return Err(mk_val(
+                                    "RenderPass occlusionQuerySet must be a valid occlusion QuerySet".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(tw) = timestamp_writes {
+                        match client.query_sets.get(&tw.query_set) {
+                            Some(QuerySetRecord::Valid {
+                                device_id: q_dev,
+                                kind: QuerySetKind::Timestamp,
+                                ..
+                            }) if *q_dev == device_id => {}
+                            Some(QuerySetRecord::Destroyed) if !check_submit_state => {}
+                            _ => {
+                                return Err(mk_val(
+                                    "RenderPass timestampWrites must reference a valid timestamp QuerySet".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    let mut draw_count: u64 = 0;
+                    for op in ops {
+                        match op {
+                            RenderPassCmd::ValidationError(msg) => return Err(mk_val(msg.clone())),
+                            RenderPassCmd::SetPipeline(pid) => match client.render_pipelines.get(pid) {
+                                Some(RenderPipelineRecord::Valid { device_id: p_dev, .. }) if *p_dev == device_id => {}
+                                Some(RenderPipelineRecord::Invalid { reason, .. }) => {
+                                    return Err(mk_val(format!(
+                                        "RenderPass setPipeline references invalid RenderPipeline: {reason}"
+                                    )));
+                                }
+                                _ => {
+                                    return Err(mk_val(
+                                        "RenderPass setPipeline references unknown RenderPipeline".to_owned(),
+                                    ));
+                                }
+                            },
+                            RenderPassCmd::SetBindGroup {
+                                bind_group: Some(bg_id),
+                                ..
+                            } => match client.bind_groups.get(bg_id) {
+                                Some(BindGroupRecord::Valid {
+                                    device_id: bg_dev,
+                                    referenced_buffers,
+                                    referenced_textures,
+                                    ..
+                                }) if *bg_dev == device_id => {
+                                    for &(buf_id, _) in referenced_buffers {
+                                        Self::require_buffer_for_command(
+                                            client,
+                                            device_id,
+                                            buf_id,
+                                            0,
+                                            "RenderPass bindGroup buffer",
+                                            check_submit_state,
+                                        )?;
+                                    }
+                                    for &tex_id in referenced_textures {
+                                        Self::require_texture_for_command(
+                                            client,
+                                            device_id,
+                                            tex_id,
+                                            0,
+                                            "RenderPass bindGroup texture",
+                                            check_submit_state,
+                                        )?;
+                                    }
+                                }
+                                Some(BindGroupRecord::Invalid { reason, .. }) => {
+                                    return Err(mk_val(format!(
+                                        "RenderPass setBindGroup references invalid BindGroup: {reason}"
+                                    )));
+                                }
+                                _ => {
+                                    return Err(mk_val(
+                                        "RenderPass setBindGroup references unknown BindGroup".to_owned(),
+                                    ));
+                                }
+                            },
+                            RenderPassCmd::SetVertexBuffer {
+                                buffer: Some(buf_id), ..
+                            } => {
+                                Self::require_buffer_for_command(
+                                    client,
+                                    device_id,
+                                    *buf_id,
+                                    buffer_usage::VERTEX,
+                                    "RenderPass setVertexBuffer",
+                                    check_submit_state,
+                                )?;
+                            }
+                            RenderPassCmd::SetIndexBuffer { buffer, .. } => {
+                                Self::require_buffer_for_command(
+                                    client,
+                                    device_id,
+                                    *buffer,
+                                    buffer_usage::INDEX,
+                                    "RenderPass setIndexBuffer",
+                                    check_submit_state,
+                                )?;
+                            }
+                            RenderPassCmd::ExecuteBundles(bundles) => {
+                                for b_id in bundles {
+                                    match client.render_bundles.get(b_id) {
+                                        Some(RenderBundleRecord::Valid {
+                                            device_id: rb_dev,
+                                            referenced_buffers,
+                                            referenced_textures,
+                                            ..
+                                        }) if *rb_dev == device_id => {
+                                            for &buf_id in referenced_buffers {
+                                                Self::require_buffer_for_command(
+                                                    client,
+                                                    device_id,
+                                                    buf_id,
+                                                    0,
+                                                    "RenderBundle buffer",
+                                                    check_submit_state,
+                                                )?;
+                                            }
+                                            for &tex_id in referenced_textures {
+                                                Self::require_texture_for_command(
+                                                    client,
+                                                    device_id,
+                                                    tex_id,
+                                                    0,
+                                                    "RenderBundle texture",
+                                                    check_submit_state,
+                                                )?;
+                                            }
+                                        }
+                                        Some(RenderBundleRecord::Invalid { reason, .. }) => {
+                                            return Err(mk_val(format!(
+                                                "executeBundles references invalid RenderBundle: {reason}"
+                                            )));
+                                        }
+                                        _ => {
+                                            return Err(mk_val(
+                                                "executeBundles references unknown RenderBundle".to_owned(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            RenderPassCmd::Draw { .. } | RenderPassCmd::DrawIndexed { .. } => {
+                                draw_count += 1;
+                                if draw_count > *max_draw_count {
+                                    return Err(mk_val(format!(
+                                        "RenderPass draw count exceeds maxDrawCount ({max_draw_count})"
+                                    )));
+                                }
+                            }
+                            RenderPassCmd::DrawIndirect { indirect_buffer, .. }
+                            | RenderPassCmd::DrawIndexedIndirect { indirect_buffer, .. } => {
+                                draw_count += 1;
+                                if draw_count > *max_draw_count {
+                                    return Err(mk_val(format!(
+                                        "RenderPass draw count exceeds maxDrawCount ({max_draw_count})"
+                                    )));
+                                }
+                                Self::require_buffer_for_command(
+                                    client,
+                                    device_id,
+                                    *indirect_buffer,
+                                    buffer_usage::INDIRECT,
+                                    "RenderPass drawIndirect",
+                                    check_submit_state,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                EncodedGpuCmd::CopyBufferToTexture {
+                    source,
+                    destination,
+                    copy_size,
+                } => {
+                    let _ = Self::require_buffer_for_command(
+                        client,
+                        device_id,
+                        source.buffer_id,
+                        buffer_usage::COPY_SRC,
+                        "copyBufferToTexture(src)",
+                        check_submit_state,
+                    )?;
+                    let _ = Self::require_texture_for_command(
+                        client,
+                        device_id,
+                        destination.texture_id,
+                        texture_usage::COPY_DST,
+                        "copyBufferToTexture(dst)",
+                        check_submit_state,
+                    )?;
+                    if (copy_size.height > 1 || copy_size.depth_or_array_layers > 1)
+                        && source.layout.bytes_per_row.is_some_and(|b| !b.is_multiple_of(256))
+                    {
+                        return Err(mk_val(
+                            "copyBufferToTexture bytesPerRow must be a multiple of 256".to_owned(),
+                        ));
+                    }
+                }
+                EncodedGpuCmd::CopyTextureToBuffer {
+                    source,
+                    destination,
+                    copy_size,
+                } => {
+                    let _ = Self::require_texture_for_command(
+                        client,
+                        device_id,
+                        source.texture_id,
+                        texture_usage::COPY_SRC,
+                        "copyTextureToBuffer(src)",
+                        check_submit_state,
+                    )?;
+                    let _ = Self::require_buffer_for_command(
+                        client,
+                        device_id,
+                        destination.buffer_id,
+                        buffer_usage::COPY_DST,
+                        "copyTextureToBuffer(dst)",
+                        check_submit_state,
+                    )?;
+                    if (copy_size.height > 1 || copy_size.depth_or_array_layers > 1)
+                        && destination.layout.bytes_per_row.is_some_and(|b| !b.is_multiple_of(256))
+                    {
+                        return Err(mk_val(
+                            "copyTextureToBuffer bytesPerRow must be a multiple of 256".to_owned(),
+                        ));
+                    }
+                }
+                EncodedGpuCmd::CopyTextureToTexture {
+                    source, destination, ..
+                } => {
+                    let _ = Self::require_texture_for_command(
+                        client,
+                        device_id,
+                        source.texture_id,
+                        texture_usage::COPY_SRC,
+                        "copyTextureToTexture(src)",
+                        check_submit_state,
+                    )?;
+                    let _ = Self::require_texture_for_command(
+                        client,
+                        device_id,
+                        destination.texture_id,
+                        texture_usage::COPY_DST,
+                        "copyTextureToTexture(dst)",
+                        check_submit_state,
+                    )?;
                 }
             }
         }
@@ -3633,6 +6178,303 @@ impl WebGpuRuntime {
                             }
                         }
                     }
+                }
+                EncodedGpuCmd::RenderPass {
+                    label,
+                    color_attachments,
+                    depth_stencil_attachment,
+                    occlusion_query_set,
+                    timestamp_writes,
+                    ops,
+                    ..
+                } => {
+                    let color_atts: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> = color_attachments
+                        .iter()
+                        .map(|opt| {
+                            opt.as_ref().map(|att| {
+                                let Some(TextureViewRecord::Valid(vv)) = client.texture_views.get(&att.view) else {
+                                    unreachable!()
+                                };
+                                let resolve_target = att.resolve_target.map(|rid| {
+                                    let Some(TextureViewRecord::Valid(rv)) = client.texture_views.get(&rid) else {
+                                        unreachable!()
+                                    };
+                                    &rv.view
+                                });
+                                wgpu::RenderPassColorAttachment {
+                                    view: &vv.view,
+                                    depth_slice: att.depth_slice,
+                                    resolve_target,
+                                    ops: wgpu::Operations {
+                                        load: wire_load_op_to_wgpu_color(att.load_op, att.clear_value),
+                                        store: wire_store_op_to_wgpu(att.store_op),
+                                    },
+                                }
+                            })
+                        })
+                        .collect();
+
+                    let ds_att = depth_stencil_attachment.as_ref().map(|ds| {
+                        let Some(TextureViewRecord::Valid(vv)) = client.texture_views.get(&ds.view) else {
+                            unreachable!()
+                        };
+                        let depth_ops = if ds.depth_read_only {
+                            None
+                        } else if let (Some(load_op), Some(store_op)) = (ds.depth_load_op, ds.depth_store_op) {
+                            Some(wgpu::Operations {
+                                load: match load_op {
+                                    LoadOp::Load => wgpu::LoadOp::Load,
+                                    LoadOp::Clear => wgpu::LoadOp::Clear(ds.depth_clear_value.unwrap_or(1.0)),
+                                },
+                                store: wire_store_op_to_wgpu(store_op),
+                            })
+                        } else {
+                            None
+                        };
+                        let stencil_ops = if ds.stencil_read_only {
+                            None
+                        } else if let (Some(load_op), Some(store_op)) = (ds.stencil_load_op, ds.stencil_store_op) {
+                            Some(wgpu::Operations {
+                                load: match load_op {
+                                    LoadOp::Load => wgpu::LoadOp::Load,
+                                    LoadOp::Clear => wgpu::LoadOp::Clear(ds.stencil_clear_value),
+                                },
+                                store: wire_store_op_to_wgpu(store_op),
+                            })
+                        } else {
+                            None
+                        };
+                        wgpu::RenderPassDepthStencilAttachment {
+                            view: &vv.view,
+                            depth_ops,
+                            stencil_ops,
+                        }
+                    });
+
+                    let oq_set = occlusion_query_set.map(|id| {
+                        let Some(QuerySetRecord::Valid { query_set, .. }) = client.query_sets.get(&id) else {
+                            unreachable!()
+                        };
+                        query_set
+                    });
+
+                    let tw_storage = timestamp_writes.map(|tw| {
+                        let Some(QuerySetRecord::Valid { query_set: qs, .. }) = client.query_sets.get(&tw.query_set)
+                        else {
+                            unreachable!()
+                        };
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: qs,
+                            beginning_of_pass_write_index: tw.beginning_of_pass_write_index,
+                            end_of_pass_write_index: tw.end_of_pass_write_index,
+                        }
+                    });
+
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: (!label.is_empty()).then_some(label.as_str()),
+                        color_attachments: &color_atts,
+                        depth_stencil_attachment: ds_att,
+                        occlusion_query_set: oq_set,
+                        timestamp_writes: tw_storage,
+                        multiview_mask: None,
+                    });
+
+                    for op in ops {
+                        match op {
+                            RenderPassCmd::SetPipeline(pid) => {
+                                let Some(RenderPipelineRecord::Valid { pipeline, .. }) =
+                                    client.render_pipelines.get(pid)
+                                else {
+                                    unreachable!()
+                                };
+                                pass.set_pipeline(pipeline);
+                            }
+                            RenderPassCmd::SetBindGroup {
+                                index,
+                                bind_group,
+                                dynamic_offsets,
+                            } => {
+                                let bg = bind_group.and_then(|id| match client.bind_groups.get(&id) {
+                                    Some(BindGroupRecord::Valid { bind_group, .. }) => Some(bind_group),
+                                    _ => None,
+                                });
+                                pass.set_bind_group(*index, bg, dynamic_offsets);
+                            }
+                            RenderPassCmd::SetVertexBuffer {
+                                slot,
+                                buffer,
+                                offset,
+                                size,
+                            } => {
+                                let slice = buffer.and_then(|id| match client.buffers.get(&id) {
+                                    Some(BufferRecord::Valid(vb)) => Some(match size {
+                                        Some(s) => vb.buffer.slice(*offset..(*offset + *s)),
+                                        None => vb.buffer.slice(*offset..),
+                                    }),
+                                    _ => None,
+                                });
+                                pass.set_vertex_buffer(*slot, slice);
+                            }
+                            RenderPassCmd::SetIndexBuffer {
+                                buffer,
+                                index_format,
+                                offset,
+                                size,
+                            } => {
+                                let Some(BufferRecord::Valid(vb)) = client.buffers.get(buffer) else {
+                                    unreachable!()
+                                };
+                                let slice = match size {
+                                    Some(s) => vb.buffer.slice(*offset..(*offset + *s)),
+                                    None => vb.buffer.slice(*offset..),
+                                };
+                                pass.set_index_buffer(slice, wire_index_format_to_wgpu(*index_format));
+                            }
+                            RenderPassCmd::SetViewport {
+                                x,
+                                y,
+                                width,
+                                height,
+                                min_depth,
+                                max_depth,
+                            } => {
+                                pass.set_viewport(*x, *y, *width, *height, *min_depth, *max_depth);
+                            }
+                            RenderPassCmd::SetScissorRect { x, y, width, height } => {
+                                pass.set_scissor_rect(*x, *y, *width, *height);
+                            }
+                            RenderPassCmd::SetBlendConstant(c) => {
+                                pass.set_blend_constant(wgpu::Color {
+                                    r: c.r,
+                                    g: c.g,
+                                    b: c.b,
+                                    a: c.a,
+                                });
+                            }
+                            RenderPassCmd::SetStencilReference(r) => {
+                                pass.set_stencil_reference(*r);
+                            }
+                            RenderPassCmd::BeginOcclusionQuery(idx) => {
+                                pass.begin_occlusion_query(*idx);
+                            }
+                            RenderPassCmd::EndOcclusionQuery => {
+                                pass.end_occlusion_query();
+                            }
+                            RenderPassCmd::ExecuteBundles(bundle_ids) => {
+                                let bundles: Vec<&wgpu::RenderBundle> = bundle_ids
+                                    .iter()
+                                    .filter_map(|id| match client.render_bundles.get(id) {
+                                        Some(RenderBundleRecord::Valid { bundle, .. }) => Some(bundle),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                pass.execute_bundles(bundles);
+                            }
+                            RenderPassCmd::Draw {
+                                vertex_count,
+                                instance_count,
+                                first_vertex,
+                                first_instance,
+                            } => {
+                                pass.draw(
+                                    *first_vertex..(*first_vertex + *vertex_count),
+                                    *first_instance..(*first_instance + *instance_count),
+                                );
+                            }
+                            RenderPassCmd::DrawIndexed {
+                                index_count,
+                                instance_count,
+                                first_index,
+                                base_vertex,
+                                first_instance,
+                            } => {
+                                pass.draw_indexed(
+                                    *first_index..(*first_index + *index_count),
+                                    *base_vertex,
+                                    *first_instance..(*first_instance + *instance_count),
+                                );
+                            }
+                            RenderPassCmd::DrawIndirect {
+                                indirect_buffer,
+                                indirect_offset,
+                            } => {
+                                let Some(BufferRecord::Valid(vb)) = client.buffers.get(indirect_buffer) else {
+                                    unreachable!()
+                                };
+                                pass.draw_indirect(&vb.buffer, *indirect_offset);
+                            }
+                            RenderPassCmd::DrawIndexedIndirect {
+                                indirect_buffer,
+                                indirect_offset,
+                            } => {
+                                let Some(BufferRecord::Valid(vb)) = client.buffers.get(indirect_buffer) else {
+                                    unreachable!()
+                                };
+                                pass.draw_indexed_indirect(&vb.buffer, *indirect_offset);
+                            }
+                            RenderPassCmd::PushDebugGroup(label) => pass.push_debug_group(label),
+                            RenderPassCmd::PopDebugGroup => pass.pop_debug_group(),
+                            RenderPassCmd::InsertDebugMarker(label) => pass.insert_debug_marker(label),
+                            RenderPassCmd::ValidationError(_) => {}
+                        }
+                    }
+                }
+                EncodedGpuCmd::CopyBufferToTexture {
+                    source,
+                    destination,
+                    copy_size,
+                } => {
+                    let Some(BufferRecord::Valid(vb)) = client.buffers.get(&source.buffer_id) else {
+                        unreachable!()
+                    };
+                    let Some(TextureRecord::Valid(vt)) = client.textures.get(&destination.texture_id) else {
+                        unreachable!()
+                    };
+                    encoder.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &vb.buffer,
+                            layout: Self::to_wgpu_texel_copy_layout(&source.layout),
+                        },
+                        Self::to_wgpu_texel_copy_texture(&vt.texture, destination),
+                        Self::to_wgpu_extent3d(copy_size),
+                    );
+                }
+                EncodedGpuCmd::CopyTextureToBuffer {
+                    source,
+                    destination,
+                    copy_size,
+                } => {
+                    let Some(TextureRecord::Valid(vt)) = client.textures.get(&source.texture_id) else {
+                        unreachable!()
+                    };
+                    let Some(BufferRecord::Valid(vb)) = client.buffers.get(&destination.buffer_id) else {
+                        unreachable!()
+                    };
+                    encoder.copy_texture_to_buffer(
+                        Self::to_wgpu_texel_copy_texture(&vt.texture, source),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &vb.buffer,
+                            layout: Self::to_wgpu_texel_copy_layout(&destination.layout),
+                        },
+                        Self::to_wgpu_extent3d(copy_size),
+                    );
+                }
+                EncodedGpuCmd::CopyTextureToTexture {
+                    source,
+                    destination,
+                    copy_size,
+                } => {
+                    let Some(TextureRecord::Valid(src_vt)) = client.textures.get(&source.texture_id) else {
+                        unreachable!()
+                    };
+                    let Some(TextureRecord::Valid(dst_vt)) = client.textures.get(&destination.texture_id) else {
+                        unreachable!()
+                    };
+                    encoder.copy_texture_to_texture(
+                        Self::to_wgpu_texel_copy_texture(&src_vt.texture, source),
+                        Self::to_wgpu_texel_copy_texture(&dst_vt.texture, destination),
+                        Self::to_wgpu_extent3d(copy_size),
+                    );
                 }
             }
         }

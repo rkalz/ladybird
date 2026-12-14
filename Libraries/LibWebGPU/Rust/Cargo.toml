@@ -15,5 +15,9 @@ naga = { version = "31", features = ["wgsl-in"] }
 pollster = "0.4"
 wgpu = { version = "31", default-features = false, features = ["wgsl", "metal", "vulkan"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat"] }
+
 [lints]
 workspace = true

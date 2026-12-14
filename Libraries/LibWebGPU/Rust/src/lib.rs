@@ -6,8 +6,11 @@
 
 //! Pure-Rust WebGPU runtime (`wgpu` + `naga`) for Ladybird's sandboxed `WebGPUServer`.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub mod macos_iosurface;
 pub mod quotas;
 pub mod runtime;
 pub mod shader_validation;
@@ -567,6 +570,441 @@ mod tests {
         rt.read_mapped_buffer(client, rb, 0, &mut got).unwrap();
         assert_eq!(got, [0x11, 0x22, 0x33, 0x44]);
 
+        rt.remove_client(client);
+    }
+
+    #[test]
+    fn render_pass_textures_samplers_bundles_and_quotas() {
+        use libwebgpu_wire::{
+            AddressMode, Color, ColorTargetStateDesc, CompareFunction, DepthStencilStateDesc, Extent3D, FilterMode,
+            FragmentStateDesc, LoadOp, MultisampleStateDesc, Origin3D, PrimitiveStateDesc, RenderBundleCmd,
+            RenderBundleCreateDesc, RenderBundleEncoderDesc, RenderBundleId, RenderPassCmd,
+            RenderPassColorAttachmentDesc, RenderPassDepthStencilAttachmentDesc, RenderPipelineDesc, RenderPipelineId,
+            SamplerDesc, SamplerId, StencilFaceStateDesc, StoreOp, TexelCopyBufferInfoDesc, TexelCopyBufferLayoutDesc,
+            TexelCopyTextureInfoDesc, TextureAspect, TextureDesc, TextureDimension, TextureFormat, TextureId,
+            TextureViewDesc, TextureViewId, VertexStateDesc, color_write, texture_usage,
+        };
+
+        let collector = Arc::new(EventCollector::default());
+        let rt = WebGpuRuntime::with_quota_config(
+            MemoryQuotaConfig {
+                max_device_bytes: 128 * 1024,
+                max_client_gpu_bytes: 256 * 1024,
+                max_client_slab_bytes: 64 * 1024,
+                max_in_flight_ops: 64,
+            },
+            collector.sink(),
+        );
+        let client = ClientId(9);
+        let adapter_id = AdapterId(1);
+        if rt
+            .request_adapter(client, adapter_id, PowerPreference::HighPerformance, false)
+            .is_none()
+        {
+            eprintln!("Skipping hardware render test: no GPU adapter visible in current sandbox");
+            return;
+        }
+        let dev_id = DeviceId(1);
+        let q_id = QueueId(1);
+        rt.request_device(client, adapter_id, dev_id, q_id, "render_dev", &[], &[])
+            .expect("request_device");
+
+        // 1. Texture quota enforcement & reclamation.
+        let huge_tex = TextureId(90);
+        rt.push_error_scope(client, dev_id, ErrorFilter::OutOfMemory);
+        rt.create_texture(
+            client,
+            dev_id,
+            huge_tex,
+            &TextureDesc {
+                label: "too_big".to_owned(),
+                size: Extent3D {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: texture_usage::RENDER_ATTACHMENT | texture_usage::COPY_SRC,
+                view_formats: Vec::new(),
+                texture_binding_view_dimension: None,
+            },
+        );
+        let oom_err = rt.pop_error_scope(client, dev_id).unwrap();
+        assert_eq!(oom_err.as_ref().map(|e| e.kind), Some(GpuErrorKind::OutOfMemory));
+
+        // 2. Render target + depth texture + sampled source texture.
+        let rt_tex = TextureId(1);
+        let rt_view = TextureViewId(1);
+        rt.create_texture(
+            client,
+            dev_id,
+            rt_tex,
+            &TextureDesc {
+                label: "rt".to_owned(),
+                size: Extent3D {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: texture_usage::RENDER_ATTACHMENT | texture_usage::COPY_SRC,
+                view_formats: Vec::new(),
+                texture_binding_view_dimension: None,
+            },
+        );
+        rt.create_texture_view(
+            client,
+            rt_tex,
+            rt_view,
+            &TextureViewDesc {
+                label: String::new(),
+                format: None,
+                dimension: None,
+                usage: 0,
+                aspect: TextureAspect::All,
+                base_mip_level: 0,
+                mip_level_count: None,
+                base_array_layer: 0,
+                array_layer_count: None,
+            },
+        );
+
+        let depth_tex = TextureId(2);
+        let depth_view = TextureViewId(2);
+        rt.create_texture(
+            client,
+            dev_id,
+            depth_tex,
+            &TextureDesc {
+                label: "depth".to_owned(),
+                size: Extent3D {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Depth24Plus,
+                usage: texture_usage::RENDER_ATTACHMENT,
+                view_formats: Vec::new(),
+                texture_binding_view_dimension: None,
+            },
+        );
+        rt.create_texture_view(
+            client,
+            depth_tex,
+            depth_view,
+            &TextureViewDesc {
+                label: String::new(),
+                format: None,
+                dimension: None,
+                usage: 0,
+                aspect: TextureAspect::DepthOnly,
+                base_mip_level: 0,
+                mip_level_count: None,
+                base_array_layer: 0,
+                array_layer_count: None,
+            },
+        );
+
+        let src_tex = TextureId(3);
+        let src_view = TextureViewId(3);
+        rt.create_texture(
+            client,
+            dev_id,
+            src_tex,
+            &TextureDesc {
+                label: "src".to_owned(),
+                size: Extent3D {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: texture_usage::TEXTURE_BINDING | texture_usage::COPY_DST,
+                view_formats: Vec::new(),
+                texture_binding_view_dimension: None,
+            },
+        );
+        rt.create_texture_view(
+            client,
+            src_tex,
+            src_view,
+            &TextureViewDesc {
+                label: String::new(),
+                format: None,
+                dimension: None,
+                usage: 0,
+                aspect: TextureAspect::All,
+                base_mip_level: 0,
+                mip_level_count: None,
+                base_array_layer: 0,
+                array_layer_count: None,
+            },
+        );
+
+        let sampler_id = SamplerId(1);
+        rt.create_sampler(
+            client,
+            dev_id,
+            sampler_id,
+            &SamplerDesc {
+                label: "nearest".to_owned(),
+                address_mode_u: AddressMode::ClampToEdge,
+                address_mode_v: AddressMode::ClampToEdge,
+                address_mode_w: AddressMode::ClampToEdge,
+                mag_filter: FilterMode::Nearest,
+                min_filter: FilterMode::Nearest,
+                mipmap_filter: FilterMode::Nearest,
+                lod_min_clamp: 0.0,
+                lod_max_clamp: 1.0,
+                compare: None,
+                max_anisotropy: 1,
+            },
+        );
+
+        let sm_id = ShaderModuleId(1);
+        rt.create_shader_module(
+            client,
+            dev_id,
+            sm_id,
+            "tri_tex",
+            r#"
+@group(0) @binding(0) var samp: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+
+@vertex fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4f {
+    var pos = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return vec4f(pos[idx], 0.5, 1.0);
+}
+
+@fragment fn fs() -> @location(0) vec4f {
+    return textureSample(tex, samp, vec2f(0.5, 0.5));
+}
+"#,
+        );
+
+        let rp_id = RenderPipelineId(1);
+        let auto_bgl = BindGroupLayoutId(1);
+        rt.create_render_pipeline(
+            client,
+            dev_id,
+            rp_id,
+            &RenderPipelineDesc {
+                label: "tri".to_owned(),
+                layout: PipelineLayoutChoice::Auto,
+                vertex: VertexStateDesc {
+                    module: sm_id,
+                    entry_point: None,
+                    constants: Vec::new(),
+                    buffers: Vec::new(),
+                },
+                primitive: PrimitiveStateDesc::default(),
+                depth_stencil: Some(DepthStencilStateDesc {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(CompareFunction::Less),
+                    stencil_front: StencilFaceStateDesc::default(),
+                    stencil_back: StencilFaceStateDesc::default(),
+                    stencil_read_mask: 0xFFFF_FFFF,
+                    stencil_write_mask: 0xFFFF_FFFF,
+                    depth_bias: 0,
+                    depth_bias_slope_scale: 0.0,
+                    depth_bias_clamp: 0.0,
+                }),
+                multisample: MultisampleStateDesc::default(),
+                fragment: Some(FragmentStateDesc {
+                    module: sm_id,
+                    entry_point: None,
+                    constants: Vec::new(),
+                    targets: vec![Some(ColorTargetStateDesc {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: color_write::ALL,
+                    })],
+                }),
+                auto_bind_group_layout_ids: vec![auto_bgl],
+            },
+        );
+
+        let bg_id = BindGroupId(1);
+        rt.create_bind_group(
+            client,
+            dev_id,
+            bg_id,
+            "bg",
+            auto_bgl,
+            &[
+                BindGroupEntryDesc {
+                    binding: 0,
+                    resource: BindGroupResourceDesc::Sampler(sampler_id),
+                },
+                BindGroupEntryDesc {
+                    binding: 1,
+                    resource: BindGroupResourceDesc::TextureView(src_view),
+                },
+            ],
+        );
+
+        let rb_id = RenderBundleId(1);
+        rt.create_render_bundle(
+            client,
+            dev_id,
+            rb_id,
+            &RenderBundleCreateDesc {
+                descriptor: RenderBundleEncoderDesc {
+                    label: "bundle".to_owned(),
+                    color_formats: vec![Some(TextureFormat::Rgba8Unorm)],
+                    depth_stencil_format: Some(TextureFormat::Depth24Plus),
+                    sample_count: 1,
+                    depth_read_only: false,
+                    stencil_read_only: false,
+                },
+                finish_label: String::new(),
+                commands: vec![
+                    RenderBundleCmd::SetPipeline(rp_id),
+                    RenderBundleCmd::SetBindGroup {
+                        index: 0,
+                        bind_group: Some(bg_id),
+                        dynamic_offsets: Vec::new(),
+                    },
+                    RenderBundleCmd::Draw {
+                        vertex_count: 3,
+                        instance_count: 1,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                ],
+            },
+        );
+
+        let readback_buf = BufferId(1);
+        rt.create_buffer(
+            client,
+            dev_id,
+            readback_buf,
+            "rb",
+            256 * 4,
+            buffer_usage::COPY_DST | buffer_usage::MAP_READ,
+            false,
+        );
+
+        // Write solid green [0, 255, 0, 255] into 2x2 src_tex and execute render bundle.
+        let green_2x2 = vec![0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255];
+        rt.submit_batch(
+            client,
+            q_id,
+            &SubmitBatch {
+                writes: vec![QueuedWriteOp::WriteTextureInline {
+                    destination: TexelCopyTextureInfoDesc {
+                        texture_id: src_tex,
+                        mip_level: 0,
+                        origin: Origin3D::default(),
+                        aspect: TextureAspect::All,
+                    },
+                    data: green_2x2,
+                    layout: TexelCopyBufferLayoutDesc {
+                        offset: 0,
+                        bytes_per_row: Some(8),
+                        rows_per_image: Some(2),
+                    },
+                    size: Extent3D {
+                        width: 2,
+                        height: 2,
+                        depth_or_array_layers: 1,
+                    },
+                }],
+                command_buffers: vec![EncodedCommandBuffer {
+                    label: "render".to_owned(),
+                    encoder_validation_error: None,
+                    commands: vec![
+                        EncodedGpuCmd::RenderPass {
+                            label: "rp".to_owned(),
+                            color_attachments: vec![Some(RenderPassColorAttachmentDesc {
+                                view: rt_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                clear_value: Color {
+                                    r: 1.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 1.0,
+                                },
+                                load_op: LoadOp::Clear,
+                                store_op: StoreOp::Store,
+                            })],
+                            depth_stencil_attachment: Some(RenderPassDepthStencilAttachmentDesc {
+                                view: depth_view,
+                                depth_clear_value: Some(1.0),
+                                depth_load_op: Some(LoadOp::Clear),
+                                depth_store_op: Some(StoreOp::Store),
+                                depth_read_only: false,
+                                stencil_clear_value: 0,
+                                stencil_load_op: None,
+                                stencil_store_op: None,
+                                stencil_read_only: true,
+                            }),
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            max_draw_count: 50_000_000,
+                            ops: vec![RenderPassCmd::ExecuteBundles(vec![rb_id])],
+                        },
+                        EncodedGpuCmd::CopyTextureToBuffer {
+                            source: TexelCopyTextureInfoDesc {
+                                texture_id: rt_tex,
+                                mip_level: 0,
+                                origin: Origin3D::default(),
+                                aspect: TextureAspect::All,
+                            },
+                            destination: TexelCopyBufferInfoDesc {
+                                buffer_id: readback_buf,
+                                layout: TexelCopyBufferLayoutDesc {
+                                    offset: 0,
+                                    bytes_per_row: Some(256),
+                                    rows_per_image: Some(4),
+                                },
+                            },
+                            copy_size: Extent3D {
+                                width: 4,
+                                height: 4,
+                                depth_or_array_layers: 1,
+                            },
+                        },
+                    ],
+                }],
+                command_buffer_ids: Vec::new(),
+            },
+        );
+
+        rt.map_buffer_async(client, 3001, readback_buf, map_mode::READ, 0, 256 * 4, None);
+        let st = collector.wait_for(|evs| {
+            evs.iter().find_map(|e| match e {
+                RuntimeEvent::MapAsyncComplete {
+                    request_id: 3001,
+                    status,
+                    ..
+                } => Some(*status),
+                _ => None,
+            })
+        });
+        assert_eq!(st, MapAsyncStatus::Success);
+        let mut px = [0u8; 4];
+        rt.read_mapped_buffer(client, readback_buf, 0, &mut px).unwrap();
+        assert_eq!(px, [0, 255, 0, 255]);
+
+        rt.destroy_texture(client, rt_tex);
+        rt.destroy_texture(client, depth_tex);
+        rt.destroy_texture(client, src_tex);
         rt.remove_client(client);
     }
 }

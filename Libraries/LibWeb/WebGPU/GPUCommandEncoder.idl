@@ -1,3 +1,23 @@
+// https://gpuweb.github.io/gpuweb/#dictdef-gputexelcopybufferlayout
+dictionary GPUTexelCopyBufferLayout {
+    GPUSize64 offset = 0;
+    GPUSize32 bytesPerRow;
+    GPUSize32 rowsPerImage;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gputexelcopybufferinfo
+dictionary GPUTexelCopyBufferInfo : GPUTexelCopyBufferLayout {
+    required GPUBuffer buffer;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gputexelcopytextureinfo
+dictionary GPUTexelCopyTextureInfo {
+    required GPUTexture texture;
+    GPUIntegerCoordinate mipLevel = 0;
+    GPUOrigin3D origin = {};
+    GPUTextureAspect aspect = "all";
+};
+
 // https://gpuweb.github.io/gpuweb/#dictdef-gpucommandencoderdescriptor
 dictionary GPUCommandEncoderDescriptor : GPUObjectDescriptorBase {
 };
@@ -5,10 +25,15 @@ dictionary GPUCommandEncoderDescriptor : GPUObjectDescriptorBase {
 // https://gpuweb.github.io/gpuweb/#gpucommandencoder
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUCommandEncoder {
+    GPURenderPassEncoder beginRenderPass(GPURenderPassDescriptor descriptor);
     GPUComputePassEncoder beginComputePass(optional GPUComputePassDescriptor descriptor = {});
 
     [ImplementedAs=copy_whole_buffer_to_buffer] undefined copyBufferToBuffer(GPUBuffer source, GPUBuffer destination, optional GPUSize64 size);
     [ImplementedAs=copy_buffer_to_buffer] undefined copyBufferToBuffer(GPUBuffer source, GPUSize64 sourceOffset, GPUBuffer destination, GPUSize64 destinationOffset, optional GPUSize64 size);
+
+    undefined copyBufferToTexture(GPUTexelCopyBufferInfo source, GPUTexelCopyTextureInfo destination, GPUExtent3D copySize);
+    undefined copyTextureToBuffer(GPUTexelCopyTextureInfo source, GPUTexelCopyBufferInfo destination, GPUExtent3D copySize);
+    undefined copyTextureToTexture(GPUTexelCopyTextureInfo source, GPUTexelCopyTextureInfo destination, GPUExtent3D copySize);
 
     undefined clearBuffer(GPUBuffer buffer, optional GPUSize64 offset = 0, optional GPUSize64 size);
 

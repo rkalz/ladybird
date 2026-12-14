@@ -33,6 +33,20 @@ endpoint WebGPUServer
     create_query_set(u64 device_id, u64 query_set_id, String label, u8 kind, u32 count) =|
     destroy_query_set(u64 query_set_id) =|
 
+    create_texture(u64 device_id, u64 texture_id, ByteBuffer encoded_desc) =|
+    destroy_texture(u64 texture_id) =|
+    create_texture_view(u64 texture_id, u64 view_id, ByteBuffer encoded_desc) =|
+    create_sampler(u64 device_id, u64 sampler_id, ByteBuffer encoded_desc) =|
+    create_render_pipeline(u64 device_id, u64 pipeline_id, ByteBuffer encoded_desc) =|
+    create_render_pipeline_async(u64 request_id, u64 device_id, u64 pipeline_id, ByteBuffer encoded_desc) =|
+    get_render_pipeline_bind_group_layout(u64 pipeline_id, u32 group_index, u64 out_layout_id) =|
+    create_render_bundle(u64 device_id, u64 bundle_id, ByteBuffer encoded_bundle) =|
+
+    register_shared_surface(u64 surface_id, WebGPU::SurfaceHandle surface, u32 width, u32 height, u32 bytes_per_row, u8 format) =|
+    unregister_shared_surface(u64 surface_id) =|
+    create_canvas_texture(u64 device_id, u64 texture_id, u64 surface_id, ByteBuffer encoded_desc) =|
+    present_canvas_texture(u64 device_id, u64 texture_id, u64 surface_id) => (bool ok)
+
     submit_batch(u64 queue_id, ByteBuffer encoded_batch) =|
     finish_command_encoder(u64 device_id, u64 command_buffer_id, ByteBuffer encoded_command_buffer) =|
     on_submitted_work_done(u64 request_id, u64 queue_id) =|

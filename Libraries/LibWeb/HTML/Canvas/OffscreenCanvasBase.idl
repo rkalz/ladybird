@@ -2,6 +2,6 @@
 typedef (OffscreenCanvasRenderingContext2D or 
          WebGLRenderingContext or 
 //FIXME: ImageBitmapRenderingContext or
-         WebGL2RenderingContext 
-//FIXME: GPUCanvasContext
+         WebGL2RenderingContext or
+         GPUCanvasContext
          ) OffscreenRenderingContext;

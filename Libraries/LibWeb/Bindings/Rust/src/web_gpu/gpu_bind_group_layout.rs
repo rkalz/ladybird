@@ -80,9 +80,26 @@ pub(crate) struct GPUStorageTextureBindingLayout {
     pub(crate) view_dimension: GPUTextureViewDimension,
 }
 
+impl From<GPUTextureViewDimension> for libwebgpu_wire::TextureViewDimension {
+    fn from(d: GPUTextureViewDimension) -> Self {
+        match d {
+            GPUTextureViewDimension::_1d => Self::D1,
+            GPUTextureViewDimension::_2d => Self::D2,
+            GPUTextureViewDimension::_2dArray => Self::D2Array,
+            GPUTextureViewDimension::Cube => Self::Cube,
+            GPUTextureViewDimension::CubeArray => Self::CubeArray,
+            GPUTextureViewDimension::_3d => Self::D3,
+        }
+    }
+}
+
+pub(crate) struct GPUExternalTextureBindingLayout;
+
 pub(crate) struct GPUBindGroupLayoutEntry {
     pub(crate) binding: u32,
     pub(crate) buffer: Option<GPUBufferBindingLayout>,
+    #[expect(dead_code, reason = "WebIDL dictionary member")]
+    pub(crate) external_texture: Option<GPUExternalTextureBindingLayout>,
     pub(crate) sampler: Option<GPUSamplerBindingLayout>,
     pub(crate) storage_texture: Option<GPUStorageTextureBindingLayout>,
     pub(crate) texture: Option<GPUTextureBindingLayout>,
@@ -106,51 +123,7 @@ fn view_dim_code(dim: GPUTextureViewDimension) -> u8 {
 }
 
 fn texture_format_name(fmt: GPUTextureFormat) -> &'static str {
-    match fmt {
-        GPUTextureFormat::R8unorm => "r8unorm",
-        GPUTextureFormat::R8snorm => "r8snorm",
-        GPUTextureFormat::R8uint => "r8uint",
-        GPUTextureFormat::R8sint => "r8sint",
-        GPUTextureFormat::R16uint => "r16uint",
-        GPUTextureFormat::R16sint => "r16sint",
-        GPUTextureFormat::R16float => "r16float",
-        GPUTextureFormat::Rg8unorm => "rg8unorm",
-        GPUTextureFormat::Rg8snorm => "rg8snorm",
-        GPUTextureFormat::Rg8uint => "rg8uint",
-        GPUTextureFormat::Rg8sint => "rg8sint",
-        GPUTextureFormat::R32uint => "r32uint",
-        GPUTextureFormat::R32sint => "r32sint",
-        GPUTextureFormat::R32float => "r32float",
-        GPUTextureFormat::Rg16uint => "rg16uint",
-        GPUTextureFormat::Rg16sint => "rg16sint",
-        GPUTextureFormat::Rg16float => "rg16float",
-        GPUTextureFormat::Rgba8unorm => "rgba8unorm",
-        GPUTextureFormat::Rgba8unormSrgb => "rgba8unorm-srgb",
-        GPUTextureFormat::Rgba8snorm => "rgba8snorm",
-        GPUTextureFormat::Rgba8uint => "rgba8uint",
-        GPUTextureFormat::Rgba8sint => "rgba8sint",
-        GPUTextureFormat::Bgra8unorm => "bgra8unorm",
-        GPUTextureFormat::Bgra8unormSrgb => "bgra8unorm-srgb",
-        GPUTextureFormat::Rgb9e5ufloat => "rgb9e5ufloat",
-        GPUTextureFormat::Rgb10a2uint => "rgb10a2uint",
-        GPUTextureFormat::Rgb10a2unorm => "rgb10a2unorm",
-        GPUTextureFormat::Rg11b10ufloat => "rg11b10ufloat",
-        GPUTextureFormat::Rg32uint => "rg32uint",
-        GPUTextureFormat::Rg32sint => "rg32sint",
-        GPUTextureFormat::Rg32float => "rg32float",
-        GPUTextureFormat::Rgba16uint => "rgba16uint",
-        GPUTextureFormat::Rgba16sint => "rgba16sint",
-        GPUTextureFormat::Rgba16float => "rgba16float",
-        GPUTextureFormat::Rgba32uint => "rgba32uint",
-        GPUTextureFormat::Rgba32sint => "rgba32sint",
-        GPUTextureFormat::Rgba32float => "rgba32float",
-        GPUTextureFormat::Stencil8 => "stencil8",
-        GPUTextureFormat::Depth16unorm => "depth16unorm",
-        GPUTextureFormat::Depth24plus => "depth24plus",
-        GPUTextureFormat::Depth24plusStencil8 => "depth24plus-stencil8",
-        GPUTextureFormat::Depth32float => "depth32float",
-        GPUTextureFormat::Depth32floatStencil8 => "depth32float-stencil8",
-    }
+    libwebgpu_wire::TextureFormat::from(fmt).as_webgpu_str()
 }
 
 pub(crate) fn convert_layout_entries(

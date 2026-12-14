@@ -17,7 +17,11 @@ use crate::web_gpu::LabelSlot;
 use crate::web_gpu::gpu_bind_group_layout::GPUBindGroupLayout;
 use crate::web_gpu::gpu_buffer::GPUBuffer;
 use crate::web_gpu::gpu_device::GPUDevice;
+use crate::web_gpu::gpu_external_texture::GPUExternalTexture;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
+use crate::web_gpu::gpu_sampler::GPUSampler;
+use crate::web_gpu::gpu_texture::GPUTexture;
+use crate::web_gpu::gpu_texture_view::GPUTextureView;
 
 #[derive(Clone, Trace)]
 pub(crate) struct GPUBufferBinding {
@@ -28,8 +32,12 @@ pub(crate) struct GPUBufferBinding {
 
 #[derive(Clone, Trace)]
 pub(crate) enum GPUBindingResource {
-    GPUBufferBinding(GPUBufferBinding),
+    GPUSampler(Ref<GPUSampler>),
+    GPUTexture(Ref<GPUTexture>),
+    GPUTextureView(Ref<GPUTextureView>),
     GPUBuffer(Ref<GPUBuffer>),
+    GPUBufferBinding(GPUBufferBinding),
+    GPUExternalTexture(Ref<GPUExternalTexture>),
 }
 
 #[derive(Clone, Trace)]

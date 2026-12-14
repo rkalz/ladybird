@@ -5,6 +5,7 @@ endpoint WebGPUClient
     pop_error_scope_response(u64 request_id, u8 status, u8 error_kind, String error_message) =|
     compilation_info_response(u64 request_id, Vector<String> messages, Vector<u8> kinds, Vector<u64> line_nums, Vector<u64> line_poses, Vector<u64> offsets, Vector<u64> lengths) =|
     compute_pipeline_async_response(u64 request_id, u8 status, String error_message) =|
+    render_pipeline_async_response(u64 request_id, u8 status, String error_message) =|
     map_buffer_complete(u64 request_id, u64 buffer_id, u8 status, String error_message) =|
     submitted_work_done(u64 request_id) =|
     uncaptured_error(u64 device_id, u8 error_kind, String error_message) =|

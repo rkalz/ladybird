@@ -1,3 +1,18 @@
+typedef (ImageBitmap or ImageData or HTMLImageElement or HTMLVideoElement or HTMLCanvasElement or OffscreenCanvas) GPUCopyExternalImageSource;
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucopyexternalimagesourceinfo
+dictionary GPUCopyExternalImageSourceInfo {
+    required GPUCopyExternalImageSource source;
+    GPUOrigin2D origin = {};
+    boolean flipY = false;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucopyexternalimagedestinfo
+dictionary GPUCopyExternalImageDestInfo : GPUTexelCopyTextureInfo {
+    PredefinedColorSpace colorSpace = "srgb";
+    boolean premultipliedAlpha = false;
+};
+
 // https://gpuweb.github.io/gpuweb/#gpuqueue
 [Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
 interface GPUQueue {
@@ -6,6 +21,8 @@ interface GPUQueue {
     Promise<undefined> onSubmittedWorkDone();
 
     undefined writeBuffer(GPUBuffer buffer, GPUSize64 bufferOffset, AllowSharedBufferSource data, optional GPUSize64 dataOffset = 0, optional GPUSize64 size);
+    undefined writeTexture(GPUTexelCopyTextureInfo destination, AllowSharedBufferSource data, GPUTexelCopyBufferLayout dataLayout, GPUExtent3D size);
+    undefined copyExternalImageToTexture(GPUCopyExternalImageSourceInfo source, GPUCopyExternalImageDestInfo destination, GPUExtent3D copySize);
 };
 
 GPUQueue includes GPUObjectBase;

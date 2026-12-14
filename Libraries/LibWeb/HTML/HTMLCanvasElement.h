@@ -22,7 +22,7 @@ class HTMLCanvasElement final
     WEB_WRAPPABLE(HTMLCanvasElement, HTMLElement);
 
 public:
-    using RenderingContext = Variant<GC::Ref<CanvasRenderingContext2D>, GC::Ref<WebGL::WebGLRenderingContext>, GC::Ref<WebGL::WebGL2RenderingContext>, GC::Ref<ImageBitmapRenderingContext>, Empty>;
+    using RenderingContext = Variant<GC::Ref<CanvasRenderingContext2D>, GC::Ref<WebGL::WebGLRenderingContext>, GC::Ref<WebGL::WebGL2RenderingContext>, GC::Ref<ImageBitmapRenderingContext>, GC::Ref<WebGPU::GPUCanvasContext>, Empty>;
 
     virtual ~HTMLCanvasElement() override;
 
@@ -31,6 +31,7 @@ public:
     virtual Canvas2DContextBase* canvas_2d_context() const override;
     virtual WebGL::WebGLRenderingContextBase* canvas_webgl_context() const override;
     virtual ImageBitmapRenderingContext* canvas_bitmap_renderer_context() const override;
+    virtual WebGPU::GPUCanvasContext* canvas_webgpu_context() const override;
     virtual Page& canvas_page() override;
     virtual DOM::EventTarget& canvas_event_target() override { return *this; }
     virtual EnvironmentSettingsObject& canvas_relevant_settings_object() const override;

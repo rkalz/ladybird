@@ -64,6 +64,10 @@ dictionary GPUStorageTextureBindingLayout {
     GPUTextureViewDimension viewDimension = "2d";
 };
 
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuexternaltexturebindinglayout
+dictionary GPUExternalTextureBindingLayout {
+};
+
 // https://gpuweb.github.io/gpuweb/#dictdef-gpubindgrouplayoutentry
 dictionary GPUBindGroupLayoutEntry {
     required GPUIndex32 binding;
@@ -73,6 +77,7 @@ dictionary GPUBindGroupLayoutEntry {
     GPUSamplerBindingLayout sampler;
     GPUTextureBindingLayout texture;
     GPUStorageTextureBindingLayout storageTexture;
+    GPUExternalTextureBindingLayout externalTexture;
 };
 
 // https://gpuweb.github.io/gpuweb/#dictdef-gpubindgrouplayoutdescriptor

@@ -1,0 +1,18 @@
+createRenderPipelineAsync ok: true
+render pass pixel: 255,0,0,255
+bundle+sampler pixel: 0,255,0,255
+copyExternalImage ImageData flipY (0,0): 70,80,90,255
+copyExternalImage ImageBitmap (0,0): 10,20,30,255
+copyExternalImage 2D canvas: 0,0,255,255
+preferredCanvasFormat valid: true
+canvas.getContext('webgpu') instanceof GPUCanvasContext: true
+gpuCtx.canvas === gpuCanvas: true
+getConfiguration format match: true
+16x16 canvas drawImage pixel: 0,255,0,255
+8x8 shm canvas pixel: 0,0,255,255
+rgba16float canvas pixel: 255,255,0,255
+after unconfigure: null
+OffscreenCanvas.getContext('webgpu') instanceof GPUCanvasContext: true
+ocCtx.canvas === oc: true
+transferToImageBitmap size: 16x16
+OffscreenCanvas pixel: 255,0,255,255

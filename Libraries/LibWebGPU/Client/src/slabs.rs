@@ -23,7 +23,6 @@ pub const MAX_PACKED_READBACK_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Dedicated upload slabs larger than 16 MiB are unregistered after submission
 /// so resting shared-memory footprint stays compact.
-
 struct UploadRingSlab {
     slab_id: SlabId,
     capacity: usize,

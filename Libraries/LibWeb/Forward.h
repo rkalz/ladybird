@@ -1028,6 +1028,13 @@ class WebGLRenderingContextBase;
 
 }
 
+namespace Web::WebGPU {
+
+class GPUCanvasContext;
+class GPUPipelineError;
+
+}
+
 namespace Web::WebIDL {
 
 class CallbackType;

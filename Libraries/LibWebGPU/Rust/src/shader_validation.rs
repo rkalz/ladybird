@@ -35,8 +35,16 @@ pub struct ComputeEntryPointInfo {
 }
 
 #[derive(Clone, Debug)]
+pub struct ShaderEntryPointInfo {
+    pub name: String,
+    pub max_bind_group_used: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ValidatedWgslModule {
     pub compute_entry_points: Vec<ComputeEntryPointInfo>,
+    pub vertex_entry_points: Vec<ShaderEntryPointInfo>,
+    pub fragment_entry_points: Vec<ShaderEntryPointInfo>,
     pub overrides: Vec<OverrideInfo>,
     pub messages: Vec<CompilationMessageRecord>,
 }
@@ -318,10 +326,9 @@ pub fn validate_wgsl_shader(
     };
 
     let mut compute_entry_points = Vec::new();
+    let mut vertex_entry_points = Vec::new();
+    let mut fragment_entry_points = Vec::new();
     for (ep_idx, ep) in module.entry_points.iter().enumerate() {
-        if ep.stage != naga::ShaderStage::Compute {
-            continue;
-        }
         let ep_info = module_info.get_entry_point(ep_idx);
         let mut workgroup_storage_bytes: u64 = 0;
         let mut max_bind_group_used: Option<u32> = None;
@@ -330,7 +337,7 @@ pub fn validate_wgsl_shader(
             if ep_info[gv_handle].is_empty() {
                 continue;
             }
-            if gv.space == naga::AddressSpace::WorkGroup {
+            if ep.stage == naga::ShaderStage::Compute && gv.space == naga::AddressSpace::WorkGroup {
                 workgroup_storage_bytes =
                     workgroup_storage_bytes.saturating_add(compute_type_byte_size(&module, gv.ty));
             }
@@ -339,17 +346,34 @@ pub fn validate_wgsl_shader(
             }
         }
 
-        let has_workgroup_size_overrides = ep
-            .workgroup_size_overrides
-            .map_or([false; 3], |arr| arr.map(|o| o.is_some()));
+        match ep.stage {
+            naga::ShaderStage::Compute => {
+                let has_workgroup_size_overrides = ep
+                    .workgroup_size_overrides
+                    .map_or([false; 3], |arr| arr.map(|o| o.is_some()));
 
-        compute_entry_points.push(ComputeEntryPointInfo {
-            name: ep.name.clone(),
-            workgroup_size: ep.workgroup_size,
-            has_workgroup_size_overrides,
-            workgroup_storage_bytes,
-            max_bind_group_used,
-        });
+                compute_entry_points.push(ComputeEntryPointInfo {
+                    name: ep.name.clone(),
+                    workgroup_size: ep.workgroup_size,
+                    has_workgroup_size_overrides,
+                    workgroup_storage_bytes,
+                    max_bind_group_used,
+                });
+            }
+            naga::ShaderStage::Vertex => {
+                vertex_entry_points.push(ShaderEntryPointInfo {
+                    name: ep.name.clone(),
+                    max_bind_group_used,
+                });
+            }
+            naga::ShaderStage::Fragment => {
+                fragment_entry_points.push(ShaderEntryPointInfo {
+                    name: ep.name.clone(),
+                    max_bind_group_used,
+                });
+            }
+            _ => {}
+        }
     }
 
     let mut overrides = Vec::new();
@@ -373,6 +397,8 @@ pub fn validate_wgsl_shader(
 
     Ok(ValidatedWgslModule {
         compute_entry_points,
+        vertex_entry_points,
+        fragment_entry_points,
         overrides,
         messages: Vec::new(),
     })
@@ -476,5 +502,39 @@ pub fn validate_compute_entry_point<'a>(
         ));
     }
 
+    Ok(ep)
+}
+
+pub fn validate_render_entry_point<'a>(
+    entry_points: &'a [ShaderEntryPointInfo],
+    stage_name: &str,
+    requested_entry_point: Option<&str>,
+    limits: &WebGpuLimits,
+) -> Result<&'a ShaderEntryPointInfo, String> {
+    let ep = match requested_entry_point {
+        Some(name) => entry_points
+            .iter()
+            .find(|ep| ep.name == name)
+            .ok_or_else(|| format!("{stage_name} entry point '{name}' not found in shader module"))?,
+        None => {
+            if entry_points.len() == 1 {
+                &entry_points[0]
+            } else if entry_points.is_empty() {
+                return Err(format!("Shader module contains no {stage_name} entry point"));
+            } else {
+                return Err(format!(
+                    "Shader module has multiple {stage_name} entry points; entryPoint must be specified"
+                ));
+            }
+        }
+    };
+    if let Some(max_group) = ep.max_bind_group_used
+        && max_group >= limits.max_bind_groups
+    {
+        return Err(format!(
+            "{stage_name} shader uses bind group {max_group}, exceeding device maxBindGroups={}",
+            limits.max_bind_groups
+        ));
+    }
     Ok(ep)
 }

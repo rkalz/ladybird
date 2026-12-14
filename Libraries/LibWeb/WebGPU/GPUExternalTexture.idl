@@ -1,0 +1,13 @@
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuexternaltexturedescriptor
+dictionary GPUExternalTextureDescriptor : GPUObjectDescriptorBase {
+    // FIXME: (HTMLVideoElement or VideoFrame)
+    required HTMLVideoElement source;
+    PredefinedColorSpace colorSpace = "srgb";
+};
+
+// https://gpuweb.github.io/gpuweb/#gpuexternaltexture
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUExternalTexture {
+};
+
+GPUExternalTexture includes GPUObjectBase;
