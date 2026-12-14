@@ -1,0 +1,18 @@
+// https://www.w3.org/TR/webgpu/#enumdef-gpuautolayoutmode
+enum GPUAutoLayoutMode {
+    "auto",
+};
+
+typedef (GPUPipelineLayout or GPUAutoLayoutMode) GPUPipelineLayoutOrAutoLayoutMode;
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpupipelinelayoutdescriptor
+dictionary GPUPipelineLayoutDescriptor : GPUObjectDescriptorBase {
+    required sequence<GPUBindGroupLayout?> bindGroupLayouts;
+};
+
+// https://www.w3.org/TR/webgpu/#gpupipelinelayout
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUPipelineLayout {
+};
+
+GPUPipelineLayout includes GPUObjectBase;

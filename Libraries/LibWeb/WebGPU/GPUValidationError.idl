@@ -1,0 +1,5 @@
+// https://www.w3.org/TR/webgpu/#gpuvalidationerror
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUValidationError : GPUError {
+    constructor(DOMString message);
+};

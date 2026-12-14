@@ -1,0 +1,26 @@
+typedef double GPUPipelineConstantValue;
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpuprogrammablestage
+dictionary GPUProgrammableStage {
+    required GPUShaderModule module;
+    USVString entryPoint;
+    record<USVString, GPUPipelineConstantValue> constants = {};
+};
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpupipelinedescriptorbase
+dictionary GPUPipelineDescriptorBase : GPUObjectDescriptorBase {
+    required GPUPipelineLayoutOrAutoLayoutMode layout;
+};
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpucomputepipelinedescriptor
+dictionary GPUComputePipelineDescriptor : GPUPipelineDescriptorBase {
+    required GPUProgrammableStage compute;
+};
+
+// https://www.w3.org/TR/webgpu/#gpucomputepipeline
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUComputePipeline {
+    GPUBindGroupLayout getBindGroupLayout(unsigned long index);
+};
+
+GPUComputePipeline includes GPUObjectBase;

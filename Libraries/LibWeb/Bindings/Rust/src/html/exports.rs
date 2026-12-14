@@ -292,6 +292,7 @@ pub extern "C" fn web_rust_shut_down_agent() {
     crate::indexed_db::internal::storage::shut_down_storage();
     crate::permissions_api::permission_store::forget_statuses_of_this_agent();
     crate::web_locks::agent::shut_down();
+    libwebgpu_client::WebGpuClient::forget_client_of_this_thread();
 }
 
 /// Steps 6 to 9 of BroadcastChannel's postMessage(), for a message that another process posted, whose channel name

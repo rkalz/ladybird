@@ -28,6 +28,8 @@ use crate::media_capabilities_api::media_capabilities::{self, MediaCapabilities}
 use crate::permissions_api::permissions::Permissions;
 use crate::service_worker::service_worker_container::ServiceWorkerContainer;
 use crate::storage_api::storage_manager::StorageManager;
+use crate::web_gpu::gpu::GPU;
+use crate::web_gpu::navigator_gpu;
 use crate::web_locks::lock_manager::LockManager;
 
 // https://html.spec.whatwg.org/multipage/workers.html#workernavigator
@@ -40,6 +42,9 @@ pub(crate) struct WorkerNavigator {
 
     // https://w3c.github.io/permissions/#navigator-and-workernavigator-extension
     permissions: OnceCell<Ref<Permissions>>,
+
+    // https://www.w3.org/TR/webgpu/#navigatorgpu
+    gpu: OnceCell<Ref<GPU>>,
 }
 
 impl Wrappable for WorkerNavigator {}
@@ -66,6 +71,10 @@ impl WorkerNavigator {
 
     pub(crate) fn permissions(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Permissions>> {
         Ok(*self.permissions.get_or_init(|| allocate(cx.vm(), |_| Permissions)))
+    }
+
+    pub(crate) fn gpu(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<GPU>> {
+        Ok(*self.gpu.get_or_init(|| navigator_gpu::create_gpu(cx.vm())))
     }
 
     pub(crate) fn app_code_name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
@@ -156,5 +165,6 @@ pub extern "C" fn web_rust_worker_navigator_create(global_scope: *mut c_void) ->
         global_scope,
         media_capabilities: OnceCell::new(),
         permissions: OnceCell::new(),
+        gpu: OnceCell::new(),
     }))
 }

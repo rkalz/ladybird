@@ -1,0 +1,29 @@
+// https://www.w3.org/TR/webgpu/#enumdef-gpubuffermapstate
+enum GPUBufferMapState {
+    "unmapped",
+    "pending",
+    "mapped",
+};
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpubufferdescriptor
+dictionary GPUBufferDescriptor : GPUObjectDescriptorBase {
+    required GPUSize64 size;
+    required GPUBufferUsageFlags usage;
+    boolean mappedAtCreation = false;
+};
+
+// https://www.w3.org/TR/webgpu/#gpubuffer
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUBuffer {
+    readonly attribute GPUSize64Out size;
+    readonly attribute GPUFlagsConstant usage;
+    readonly attribute GPUBufferMapState mapState;
+
+    Promise<undefined> mapAsync(GPUMapModeFlags mode, optional GPUSize64 offset = 0, optional GPUSize64 size);
+    ArrayBuffer getMappedRange(optional GPUSize64 offset = 0, optional GPUSize64 size);
+    undefined unmap();
+
+    undefined destroy();
+};
+
+GPUBuffer includes GPUObjectBase;

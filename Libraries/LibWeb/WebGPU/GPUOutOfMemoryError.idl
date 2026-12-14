@@ -1,0 +1,5 @@
+// https://www.w3.org/TR/webgpu/#gpuoutofmemoryerror
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUOutOfMemoryError : GPUError {
+    constructor(DOMString message);
+};

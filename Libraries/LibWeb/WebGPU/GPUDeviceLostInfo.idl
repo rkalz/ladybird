@@ -1,0 +1,12 @@
+// https://www.w3.org/TR/webgpu/#enumdef-gpudevicelostreason
+enum GPUDeviceLostReason {
+    "unknown",
+    "destroyed",
+};
+
+// https://www.w3.org/TR/webgpu/#gpudevicelostinfo
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUDeviceLostInfo {
+    readonly attribute GPUDeviceLostReason reason;
+    readonly attribute DOMString message;
+};

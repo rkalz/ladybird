@@ -1,0 +1,11 @@
+// https://www.w3.org/TR/webgpu/#dictdef-gpuuncapturederrorinit
+dictionary GPUUncapturedErrorEventInit : EventInit {
+    required GPUError error;
+};
+
+// https://www.w3.org/TR/webgpu/#gpuuncapturederrorevent
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUUncapturedErrorEvent : Event {
+    constructor(DOMString type, GPUUncapturedErrorEventInit gpuUncapturedErrorEventInitDict);
+    [SameObject, ReturnsJSValue] readonly attribute GPUError error;
+};

@@ -1,0 +1,12 @@
+// https://www.w3.org/TR/webgpu/#enumdef-gpuerrorfilter
+enum GPUErrorFilter {
+    "validation",
+    "out-of-memory",
+    "internal",
+};
+
+// https://www.w3.org/TR/webgpu/#gpuerror
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUError {
+    readonly attribute DOMString message;
+};

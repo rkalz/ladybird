@@ -165,6 +165,12 @@ class MediaStreamTrack;
 
 }
 
+namespace Web::WebGPU {
+
+class GPUPipelineError;
+
+}
+
 namespace Web::WebRTC {
 
 class RTCDataChannel;

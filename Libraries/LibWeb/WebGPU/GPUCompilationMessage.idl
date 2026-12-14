@@ -1,0 +1,17 @@
+// https://www.w3.org/TR/webgpu/#enumdef-gpucompilationmessagetype
+enum GPUCompilationMessageType {
+    "error",
+    "warning",
+    "info",
+};
+
+// https://www.w3.org/TR/webgpu/#gpucompilationmessage
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUCompilationMessage {
+    readonly attribute DOMString message;
+    readonly attribute GPUCompilationMessageType type;
+    readonly attribute unsigned long long lineNum;
+    readonly attribute unsigned long long linePos;
+    readonly attribute unsigned long long offset;
+    readonly attribute unsigned long long length;
+};

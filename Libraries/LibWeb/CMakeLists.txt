@@ -409,7 +409,6 @@ set(SOURCES
     MediaClient/RemoteLiveSource.cpp
     MediaClient/RemoteMediaStream.cpp
     MediaClient/RemotePlaybackManager.cpp
-    WebGPUClient/Client.cpp
     MediaClient/StreamFormatTracker.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
@@ -539,6 +538,8 @@ set(SOURCES
     WebExtensions/ContentScripts.cpp
     WebExtensions/ExtensionAPI.cpp
     WebGL/WebGLRenderingContextBase.cpp
+    WebGPU/GPUPipelineError.cpp
+    WebGPUClient/Client.cpp
     WebIDL/AbstractOperations.cpp
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp

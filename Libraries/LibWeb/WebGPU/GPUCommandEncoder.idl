@@ -1,0 +1,25 @@
+// https://www.w3.org/TR/webgpu/#dictdef-gpucommandencoderdescriptor
+dictionary GPUCommandEncoderDescriptor : GPUObjectDescriptorBase {
+};
+
+// https://www.w3.org/TR/webgpu/#gpucommandencoder
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUCommandEncoder {
+    GPUComputePassEncoder beginComputePass(optional GPUComputePassDescriptor descriptor = {});
+
+    [ImplementedAs=copy_whole_buffer_to_buffer] undefined copyBufferToBuffer(GPUBuffer source, GPUBuffer destination, optional GPUSize64 size);
+    [ImplementedAs=copy_buffer_to_buffer] undefined copyBufferToBuffer(GPUBuffer source, GPUSize64 sourceOffset, GPUBuffer destination, GPUSize64 destinationOffset, optional GPUSize64 size);
+
+    undefined clearBuffer(GPUBuffer buffer, optional GPUSize64 offset = 0, optional GPUSize64 size);
+
+    undefined resolveQuerySet(GPUQuerySet querySet, GPUSize32 firstQuery, GPUSize32 queryCount, GPUBuffer destination, GPUSize64 destinationOffset);
+    undefined writeTimestamp(GPUQuerySet querySet, GPUSize32 queryIndex);
+
+    undefined pushDebugGroup(USVString groupLabel);
+    undefined popDebugGroup();
+    undefined insertDebugMarker(USVString markerLabel);
+
+    GPUCommandBuffer finish(optional GPUCommandBufferDescriptor descriptor = {});
+};
+
+GPUCommandEncoder includes GPUObjectBase;

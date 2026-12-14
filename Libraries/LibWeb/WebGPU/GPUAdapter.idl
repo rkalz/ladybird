@@ -1,0 +1,21 @@
+// https://www.w3.org/TR/webgpu/#dictdef-gpuqueuedescriptor
+dictionary GPUQueueDescriptor : GPUObjectDescriptorBase {
+};
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpudevicedescriptor
+dictionary GPUDeviceDescriptor : GPUObjectDescriptorBase {
+    sequence<DOMString> requiredFeatures = [];
+    record<DOMString, (GPUSize64 or undefined)> requiredLimits = {};
+    GPUQueueDescriptor defaultQueue = {};
+};
+
+// https://www.w3.org/TR/webgpu/#gpuadapter
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUAdapter {
+    [SameObject] readonly attribute GPUSupportedFeatures features;
+    [SameObject] readonly attribute GPUSupportedLimits limits;
+    [SameObject] readonly attribute GPUAdapterInfo info;
+    readonly attribute boolean isFallbackAdapter;
+
+    Promise<GPUDevice> requestDevice(optional GPUDeviceDescriptor descriptor = {});
+};

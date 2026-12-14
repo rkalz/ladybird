@@ -1,0 +1,6 @@
+// https://www.w3.org/TR/webgpu/#namespacedef-gpumapmode
+[Exposed=(Window, Worker), ImplementedIn=Rust]
+namespace GPUMapMode {
+    const GPUFlagsConstant READ = 0x0001;
+    const GPUFlagsConstant WRITE = 0x0002;
+};

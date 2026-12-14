@@ -1,0 +1,22 @@
+// https://www.w3.org/TR/webgpu/#enumdef-gpuquerytype
+enum GPUQueryType {
+    "occlusion",
+    "timestamp",
+};
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpuquerysetdescriptor
+dictionary GPUQuerySetDescriptor : GPUObjectDescriptorBase {
+    required GPUQueryType type;
+    required GPUSize32 count;
+};
+
+// https://www.w3.org/TR/webgpu/#gpuqueryset
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUQuerySet {
+    readonly attribute GPUQueryType type;
+    readonly attribute GPUSize32Out count;
+
+    undefined destroy();
+};
+
+GPUQuerySet includes GPUObjectBase;

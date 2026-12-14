@@ -81,6 +81,7 @@ Navigator includes NavigatorAutomationInformation;
 Navigator includes NavigatorStorage;
 Navigator includes NavigatorLocks;
 Navigator includes NavigatorDeviceMemory;
+Navigator includes NavigatorGPU;
 
 // https://w3c.github.io/mediacapture-main/#dom-navigatorusermediasuccesscallback
 callback NavigatorUserMediaSuccessCallback = undefined (MediaStream stream);

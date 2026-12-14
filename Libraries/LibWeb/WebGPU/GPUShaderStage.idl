@@ -1,0 +1,7 @@
+// https://www.w3.org/TR/webgpu/#namespacedef-gpushaderstage
+[Exposed=(Window, Worker), ImplementedIn=Rust]
+namespace GPUShaderStage {
+    const GPUFlagsConstant VERTEX = 0x1;
+    const GPUFlagsConstant FRAGMENT = 0x2;
+    const GPUFlagsConstant COMPUTE = 0x4;
+};

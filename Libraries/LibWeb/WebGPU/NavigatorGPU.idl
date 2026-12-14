@@ -1,0 +1,4 @@
+// https://www.w3.org/TR/webgpu/#navigatorgpu
+interface mixin NavigatorGPU {
+    [SameObject, SecureContext, ImplementedIn=Rust] readonly attribute GPU gpu;
+};

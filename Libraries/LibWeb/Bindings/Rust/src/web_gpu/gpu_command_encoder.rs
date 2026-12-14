@@ -1,0 +1,433 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! GPUCommandEncoder, https://www.w3.org/TR/webgpu/#gpucommandencoder
+
+use core::cell::RefCell;
+
+use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libwebgpu_wire::{
+    ComputePassCmd, ComputePassTimestampWritesDesc, EncodedCommandBuffer, EncodedGpuCmd, MAX_COMMANDS_PER_BUFFER,
+};
+
+use crate::bindings::WebIdlResult;
+use crate::bindings::conversions::UsvString;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::web_gpu::LabelSlot;
+use crate::web_gpu::gpu_buffer::GPUBuffer;
+use crate::web_gpu::gpu_command_buffer::{GPUCommandBuffer, GPUCommandBufferDescriptor};
+use crate::web_gpu::gpu_compute_pass_encoder::{GPUComputePassDescriptor, GPUComputePassEncoder};
+use crate::web_gpu::gpu_device::GPUDevice;
+use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
+use crate::web_gpu::gpu_query_set::GPUQuerySet;
+
+pub(crate) struct GPUCommandEncoderDescriptor {
+    pub(crate) parent: GPUObjectDescriptorBase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EncoderStatus {
+    Open,
+    Locked,
+    Ended,
+}
+
+struct CommandEncoderState {
+    status: EncoderStatus,
+    validation_error: Option<String>,
+    debug_group_depth: u32,
+    commands: Vec<EncodedGpuCmd>,
+}
+
+#[derive(Trace)]
+pub(crate) struct GPUCommandEncoder {
+    device: Ref<GPUDevice>,
+    referenced_buffers: GcRefCell<Vec<Ref<GPUBuffer>>>,
+    #[gc(untraced)]
+    state: RefCell<CommandEncoderState>,
+    #[gc(untraced)]
+    label: LabelSlot,
+}
+
+impl Wrappable for GPUCommandEncoder {}
+
+impl GPUCommandEncoder {
+    pub(crate) fn create(vm: &Vm, device: Ref<GPUDevice>, label: &UsvString) -> Ref<Self> {
+        allocate(vm, |_| Self {
+            device,
+            referenced_buffers: GcRefCell::new(Vec::new()),
+            state: RefCell::new(CommandEncoderState {
+                status: EncoderStatus::Open,
+                validation_error: None,
+                debug_group_depth: 0,
+                commands: Vec::with_capacity(8),
+            }),
+            label: LabelSlot::new(label),
+        })
+    }
+
+    pub(crate) fn device(&self) -> Ref<GPUDevice> {
+        self.device
+    }
+
+    pub(crate) fn track_buffer(&self, vm: &Vm, buffer: Ref<GPUBuffer>) {
+        let mut refs = self.referenced_buffers.borrow_mut(vm);
+        if !refs.contains(&buffer) {
+            refs.push(buffer);
+        }
+    }
+
+    pub(crate) fn poison_from_pass(&self, reason: &str) {
+        let mut st = self.state.borrow_mut();
+        if st.validation_error.is_none() {
+            st.validation_error = Some(reason.to_owned());
+        }
+        if st.status == EncoderStatus::Locked {
+            st.status = EncoderStatus::Open;
+        }
+    }
+
+    pub(crate) fn complete_compute_pass(
+        &self,
+        timestamp_writes: Option<ComputePassTimestampWritesDesc>,
+        ops: Vec<ComputePassCmd>,
+        pass_error: Option<String>,
+    ) {
+        let mut st = self.state.borrow_mut();
+        if st.status == EncoderStatus::Locked {
+            st.status = EncoderStatus::Open;
+        }
+        if let Some(err) = pass_error {
+            if st.validation_error.is_none() {
+                st.validation_error = Some(err);
+            }
+            return;
+        }
+        if st.commands.len() >= MAX_COMMANDS_PER_BUFFER {
+            if st.validation_error.is_none() {
+                st.validation_error = Some(format!(
+                    "GPUCommandEncoder exceeded maximum command count ({MAX_COMMANDS_PER_BUFFER})"
+                ));
+            }
+            return;
+        }
+        st.commands.push(EncodedGpuCmd::ComputePass { timestamp_writes, ops });
+    }
+
+    fn record_cmd(&self, cmd: EncodedGpuCmd, check_err: Option<String>) {
+        let mut st = self.state.borrow_mut();
+        if st.status != EncoderStatus::Open {
+            if st.validation_error.is_none() {
+                st.validation_error =
+                    Some("GPUCommandEncoder command called while encoder is locked or ended".to_owned());
+            }
+            return;
+        }
+        if let Some(err) = check_err {
+            if st.validation_error.is_none() {
+                st.validation_error = Some(err);
+            }
+            return;
+        }
+        if st.commands.len() >= MAX_COMMANDS_PER_BUFFER {
+            if st.validation_error.is_none() {
+                st.validation_error = Some(format!(
+                    "GPUCommandEncoder exceeded maximum command count ({MAX_COMMANDS_PER_BUFFER})"
+                ));
+            }
+            return;
+        }
+        st.commands.push(cmd);
+    }
+
+    pub(crate) fn label(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
+        Ok(self.label.get())
+    }
+
+    pub(crate) fn set_label(&self, _: &BrandedCallContext<'_>, value: UsvString) -> WebIdlResult<()> {
+        self.label.set(value);
+        Ok(())
+    }
+
+    pub(crate) fn begin_compute_pass(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        descriptor: GPUComputePassDescriptor,
+    ) -> WebIdlResult<Ref<GPUComputePassEncoder>> {
+        let mut initial_error = None;
+        let mut ts_desc = None;
+
+        if let Some(ts) = &descriptor.timestamp_writes {
+            if ts.query_set.device() != this.device {
+                initial_error = Some("timestampWrites.querySet belongs to another GPUDevice".to_owned());
+            } else if ts.query_set.is_invalid() {
+                initial_error = Some("timestampWrites.querySet is invalid".to_owned());
+            } else {
+                ts_desc = Some(ComputePassTimestampWritesDesc {
+                    query_set: ts.query_set.id(),
+                    beginning_of_pass_write_index: ts.beginning_of_pass_write_index,
+                    end_of_pass_write_index: ts.end_of_pass_write_index,
+                });
+            }
+        }
+
+        {
+            let mut st = this.state.borrow_mut();
+            if st.status != EncoderStatus::Open {
+                let msg = "beginComputePass() called while GPUCommandEncoder is locked or already finished";
+                if st.validation_error.is_none() {
+                    st.validation_error = Some(msg.to_owned());
+                }
+                initial_error = Some(msg.to_owned());
+            } else if let Some(ref err) = initial_error {
+                if st.validation_error.is_none() {
+                    st.validation_error = Some(err.clone());
+                }
+            } else {
+                st.status = EncoderStatus::Locked;
+            }
+        }
+
+        Ok(GPUComputePassEncoder::create(
+            cx.vm(),
+            *this,
+            ts_desc,
+            initial_error,
+            &descriptor.parent.label,
+        ))
+    }
+
+    pub(crate) fn copy_whole_buffer_to_buffer(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        source: Ref<GPUBuffer>,
+        destination: Ref<GPUBuffer>,
+        size: Option<u64>,
+    ) -> WebIdlResult<()> {
+        let copy_size = size.unwrap_or_else(|| source.byte_size());
+        self.copy_buffer_to_buffer(cx, source, 0, destination, 0, Some(copy_size))
+    }
+
+    pub(crate) fn copy_buffer_to_buffer(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        source: Ref<GPUBuffer>,
+        source_offset: u64,
+        destination: Ref<GPUBuffer>,
+        destination_offset: u64,
+        size: Option<u64>,
+    ) -> WebIdlResult<()> {
+        let vm = cx.vm();
+        let copy_size = match size {
+            Some(s) => s,
+            None => match source.byte_size().checked_sub(source_offset) {
+                Some(rem) => rem,
+                None => {
+                    self.record_cmd(
+                        EncodedGpuCmd::CopyBufferToBuffer {
+                            src: source.id(),
+                            src_offset: source_offset,
+                            dst: destination.id(),
+                            dst_offset: destination_offset,
+                            size: 0,
+                        },
+                        Some("copyBufferToBuffer() sourceOffset exceeds source buffer size".to_owned()),
+                    );
+                    return Ok(());
+                }
+            },
+        };
+
+        let err = if source.device() != self.device || destination.device() != self.device {
+            Some("copyBufferToBuffer() source or destination belongs to another GPUDevice".to_owned())
+        } else if source.is_invalid() || destination.is_invalid() {
+            Some("copyBufferToBuffer() references an invalid GPUBuffer".to_owned())
+        } else {
+            self.track_buffer(vm, source);
+            self.track_buffer(vm, destination);
+            None
+        };
+
+        self.record_cmd(
+            EncodedGpuCmd::CopyBufferToBuffer {
+                src: source.id(),
+                src_offset: source_offset,
+                dst: destination.id(),
+                dst_offset: destination_offset,
+                size: copy_size,
+            },
+            err,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn clear_buffer(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        buffer: Ref<GPUBuffer>,
+        offset: u64,
+        size: Option<u64>,
+    ) -> WebIdlResult<()> {
+        let err = if buffer.device() != self.device {
+            Some("clearBuffer() buffer belongs to another GPUDevice".to_owned())
+        } else if buffer.is_invalid() {
+            Some("clearBuffer() references an invalid GPUBuffer".to_owned())
+        } else {
+            self.track_buffer(cx.vm(), buffer);
+            None
+        };
+        self.record_cmd(
+            EncodedGpuCmd::ClearBuffer {
+                buffer: buffer.id(),
+                offset,
+                size,
+            },
+            err,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn resolve_query_set(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        query_set: Ref<GPUQuerySet>,
+        first_query: u32,
+        query_count: u32,
+        destination: Ref<GPUBuffer>,
+        destination_offset: u64,
+    ) -> WebIdlResult<()> {
+        let err = if query_set.device() != self.device || destination.device() != self.device {
+            Some("resolveQuerySet() querySet or destination belongs to another GPUDevice".to_owned())
+        } else if query_set.is_invalid() || destination.is_invalid() {
+            Some("resolveQuerySet() references an invalid GPUQuerySet or GPUBuffer".to_owned())
+        } else {
+            self.track_buffer(cx.vm(), destination);
+            None
+        };
+        self.record_cmd(
+            EncodedGpuCmd::ResolveQuerySet {
+                query_set: query_set.id(),
+                first_query,
+                query_count,
+                destination: destination.id(),
+                destination_offset,
+            },
+            err,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn write_timestamp(
+        &self,
+        _: &BrandedCallContext<'_>,
+        query_set: Ref<GPUQuerySet>,
+        query_index: u32,
+    ) -> WebIdlResult<()> {
+        let err = if query_set.device() != self.device {
+            Some("writeTimestamp() querySet belongs to another GPUDevice".to_owned())
+        } else if query_set.is_invalid() {
+            Some("writeTimestamp() references an invalid GPUQuerySet".to_owned())
+        } else {
+            None
+        };
+        self.record_cmd(
+            EncodedGpuCmd::WriteTimestamp {
+                query_set: query_set.id(),
+                query_index,
+            },
+            err,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn push_debug_group(&self, _: &BrandedCallContext<'_>, _group_label: UsvString) -> WebIdlResult<()> {
+        let mut st = self.state.borrow_mut();
+        if st.status != EncoderStatus::Open {
+            if st.validation_error.is_none() {
+                st.validation_error =
+                    Some("pushDebugGroup() called while GPUCommandEncoder is locked or ended".to_owned());
+            }
+        } else {
+            st.debug_group_depth = st.debug_group_depth.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pop_debug_group(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        let mut st = self.state.borrow_mut();
+        if st.status != EncoderStatus::Open {
+            if st.validation_error.is_none() {
+                st.validation_error =
+                    Some("popDebugGroup() called while GPUCommandEncoder is locked or ended".to_owned());
+            }
+        } else if st.debug_group_depth == 0 {
+            if st.validation_error.is_none() {
+                st.validation_error =
+                    Some("GPUCommandEncoder.popDebugGroup() called with an empty debug group stack".to_owned());
+            }
+        } else {
+            st.debug_group_depth -= 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn insert_debug_marker(&self, _: &BrandedCallContext<'_>, _marker_label: UsvString) -> WebIdlResult<()> {
+        let mut st = self.state.borrow_mut();
+        if st.status != EncoderStatus::Open && st.validation_error.is_none() {
+            st.validation_error =
+                Some("insertDebugMarker() called while GPUCommandEncoder is locked or ended".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        descriptor: GPUCommandBufferDescriptor,
+    ) -> WebIdlResult<Ref<GPUCommandBuffer>> {
+        let vm = cx.vm();
+        let encoded = {
+            let mut st = self.state.borrow_mut();
+            let mut err = st.validation_error.clone();
+            match st.status {
+                EncoderStatus::Locked => {
+                    if err.is_none() {
+                        err = Some("GPUCommandEncoder.finish() called while a compute pass is still active".to_owned());
+                    }
+                }
+                EncoderStatus::Ended => {
+                    err = Some("GPUCommandEncoder.finish() called more than once".to_owned());
+                }
+                EncoderStatus::Open => {
+                    if st.debug_group_depth != 0 && err.is_none() {
+                        err = Some("GPUCommandEncoder.finish() called with unpopped debug groups".to_owned());
+                    }
+                }
+            }
+            st.status = EncoderStatus::Ended;
+            let commands = if err.is_some() {
+                Vec::new()
+            } else {
+                core::mem::take(&mut st.commands)
+            };
+            EncodedCommandBuffer {
+                label: descriptor.parent.label.to_utf8(),
+                encoder_validation_error: err,
+                commands,
+            }
+        };
+
+        let refs = self.referenced_buffers.borrow().clone();
+        Ok(GPUCommandBuffer::create(
+            vm,
+            self.device,
+            encoded,
+            refs,
+            &descriptor.parent.label,
+        ))
+    }
+}

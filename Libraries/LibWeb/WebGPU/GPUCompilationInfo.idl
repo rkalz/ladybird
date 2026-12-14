@@ -1,0 +1,5 @@
+// https://www.w3.org/TR/webgpu/#gpucompilationinfo
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUCompilationInfo {
+    readonly attribute FrozenArray<GPUCompilationMessage> messages;
+};

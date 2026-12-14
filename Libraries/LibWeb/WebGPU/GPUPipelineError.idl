@@ -1,0 +1,17 @@
+// https://www.w3.org/TR/webgpu/#enumdef-gpupipelineerrorreason
+enum GPUPipelineErrorReason {
+    "validation",
+    "internal",
+};
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpupipelineerrorinit
+dictionary GPUPipelineErrorInit {
+    required GPUPipelineErrorReason reason;
+};
+
+// https://www.w3.org/TR/webgpu/#gpupipelineerror
+[Exposed=(Window, Worker), SecureContext, RustBindings]
+interface GPUPipelineError : DOMException {
+    [ImplementedIn=Rust] constructor(optional DOMString message = "", optional GPUPipelineErrorInit options);
+    [ImplementedIn=Rust] readonly attribute GPUPipelineErrorReason reason;
+};

@@ -1,0 +1,5 @@
+// https://www.w3.org/TR/webgpu/#gpusupportedfeatures
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUSupportedFeatures {
+    readonly setlike<DOMString>;
+};

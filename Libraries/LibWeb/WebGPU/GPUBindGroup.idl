@@ -1,0 +1,27 @@
+// https://www.w3.org/TR/webgpu/#dictdef-gpubufferbinding
+dictionary GPUBufferBinding {
+    required GPUBuffer buffer;
+    GPUSize64 offset = 0;
+    GPUSize64 size;
+};
+
+typedef (GPUBufferBinding or GPUBuffer) GPUBindingResource;
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpubindgroupentry
+dictionary GPUBindGroupEntry {
+    required GPUIndex32 binding;
+    required GPUBindingResource resource;
+};
+
+// https://www.w3.org/TR/webgpu/#dictdef-gpubindgroupdescriptor
+dictionary GPUBindGroupDescriptor : GPUObjectDescriptorBase {
+    required GPUBindGroupLayout layout;
+    required sequence<GPUBindGroupEntry> entries;
+};
+
+// https://www.w3.org/TR/webgpu/#gpubindgroup
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUBindGroup {
+};
+
+GPUBindGroup includes GPUObjectBase;
