@@ -112,6 +112,10 @@ pub struct FunctionHeader {
     pub native_entry: u64,
 }
 
+/// The bytes a memory64 reserves past its capacity, which fault when accessed. Compiled code checks only that the
+/// index is below the capacity for accesses whose `offset + size <= MEMORY64_GUARD_SIZE`.
+pub const MEMORY64_GUARD_SIZE: u64 = 1 << 20;
+
 /// A memory, as the interpreter sees it. Every agent that has a shared memory sees the same data, so a shared memory
 /// that one of them grows is as large for all of them.
 #[repr(C)]
@@ -124,6 +128,9 @@ pub struct MemoryData {
     pub address64: u64,
     /// Nonzero for a shared memory, which atomic waits may block on.
     pub shared: u64,
+    /// The bytes from `base` that are either accessible or fault; this never changes, and a memory64 has
+    /// `MEMORY64_GUARD_SIZE` more faulting bytes after it.
+    pub capacity: u64,
 }
 
 impl MemoryData {
@@ -388,6 +395,7 @@ pub fn layout_constants() -> String {
     field!("MEMORY_SIZE", MemoryData, size);
     field!("MEMORY_ADDRESS64", MemoryData, address64);
     field!("MEMORY_SHARED", MemoryData, shared);
+    field!("MEMORY_CAPACITY", MemoryData, capacity);
     field!("TABLE_ELEMENTS", TableData, elements);
     field!("TABLE_SIZE", TableData, size);
     field!("TABLE_ADDRESS64", TableData, address64);

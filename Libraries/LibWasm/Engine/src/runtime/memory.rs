@@ -13,7 +13,7 @@
 //! which is released with the last of them. The agents see one size, which any of them may grow.
 
 use super::ranges::RangeSet;
-use crate::abi::MemoryData;
+use crate::abi::{MEMORY64_GUARD_SIZE, MemoryData};
 use crate::types::{AddressType, MemoryType};
 #[cfg(feature = "libgc")]
 use libgc_api::capi::{self, GC_PRIMITIVE_STORAGE_NULL_HANDLE, GCPrimitiveStorageHandle, GCPrimitiveStorageLayout};
@@ -24,8 +24,8 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 pub const PAGE_SIZE: u64 = 64 * 1024;
 const MEMORY32_MAX_PAGES: u64 = 1 << 16;
 
-/// The most pages a memory64 reserves, and so can grow to: 16 GiB. Its accesses are bounds checked, so it needs no
-/// guard region.
+/// The most pages a memory64 reserves, and so can grow to: 16 GiB. Its accesses check only the index against the
+/// capacity when their offset and size fit in `MEMORY64_GUARD_SIZE`.
 const MEMORY64_MAX_PAGES: u64 = 1 << 18;
 
 /// The bytes a memory32 memory reserves: every address (u32) plus every offset (u32), plus one page for the width of
@@ -44,6 +44,7 @@ pub fn is_in_any_reservation(address: usize) -> bool {
 struct Reservation {
     base: *mut u8,
     size: usize,
+    capacity: u64,
     maximum_pages: u64,
     backing: Backing,
 }
@@ -66,7 +67,7 @@ impl Reservation {
             AddressType::I64 => {
                 let maximum_pages = ty.limits.max.unwrap_or(MEMORY64_MAX_PAGES).min(MEMORY64_MAX_PAGES);
                 // A memory that cannot grow still reserves a page, so that its base is a valid address.
-                (maximum_pages, maximum_pages.max(1) * PAGE_SIZE, 0)
+                (maximum_pages, maximum_pages.max(1) * PAGE_SIZE, MEMORY64_GUARD_SIZE)
             }
         };
         if ty.limits.min > maximum_pages {
@@ -109,6 +110,7 @@ impl Reservation {
         let reservation = Self {
             base,
             size,
+            capacity,
             maximum_pages,
             backing,
         };
@@ -207,6 +209,7 @@ impl SharedMemory {
             size: AtomicU64::new(ty.limits.min * PAGE_SIZE),
             address64: u64::from(ty.limits.address_type == AddressType::I64),
             shared: 1,
+            capacity: reservation.capacity,
         };
         let mut memories = shared_memories_by_id();
         // NB: An id that a message carries must not be guessable, as a message can come from another process.
@@ -401,6 +404,7 @@ impl MemoryInstance {
                 size: AtomicU64::new(0),
                 address64: u64::from(ty.limits.address_type == AddressType::I64),
                 shared: 0,
+                capacity: reservation.capacity,
             },
             ty,
             storage: Storage::Unshared { reservation, pages: 0 },
@@ -418,6 +422,7 @@ impl MemoryInstance {
                 size: AtomicU64::new(0),
                 address64: shared.data.address64,
                 shared: 1,
+                capacity: shared.data.capacity,
             },
             ty: shared.ty,
             storage: Storage::Shared(shared),
