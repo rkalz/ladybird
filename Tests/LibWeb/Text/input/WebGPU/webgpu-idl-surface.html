@@ -46,6 +46,8 @@
             const pErr = new GPUPipelineError("pipe", { reason: "validation" });
             println(`GPUPipelineError instanceof DOMException: ${pErr instanceof DOMException}`);
             println(`GPUPipelineError.reason: ${pErr.reason}`);
+            println(`GPUPipelineError.length: ${GPUPipelineError.length}`);
+            println(`GPUPipelineError undefined msg: ${new GPUPipelineError(undefined, { reason: "validation" }).reason}`);
 
             const uEv = new GPUUncapturedErrorEvent("uncapturederror", { error: vErr });
             println(`GPUUncapturedErrorEvent instanceof Event: ${uEv instanceof Event}`);

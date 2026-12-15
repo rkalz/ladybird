@@ -12,6 +12,6 @@ dictionary GPUPipelineErrorInit {
 // https://gpuweb.github.io/gpuweb/#gpupipelineerror
 [Exposed=(Window, Worker), SecureContext, RustBindings]
 interface GPUPipelineError : DOMException {
-    [ImplementedIn=Rust] constructor(optional DOMString message = "", optional GPUPipelineErrorInit options);
+    [ImplementedIn=Rust] constructor(optional DOMString message = "", GPUPipelineErrorInit options);
     [ImplementedIn=Rust] readonly attribute GPUPipelineErrorReason reason;
 };

@@ -30,6 +30,8 @@ GPUOutOfMemoryError instanceof GPUError: true
 GPUInternalError instanceof GPUError: true
 GPUPipelineError instanceof DOMException: true
 GPUPipelineError.reason: validation
+GPUPipelineError.length: 1
+GPUPipelineError undefined msg: validation
 GPUUncapturedErrorEvent instanceof Event: true
 GPUUncapturedErrorEvent.error === vErr: true
 Worker navigator.gpu instanceof GPU: true

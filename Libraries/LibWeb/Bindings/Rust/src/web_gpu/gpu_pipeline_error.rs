@@ -12,11 +12,11 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Vm, wrappable_of};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::ConstructedCppCell;
 use crate::bindings::world::{BrandedCallContext, StoredValue, with_call_context};
-use crate::bindings::{Exception, WebIdlResult};
 
 unsafe extern "C" {
     fn web_gpu_pipeline_error_create_for_constructor(message: *const Utf16String, reason: u8) -> *mut c_void;
@@ -37,13 +37,8 @@ pub(crate) struct GPUPipelineErrorInit {
 pub(crate) fn construct(
     _: &BrandedCallContext<'_>,
     message: Utf16String,
-    options: Option<GPUPipelineErrorInit>,
+    options: GPUPipelineErrorInit,
 ) -> WebIdlResult<ConstructedCppCell> {
-    let Some(options) = options else {
-        return Err(Exception::type_error(
-            "GPUPipelineError constructor requires a GPUPipelineErrorInit dictionary",
-        ));
-    };
     // SAFETY: `message` outlives the C++ constructor call, which copies it into a new GC-allocated GPUPipelineError.
     let ptr = unsafe { web_gpu_pipeline_error_create_for_constructor(&raw const message, options.reason as u8) };
     Ok(ConstructedCppCell(
