@@ -459,6 +459,23 @@ impl Assembler<'_> {
         );
     }
 
+    /// `bswap reg`: reverse byte order of `reg`.
+    pub fn bswap(&mut self, width: Width, reg: Gpr) {
+        let mut rex = 0x40;
+        if width == Width::W64 {
+            rex |= 0x08;
+        }
+        if reg.0 >= 8 {
+            rex |= 0x01;
+        }
+        let op2 = 0xc8 + (reg.0 & 7);
+        if rex != 0x40 {
+            self.buffer.emit_bytes(&[rex, 0x0f, op2]);
+        } else {
+            self.buffer.emit_bytes(&[0x0f, op2]);
+        }
+    }
+
     /// `div divisor`: unsigned divide rdx:rax.
     pub fn div(&mut self, width: Width, divisor: Gpr) {
         self.emit_instruction(
@@ -707,6 +724,10 @@ mod tests {
             "lzcnt eax, ecx" => |a| a.bit_count(BitCount::Lzcnt, W32, RAX, RCX);
             "tzcnt r8, r9" => |a| a.bit_count(BitCount::Tzcnt, W64, R8, R9);
             "popcnt rax, r15" => |a| a.bit_count(BitCount::Popcnt, W64, RAX, R15);
+            "bswap eax" => |a| a.bswap(W32, RAX);
+            "bswap r8d" => |a| a.bswap(W32, R8);
+            "bswap rax" => |a| a.bswap(W64, RAX);
+            "bswap r15" => |a| a.bswap(W64, R15);
             "div ecx" => |a| a.div(W32, RCX);
             "div r10" => |a| a.div(W64, R10);
             "shlx eax, ecx, edx" => |a| a.shiftx(ShiftX::Shl, W32, RAX, RCX, RDX);

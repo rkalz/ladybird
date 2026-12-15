@@ -136,6 +136,12 @@ impl Assembler<'_> {
         self.emit(0x5ac0_0000 | sf(width) | rn(rn_) | rd(rd_));
     }
 
+    /// `rev rd, rn`.
+    pub fn rev(&mut self, width: Width, rd_: Gpr, rn_: Gpr) {
+        let opc = if width == Width::W64 { 0xc00 } else { 0x800 };
+        self.emit(0x5ac0_0000 | sf(width) | opc | rn(rn_) | rd(rd_));
+    }
+
     /// `ror rd, rn, #amount` (`extr rd, rn, rn, #amount`).
     pub fn ror_imm(&mut self, width: Width, rd_: Gpr, rn_: Gpr, amount: u8) {
         assert!(u32::from(amount) < width.bits(), "rotate amount out of range");
@@ -610,5 +616,19 @@ mod tests {
             );
         }
         assert_eq!(words.len(), expected.len());
+    }
+
+    #[test]
+    fn rev_encodes_w32_and_w64() {
+        let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
+        let mut asm = Assembler::new(&mut code, &work);
+        asm.rev(Width::W32, X1, X2); // rev w1, w2
+        asm.rev(Width::W64, X3, X4); // rev x3, x4
+        let code = asm.finish().unwrap();
+        let words: Vec<u32> = code
+            .chunks(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        assert_eq!(words, [0x5ac0_0841, 0xdac0_0c83]);
     }
 }
