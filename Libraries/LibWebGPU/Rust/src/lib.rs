@@ -1010,4 +1010,252 @@ mod tests {
         rt.destroy_texture(client, src_tex);
         rt.remove_client(client);
     }
+
+    #[test]
+    fn deferred_destroy_while_work_done_in_flight() {
+        let collector = Arc::new(EventCollector::default());
+        let rt = WebGpuRuntime::new(collector.sink());
+        let client = ClientId(201);
+        let adapter_id = AdapterId(1);
+        if rt
+            .request_adapter(client, adapter_id, PowerPreference::HighPerformance, false)
+            .is_none()
+        {
+            return;
+        }
+        let dev_id = DeviceId(1);
+        let q_id = QueueId(1);
+        rt.request_device(client, adapter_id, dev_id, q_id, "deferred_destroy", &[], &[])
+            .unwrap();
+
+        let buf_id = BufferId(1);
+        rt.create_buffer(
+            client,
+            dev_id,
+            buf_id,
+            "transient",
+            64,
+            buffer_usage::COPY_DST | buffer_usage::COPY_SRC,
+            false,
+        );
+        let tex_id = libwebgpu_wire::TextureId(1);
+        rt.create_texture(
+            client,
+            dev_id,
+            tex_id,
+            &libwebgpu_wire::TextureDesc {
+                label: "transient_tex".to_owned(),
+                size: libwebgpu_wire::Extent3D {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: libwebgpu_wire::TextureDimension::D2,
+                format: libwebgpu_wire::TextureFormat::Rgba8Unorm,
+                usage: libwebgpu_wire::texture_usage::RENDER_ATTACHMENT | libwebgpu_wire::texture_usage::COPY_SRC,
+                view_formats: Vec::new(),
+                texture_binding_view_dimension: None,
+            },
+        );
+
+        let slab_id = SlabId(1);
+        let write_slab = AnonymousBuffer::create(64).unwrap();
+        write_slab.map_read_write().unwrap().copy_from(0, &[7u8; 16]).unwrap();
+        rt.register_shared_slab(client, slab_id, &write_slab, false).unwrap();
+
+        rt.submit_batch(
+            client,
+            q_id,
+            &SubmitBatch {
+                writes: vec![QueuedWriteOp::FromSlab {
+                    buffer_id: buf_id,
+                    buffer_offset: 0,
+                    slab_id,
+                    slab_offset: 0,
+                    size: 16,
+                }],
+                command_buffers: Vec::new(),
+                command_buffer_ids: Vec::new(),
+            },
+        );
+        rt.on_submitted_work_done(client, 9001, q_id);
+
+        // Destroy immediately while `webgpu-waiter` may be polling `on_submitted_work_done`.
+        rt.destroy_buffer(client, buf_id);
+        rt.destroy_texture(client, tex_id);
+
+        // State machine must already reflect destruction synchronously on the server thread.
+        rt.submit_batch(
+            client,
+            q_id,
+            &SubmitBatch {
+                writes: vec![QueuedWriteOp::FromSlab {
+                    buffer_id: buf_id,
+                    buffer_offset: 0,
+                    slab_id,
+                    slab_offset: 0,
+                    size: 4,
+                }],
+                command_buffers: Vec::new(),
+                command_buffer_ids: Vec::new(),
+            },
+        );
+        collector.wait_for(|evs| {
+            evs.iter().find_map(|e| match e {
+                RuntimeEvent::UncapturedError { error, .. }
+                    if error.kind == GpuErrorKind::Validation && error.message.contains("destroyed") =>
+                {
+                    Some(())
+                }
+                _ => None,
+            })
+        });
+        collector.wait_for(|evs| {
+            evs.iter().find_map(|e| match e {
+                RuntimeEvent::SubmittedWorkDone { request_id: 9001, .. } => Some(()),
+                _ => None,
+            })
+        });
+        rt.remove_client(client);
+    }
+
+    #[test]
+    fn async_present_canvas_texture_slab_and_sync_flush() {
+        use libwebgpu_wire::{
+            Color, Extent3D, LoadOp, RenderPassColorAttachmentDesc, SharedSurfaceId, StoreOp, TextureAspect,
+            TextureDesc, TextureDimension, TextureFormat, TextureId, TextureViewDesc, TextureViewId, texture_usage,
+        };
+
+        let collector = Arc::new(EventCollector::default());
+        let rt = WebGpuRuntime::new(collector.sink());
+        let client = ClientId(202);
+        let adapter_id = AdapterId(1);
+        if rt
+            .request_adapter(client, adapter_id, PowerPreference::HighPerformance, false)
+            .is_none()
+        {
+            return;
+        }
+        let dev_id = DeviceId(1);
+        let q_id = QueueId(1);
+        rt.request_device(client, adapter_id, dev_id, q_id, "async_present", &[], &[])
+            .unwrap();
+
+        let width = 4u32;
+        let height = 4u32;
+        let bytes_per_row = width * 4;
+        let surface_id = SharedSurfaceId(1);
+        let slab_id = SlabId(1);
+        let surf_slab = AnonymousBuffer::create((bytes_per_row * height) as usize).unwrap();
+        let read_view = surf_slab.map_read_write().unwrap();
+        rt.register_shared_surface_slab(
+            client,
+            surface_id,
+            slab_id,
+            surf_slab,
+            width,
+            height,
+            bytes_per_row,
+            TextureFormat::Rgba8Unorm,
+        )
+        .unwrap();
+
+        let tex_id = TextureId(10);
+        rt.create_canvas_texture(
+            client,
+            dev_id,
+            tex_id,
+            surface_id,
+            &TextureDesc {
+                label: "canvas".to_owned(),
+                size: Extent3D {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: texture_usage::RENDER_ATTACHMENT | texture_usage::COPY_SRC,
+                view_formats: Vec::new(),
+                texture_binding_view_dimension: None,
+            },
+        );
+        let view_id = TextureViewId(10);
+        rt.create_texture_view(
+            client,
+            tex_id,
+            view_id,
+            &TextureViewDesc {
+                label: String::new(),
+                format: None,
+                dimension: None,
+                usage: 0,
+                aspect: TextureAspect::All,
+                base_mip_level: 0,
+                mip_level_count: None,
+                base_array_layer: 0,
+                array_layer_count: None,
+                swizzle: libwebgpu_wire::IDENTITY_SWIZZLE,
+            },
+        );
+
+        rt.submit_batch(
+            client,
+            q_id,
+            &SubmitBatch {
+                writes: Vec::new(),
+                command_buffers: vec![EncodedCommandBuffer {
+                    label: "clear_green".to_owned(),
+                    encoder_validation_error: None,
+                    commands: vec![EncodedGpuCmd::RenderPass {
+                        label: String::new(),
+                        color_attachments: vec![Some(RenderPassColorAttachmentDesc {
+                            view: view_id,
+                            depth_slice: None,
+                            resolve_target: None,
+                            clear_value: Color {
+                                r: 0.0,
+                                g: 1.0,
+                                b: 0.0,
+                                a: 1.0,
+                            },
+                            load_op: LoadOp::Clear,
+                            store_op: StoreOp::Store,
+                        })],
+                        depth_stencil_attachment: None,
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                        max_draw_count: 50_000_000,
+                        ops: Vec::new(),
+                    }],
+                }],
+                command_buffer_ids: Vec::new(),
+            },
+        );
+
+        rt.present_canvas_texture_async(client, 7001, dev_id, tex_id, surface_id);
+        let ok = collector.wait_for(|evs| {
+            evs.iter().find_map(|e| match e {
+                RuntimeEvent::CanvasTexturePresented {
+                    request_id: 7001,
+                    ok,
+                    ..
+                } => Some(*ok),
+                _ => None,
+            })
+        });
+        assert!(ok);
+        let mut px = [0u8; 4];
+        read_view.copy_to(0, &mut px).unwrap();
+        assert_eq!(px, [0, 255, 0, 255]);
+
+        // Verify `SyncOnly` readback barrier flushes cleanly after an async present.
+        assert!(rt.present_canvas_texture(client, dev_id, TextureId::INVALID, surface_id, true));
+        rt.destroy_texture(client, tex_id);
+        rt.remove_client(client);
+    }
 }

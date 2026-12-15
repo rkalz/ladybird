@@ -78,6 +78,9 @@ pub fn dispatch_runtime_event_to_client(connection: &ClientOutboundConnection, e
                 error_message: error_message.into(),
             });
         }
+        RuntimeEvent::CanvasTexturePresented { request_id, ok, .. } => {
+            let _ = connection.post(web_gpu_client::messages::CanvasTexturePresented { request_id, ok });
+        }
     }
 }
 
@@ -686,19 +689,13 @@ impl web_gpu_server::Handler for Rc<WebGpuServerClientConnection> {
     }
 
     fn present_canvas_texture(&mut self, msg: web_gpu_server::messages::PresentCanvasTexture) -> Result<(), Misbehavior> {
-        let ok = self.runtime.present_canvas_texture(
+        self.runtime.present_canvas_texture_async(
             self.client_id,
+            msg.request_id,
             DeviceId(msg.device_id),
             TextureId(msg.texture_id),
             SharedSurfaceId(msg.surface_id),
-            false,
         );
-        let _ = self
-            .connection
-            .post(web_gpu_client::messages::CanvasTexturePresented {
-                request_id: msg.request_id,
-                ok,
-            });
         Ok(())
     }
 
