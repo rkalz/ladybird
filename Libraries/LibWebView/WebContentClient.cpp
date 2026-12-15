@@ -39,6 +39,7 @@
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
@@ -50,6 +51,7 @@
 #include <LibWebView/ImageDecoderManager.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NotificationManager.h>
+#include <LibWebView/PageHost.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
@@ -780,7 +782,8 @@ void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Applic
             continue;
         auto& view = page->view();
         Application::the().update_compositor_context_scales_frames_to_fit(context_id, view.scales_frames_to_fit());
-        view.recreate_remote_layer_after_compositor_reconnect({});
+        if (auto* page_host = view.page_host())
+            page_host->view_reconnected_to_compositor({}, view);
         Application::the().update_compositor_viewport(context_id, view.viewport_size().to_type<int>(), view.device_pixel_ratio());
         Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second(), view.high_dynamic_range_headroom());
         Application::the().update_compositor_context_visibility(context_id, view.traversable().system_visibility_state());
@@ -1095,6 +1098,10 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             ExtensionTabs::play_ui_for_testing(*view, action, argument, move(answer));
             return;
         }
+        if (action.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv)) {
+            answer(ExtensionPlaces::play_ui_for_testing(action, argument));
+            return;
+        }
         if (action == "restart-at-start"sv) {
             auto result = Application::the().restart_extension_as_at_browser_start_for_testing(argument);
             answer(result.is_error() ? result.release_error() : String {});
@@ -1359,6 +1366,11 @@ void WebContentClient::storage_area_write_refused(Web::StorageAPI::StorageAreaId
     Vector<Utf16String> values;
     split_items(items, keys, values);
     async_storage_area_write_refused(area_id, move(keys), move(values));
+}
+
+void WebContentClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id)
+{
+    async_storage_area_write_failed(area_id);
 }
 
 void WebContentClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<StorageItem> items)

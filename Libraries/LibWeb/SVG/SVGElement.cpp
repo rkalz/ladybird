@@ -48,6 +48,7 @@ struct SVGElement::RareData final : DOM::Element::RareData {
         visitor.visit(corresponding_element);
     }
 
+    Array<Utf16FlyString, 3> referenced_marker_ids;
     GC::Ptr<SVGElement> corresponding_element;
 
     // https://svgwg.org/svg2-draft/struct.html#TermElementInstance
@@ -132,6 +133,9 @@ static ReadonlySpan<NamedPropertyID> attribute_style_properties()
         NamedPropertyID(CSS::PropertyID::Height, { SVG::TagNames::foreignObject, SVG::TagNames::image, SVG::TagNames::rect, SVG::TagNames::svg, SVG::TagNames::symbol, SVG::TagNames::use }),
         NamedPropertyID(CSS::PropertyID::ImageRendering),
         NamedPropertyID(CSS::PropertyID::LetterSpacing),
+        NamedPropertyID(CSS::PropertyID::MarkerEnd),
+        NamedPropertyID(CSS::PropertyID::MarkerMid),
+        NamedPropertyID(CSS::PropertyID::MarkerStart),
         NamedPropertyID(CSS::PropertyID::Mask),
         NamedPropertyID(CSS::PropertyID::MaskType),
         NamedPropertyID(CSS::PropertyID::Opacity),
@@ -432,9 +436,10 @@ void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Ut
     if (local_name.is_one_of(AttributeNames::viewBox, AttributeNames::preserveAspectRatio) && !namespace_.has_value())
         set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGViewBoxChange);
 
-    // NB: The boxes that reference a <mask> or <clipPath> are laid out by its area and coordinate systems.
+    // NB: The boxes that reference a <mask>, <clipPath> or <marker> are laid out by its area and coordinate systems.
     if ((is<SVGMaskElement>(*this) && local_name.is_one_of(AttributeNames::maskUnits, AttributeNames::maskContentUnits, AttributeNames::x, AttributeNames::y, AttributeNames::width, AttributeNames::height))
-        || (is<SVGClipPathElement>(*this) && local_name == AttributeNames::clipPathUnits))
+        || (is<SVGClipPathElement>(*this) && local_name == AttributeNames::clipPathUnits)
+        || (is_svg_marker_element() && local_name.is_one_of(AttributeNames::markerWidth, AttributeNames::markerHeight, AttributeNames::markerUnits, AttributeNames::refX, AttributeNames::refY, AttributeNames::orient, AttributeNames::viewBox, AttributeNames::preserveAspectRatio)))
         mark_resource_box_referencing_elements_for_layout_update();
 
     if (old_value != value) {
@@ -455,9 +460,20 @@ bool SVGElement::describes_svg_paint_resource() const
     return false;
 }
 
+void SVGElement::set_referenced_marker_ids(Array<Utf16FlyString, 3> const& ids)
+{
+    if (!rare_data() && ids == Array<Utf16FlyString, 3> {})
+        return;
+    auto& previous = static_cast<RareData&>(ensure_rare_data()).referenced_marker_ids;
+    if (ids != previous) {
+        document().update_svg_marker_references({}, *this, previous, ids);
+        previous = ids;
+    }
+}
+
 bool SVGElement::is_resource_element() const
 {
-    return is_svg_gradient_element() || is_svg_pattern_element() || is_svg_clip_path_element() || is_svg_mask_element() || is_svg_filter_element();
+    return is_svg_marker_element() || is_svg_gradient_element() || is_svg_pattern_element() || is_svg_clip_path_element() || is_svg_mask_element() || is_svg_filter_element();
 }
 
 bool SVGElement::is_referenceable_in_display_none_subtree() const
@@ -562,6 +578,7 @@ void SVGElement::invalidate_element_instances(ElementInstancesToInvalidate eleme
 void SVGElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, Node& old_root)
 {
     Base::removed_from(is_subtree_root, old_ancestor, old_root);
+    set_referenced_marker_ids({});
     note_svg_paint_resource_description_may_have_changed();
 
     auto is_use_element_shadow_root = [](Node& node) {

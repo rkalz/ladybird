@@ -1241,8 +1241,6 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
     cancel_window_close_preflight();
 
     auto* tab = m_tabs_container->tab(index);
-    if (tab->is_loaded())
-        tab->view().prepare_for_window_move();
     uninitialize_tab(tab);
     {
         auto batch = batch_reports_to_hub();
@@ -1321,6 +1319,7 @@ void BrowserWindow::set_current_tab(Tab* tab)
 
     m_current_tab = tab;
     m_background_tabs_from_current_tab.clear();
+    m_tabs_container->show_page_of(tab);
 
     if (m_current_tab) {
         m_current_tab->clear_attention();

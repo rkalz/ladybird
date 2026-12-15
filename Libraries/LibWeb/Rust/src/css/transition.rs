@@ -191,41 +191,22 @@ fn decide_transition(
     input: &TransitionProperty,
     values_originate_from_current_color: bool,
 ) -> FfiTransitionAction {
-    let before_change_value_differs = input.has_matching_transition
-        && !values_originate_from_current_color
-        && !values_equal(input.before_change_value, input.after_change_value);
     let existing_end_value_differs = input.has_matching_transition
         && (input.has_running_transition || input.has_completed_transition)
         && !values_equal(input.existing_end_value, input.after_change_value);
-    let current_value_equals_after = input.has_matching_transition
-        && input.has_running_transition
-        && values_equal(input.current_value, input.after_change_value);
-    let reversing_start_value_equals_after = input.has_matching_transition
-        && input.has_running_transition
-        && values_equal(input.reversing_adjusted_start_value, input.after_change_value);
-
     // https://drafts.csswg.org/css-transitions/#transition-combined-duration
     // Define the combined duration of the transition as the sum of max(matching transition duration, 0s) and the matching transition delay.
     let combined_duration = input.duration.max(0.0) + input.delay;
-    let before_after_transitionable = input.has_matching_transition
-        && before_change_value_differs
-        && property_values_are_transitionable(
+    // Checking transitionability can interpolate the two values. Wait until we know which pair the algorithm needs.
+    let can_transition_from = |value| {
+        property_values_are_transitionable(
             context,
             input.property_id,
-            input.before_change_value,
+            value,
             input.after_change_value,
             input.allow_discrete,
-        );
-    let current_after_transitionable = current_value_equals_after
-        || input.has_running_transition
-            && existing_end_value_differs
-            && property_values_are_transitionable(
-                context,
-                input.property_id,
-                input.current_value,
-                input.after_change_value,
-                input.allow_discrete,
-            );
+        )
+    };
     let mut action = FfiTransitionAction {
         property_id: input.property_id,
         custom_name: 0,
@@ -251,10 +232,11 @@ fn decide_transition(
     // - the combined duration is greater than 0s,
     if !input.has_running_transition
         && input.has_matching_transition
-        && before_change_value_differs
-        && before_after_transitionable
         && (!input.has_completed_transition || existing_end_value_differs)
         && combined_duration > 0.0
+        && !values_originate_from_current_color
+        && !values_equal(input.before_change_value, input.after_change_value)
+        && can_transition_from(input.before_change_value)
     {
         // then implementations must remove the completed transition (if present) from the set of completed transitions
         // and start a transition whose:
@@ -297,21 +279,21 @@ fn decide_transition(
     if input.has_running_transition && existing_end_value_differs {
         // 1. If the current value of the property in the running transition is equal to the value of the property in the after-change style, or if
         //    these two values are not transitionable, then implementations must cancel the running transition.
-        if current_value_equals_after || !current_after_transitionable {
+        if values_equal(input.current_value, input.after_change_value) || !can_transition_from(input.current_value) {
             action.kind = FfiTransitionActionKind::Cancel;
             return action;
         }
 
         // 2. Otherwise, if the combined duration is less than or equal to 0s, or if the current value of the property in the running transition is
         //    not transitionable with the value of the property in the after-change style, then implementations must cancel the running transition.
-        if combined_duration <= 0.0 || !current_after_transitionable {
+        if combined_duration <= 0.0 {
             action.kind = FfiTransitionActionKind::Cancel;
             return action;
         }
 
         // 3. Otherwise, if the reversing-adjusted start value of the running transition is the same as the value of the property in the after-change style
         //    (see the section on reversing of transitions for why these case exists),
-        if reversing_start_value_equals_after {
+        if values_equal(input.reversing_adjusted_start_value, input.after_change_value) {
             // implementations must cancel the running transition and start a new transition whose:
             // - reversing-adjusted start value is the end value of the running transition,
             // - reversing shortening factor is the absolute value, clamped to the range [0, 1], of the sum of:
@@ -725,7 +707,6 @@ impl TransitionDecision {
             //               discard. Keep shared values where an animation may change them or there's a
             //               transition to act on.
             filtered_entries = crate::css::style_compute::transition_entries(after_longhands, || {
-                let shared = shared_longhands?;
                 if element.is_some_and(inherits_animated_values) {
                     return None;
                 }
@@ -735,7 +716,7 @@ impl TransitionDecision {
                     .flat_map(|overlay| overlay.entries())
                     .map(|entry| entry.property);
                 let active = animated.chain(existing.iter().map(|transition| transition.property_id));
-                Some(shared.longhands_to_compare(crate::css::computed_values::longhand_mask(active)))
+                Some(shared_longhands.longhands_to_compare(crate::css::computed_values::longhand_mask(active)))
             });
             &filtered_entries
         };
@@ -755,7 +736,7 @@ impl TransitionDecision {
             .chain(unmatched)
             .filter(|&(property_id, _, existing)| {
                 let holds_the_same_value = existing.is_none()
-                    && shared_longhands.is_some_and(|shared| shared.holds(property_id))
+                    && shared_longhands.holds(property_id)
                     && before_overlay.is_none_or(|overlay| overlay.get(property_id).is_none())
                     && after_overlay.is_none_or(|overlay| overlay.get(property_id).is_none())
                     && !element.is_some_and(|element| {
@@ -763,7 +744,7 @@ impl TransitionDecision {
                     });
                 !holds_the_same_value
             })
-            .map(|(property_id, entry, existing)| {
+            .filter_map(|(property_id, entry, existing)| {
                 let mut property = TransitionProperty::new(property_id, entry, existing);
                 let inherited_animation = element
                     .filter(|&element| {
@@ -781,23 +762,22 @@ impl TransitionDecision {
                     inherited_animation,
                     &mut property,
                 );
-                // OPTIMIZATION: The values originating from currentColor only matters where they differ, and finding out
-                //               reads both tables. A shared value differs from nothing; values compared equal leave the
-                //               decision alone anyway.
+                // Without a transition to update, the only possible action is to start one, which
+                // requires different before- and after-change values.
+                let same_value = std::ptr::eq(property.before_change_value, property.after_change_value);
+                if same_value && existing.is_none() {
+                    return None;
+                }
                 let values_originate_from_current_color =
                     overlay_values_originate_from_current_color.unwrap_or_else(|| {
-                        !std::ptr::eq(property.before_change_value, property.after_change_value)
+                        !same_value
                             && originates_from_current_color(before_longhands, property_id)
                             && originates_from_current_color(after_longhands, property_id)
                     });
-                decide_transition(&context, &property, values_originate_from_current_color)
-            })
-            // A property the step leaves alone that holds no transition is one every consumer of the step leaves alone
-            // where the step names no action for it.
-            .filter(|action| {
-                action.kind != FfiTransitionActionKind::None
-                    || !action.start_value.is_null()
-                    || existing_for(action.property_id).is_some()
+                let action = decide_transition(&context, &property, values_originate_from_current_color);
+                // Keep no-op actions only for existing transitions.
+                (existing.is_some() || action.kind != FfiTransitionActionKind::None || !action.start_value.is_null())
+                    .then_some(action)
             })
             .collect()
     }

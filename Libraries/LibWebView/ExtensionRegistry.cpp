@@ -32,9 +32,14 @@ ExtensionRegistry::ExtensionRegistry(Optional<ByteString> uuids_path, StringView
 
 ExtensionRegistry::~ExtensionRegistry()
 {
-    for (auto& extension : m_extensions)
-        extension->did_unload({});
+    unload_all_for_exit();
     FFI::web_extensions_registry_destroy(m_registry);
+}
+
+void ExtensionRegistry::unload_all_for_exit()
+{
+    for (auto& extension : exchange(m_extensions, {}))
+        extension->did_unload({});
 }
 
 ErrorOr<void, String> ExtensionRegistry::forget(StringView id)
@@ -95,6 +100,22 @@ Vector<String> ExtensionRegistry::take_forgotten_origins()
     Vector<String> origins;
     FFI::web_extensions_registry_take_forgotten_origins(m_registry, &origins, append_string);
     return origins;
+}
+
+ExtensionRegistry::StorageKeyRange ExtensionRegistry::storage_key_range()
+{
+    Vector<String> keys;
+    FFI::web_extensions_storage_key_range(&keys, append_string);
+    return { keys[0], keys[1] };
+}
+
+void ExtensionRegistry::find_orphaned_origins(ReadonlySpan<String> storage_keys)
+{
+    Vector<FFI::FfiBytes> keys;
+    keys.ensure_capacity(storage_keys.size());
+    for (auto const& storage_key : storage_keys)
+        keys.unchecked_append(bytes_of(storage_key));
+    FFI::web_extensions_registry_find_orphaned_origins(m_registry, keys.data(), keys.size());
 }
 
 Vector<String> ExtensionRegistry::prepare_installed_for_start(ProfileOwnership ownership, Vector<String>& warnings)

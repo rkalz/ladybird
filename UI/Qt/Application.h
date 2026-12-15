@@ -121,6 +121,8 @@ public:
 
     // The location bars make their suggestions from the history, and from the search engine through the Hub.
     virtual WebView::AutocompleteService& autocomplete_service() override { return *m_autocomplete_service; }
+    // Whether the omnibox thread reads the history that the UI keeps, which it does only when the history is persisted.
+    bool autocomplete_service_reads_history() const { return m_autocomplete_service_reads_history; }
     virtual WebView::Settings& autocomplete_settings() override { return *m_settings; }
     virtual Function<void()> fetch_remote_suggestions(WebView::SearchEngine const&, String const& query, WebView::IsPrivate, Function<void(RemoteResponse)>) override;
 
@@ -356,6 +358,7 @@ private:
     virtual bool platform_prefers_more_contrast() const override;
     virtual Vector<String> platform_preferred_languages() const override;
     virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const override;
+    virtual Optional<Gfx::DrmRenderNode> platform_presentation_render_node() const override;
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const override;
 
     void update_tabs_display() const;
@@ -422,6 +425,7 @@ private:
     OwnPtr<WebView::HistoryStore> m_history_store;
     OwnPtr<WebView::AutocompleteService> m_autocomplete_service;
     bool m_should_remove_unreferenced_favicons { false };
+    bool m_autocomplete_service_reads_history { false };
     Vector<int> m_session_signal_handlers;
     OwnPtr<Bookmarks> m_bookmarks;
     OwnPtr<BackgroundTabLoader> m_background_tab_loader;

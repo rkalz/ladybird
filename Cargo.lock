@@ -2522,7 +2522,6 @@ name = "libweb_html_tokenizer"
 version = "0.1.0"
 dependencies = [
  "ak",
- "ladybird_build_support",
 ]
 
 [[package]]
@@ -2556,6 +2555,15 @@ dependencies = [
  "rustc-demangle",
  "serde_json",
  "smallvec",
+]
+
+[[package]]
+name = "libweb_rust_ffi_headers"
+version = "0.1.0"
+dependencies = [
+ "cbindgen",
+ "ladybird_build_support",
+ "serde_json",
 ]
 
 [[package]]
@@ -3637,6 +3645,7 @@ dependencies = [
  "libhttp_rust",
  "libipc_rust",
  "liburl_rust",
+ "libwebcommon_rust",
  "libwebsocket_rust",
  "rustc-demangle",
  "serde_json",

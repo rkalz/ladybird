@@ -231,6 +231,7 @@ public:
     virtual Vector<String> platform_preferred_languages() const { return {}; }
     // The GPU the platform presents on, which the compositor paints on too, so that it can share its frames without a copy.
     virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const { return {}; }
+    virtual Optional<Gfx::DrmRenderNode> platform_presentation_render_node() const { return {}; }
     // The DRM format modifiers the platform can present frames in that are shared from that GPU, or empty if it does
     // not say.
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const { return {}; }
@@ -382,7 +383,10 @@ public:
     // None where the Compositor offers no remote layers, or is gone.
     Optional<RemoteLayer> create_remote_layer();
     void destroy_remote_layer(u64 remote_layer_id);
-    void show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId>);
+    // A remote layer shows one of the contexts that belong to it, and keeps the frame it shows until that context
+    // presents one.
+    void set_remote_layer_of_context(Web::CompositorContextId, Optional<u64> remote_layer_id);
+    void show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId>, Compositing::RemoteLayerWaitForFrame);
     void set_remote_layer_fit(u64 remote_layer_id, Optional<Gfx::IntSize> fit_within);
     void begin_synchronized_resize(u64 remote_layer_id, u64 token);
     void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize);
@@ -507,11 +511,6 @@ public:
     void refresh_tab_list();
 
     Optional<Core::TimeZoneWatcher&> time_zone_watcher();
-
-    // Called by the UI when it turns out it cannot present GPU textures shared by the Compositor
-    // (e.g. importing a shared Direct3D texture failed), so the Compositor falls back to
-    // CPU-shared backing stores.
-    void notify_compositor_gpu_presentation_unavailable();
 
     // The GPU that hardware decoders must output to for the Compositor to display their frames, if there is one.
     struct CompositorGpuDevice {
@@ -827,7 +826,6 @@ private:
     u64 m_compositor_presentation_id { 0 };
     // IDs are never reused, so one from before a Compositor restart names no layer of the new process.
     u64 m_next_remote_layer_id { 1 };
-    bool m_reported_compositor_gpu_presentation_unavailable { false };
     // The last GPU a Compositor reported, which outlives that Compositor until its replacement reports.
     Optional<CompositorGpuDevice> m_compositor_gpu_device;
     Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;

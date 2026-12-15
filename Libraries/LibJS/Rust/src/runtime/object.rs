@@ -3019,17 +3019,30 @@ impl Object {
                     return Ok(false);
                 }
 
-                // iii. Let valueDesc be the PropertyDescriptor { [[Value]]: V }.
-                let mut value_descriptor = PropertyDescriptor {
-                    value: Some(value),
-                    ..Default::default()
-                };
-
                 // NOTE: We don't cache non-setter properties in the prototype chain, as that's a weird
                 //       use-case, and doesn't seem like something in need of optimization.
                 if phase == PropertyLookupPhase::OwnProperty {
                     update_inline_cache_for_property_change(cacheable_metadata, true);
                 }
+
+                // OPTIMIZATION: We just found a writable data property on the receiver. With the ordinary
+                //               internal methods, defining only its value writes the same slot and leaves the
+                //               attributes alone. Use the offset we already have instead of looking it up again.
+                if let Some(offset) = existing.property_offset
+                    && !receiver_object.has_intrinsic_accessors()
+                    && !receiver_object.has_unimplemented_properties()
+                    && receiver_object.has_ordinary_property_methods()
+                    && !value.is_accessor()
+                {
+                    receiver_object.replace_direct(vm, offset, value);
+                    return Ok(true);
+                }
+
+                // iii. Let valueDesc be the PropertyDescriptor { [[Value]]: V }.
+                let mut value_descriptor = PropertyDescriptor {
+                    value: Some(value),
+                    ..Default::default()
+                };
 
                 // iv. Return ? Receiver.[[DefineOwnProperty]](P, valueDesc).
                 return receiver_object.internal_define_own_property(
@@ -4943,13 +4956,23 @@ impl Object {
         Some(elements)
     }
 
-    /// Initialize consecutive indexed properties. An empty value in an array literal represents a hole.
-    pub fn set_indexed_property_elements(&self, values: &[Value]) {
+    fn copy_indexed_property_elements(&self, values: &[Value]) {
         let Some(elements) = self.initialize_indexed_storage(values.len()) else {
             return;
         };
         // SAFETY: The new storage has room for all elements and is separate from the input.
         unsafe { core::ptr::copy_nonoverlapping(values.as_ptr(), elements, values.len()) };
+    }
+
+    /// Initialize consecutive indexed properties from a list known to have no holes.
+    pub(crate) fn set_packed_indexed_property_elements(&self, values: &[Value]) {
+        debug_assert!(!values.contains(&Value::EMPTY));
+        self.copy_indexed_property_elements(values);
+    }
+
+    /// Initialize consecutive indexed properties. An empty value in an array literal represents a hole.
+    pub fn set_indexed_property_elements(&self, values: &[Value]) {
+        self.copy_indexed_property_elements(values);
         if values.contains(&Value::EMPTY) {
             self.indexed_storage_kind.set(IndexedStorageKind::Holey);
         }

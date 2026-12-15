@@ -1286,6 +1286,10 @@ pub enum InputStep {
     HandleSrcAttribute,
     /// Has layout take the default preferred size of the target again, which an attribute changed.
     DefaultPreferredSizeAttributeChanged,
+    ShowDataListSuggestions,
+    MoveDataListHighlight,
+    AcceptDataListSuggestion,
+    CloseDataListSuggestions,
     /// Notes that the picker of the target, which the user closed, is no longer open.
     ClosePicker,
 }
@@ -3792,7 +3796,9 @@ pub(crate) fn end_removing_all_children(main_thread: &mut MainThread<'_>, parent
 /// kept in `children_removal`.
 ///
 /// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
+// OPTIMIZATION: Inline this so the caller removing all children can leave out the check for deferred style
+//               changes on each child.
+#[inline(always)]
 pub(crate) fn prepare_removal(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,

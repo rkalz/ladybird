@@ -9,6 +9,7 @@
 pub mod action;
 pub mod alarms;
 pub mod api;
+pub mod bookmarks;
 pub mod browser_settings;
 pub mod content_scripts;
 pub mod cookies;
@@ -18,6 +19,7 @@ pub mod extension_uuids;
 pub mod ffi;
 #[cfg(test)]
 mod ffi_test_stubs;
+pub mod history;
 pub mod installed;
 pub mod management;
 pub mod manifest;
@@ -30,6 +32,7 @@ pub mod profile_files;
 pub mod registered_content_scripts;
 pub mod registry;
 pub mod resource_path;
+pub mod response_filters;
 pub mod scripting;
 pub mod storage;
 pub mod tabs;

@@ -7,6 +7,7 @@
 #include <AK/JsonValue.h>
 #include <LibCore/Process.h>
 #include <LibGamepad/SDLGamepadSource.h>
+#include <LibWebView/AutocompleteService.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <UI/Qt/Application.h>
@@ -153,10 +154,10 @@ void HubConnection::view_clear_backing_stores(u64 view_id)
         view->did_clear_backing_stores();
 }
 
-void HubConnection::view_set_remote_layer(u64 view_id, Compositing::RemoteLayerHostHandle host_handle)
+void HubConnection::page_host_set_remote_layer(u64 page_host_id, Compositing::RemoteLayerHostHandle host_handle)
 {
-    if (auto* view = RemoteView::find(view_id))
-        view->did_set_remote_layer(host_handle);
+    if (auto* page_host = PageHost::find(page_host_id))
+        page_host->did_set_remote_layer(host_handle);
 }
 
 void HubConnection::view_did_present_frame_in_remote_layer(u64 view_id, Gfx::IntSize size, double device_pixel_ratio)
@@ -403,6 +404,30 @@ void HubConnection::window_request(WebView::WindowRequest request)
     Application::the().do_window_request(request, [this, request_id = request.id](Optional<String> error, Optional<u64> window_key) {
         async_window_request_done(request_id, move(error), window_key);
     });
+}
+
+void HubConnection::extension_history_search(WebView::ExtensionHistorySearch search)
+{
+    auto search_id = search.id;
+    auto answer = [search_id](Vector<WebView::HistoryEntry> entries) {
+        Vector<WebView::ExtensionHistoryPage> pages;
+        pages.ensure_capacity(entries.size());
+        for (auto& entry : entries)
+            pages.unchecked_append({ .url = move(entry.url), .title = move(entry.title), .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time });
+        HubConnection::the().async_extension_history_search_done(search_id, pages);
+    };
+    // NB: A history that is not persisted is in memory only, where the omnibox thread does not see it.
+    if (!Application::the().autocomplete_service_reads_history()) {
+        answer(Application::history_store().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true }));
+        return;
+    }
+    Application::the().autocomplete_service().search_history(move(search), move(answer));
+}
+
+// NB: Extensions see no favicons of bookmarks, so the items go without them.
+void HubConnection::extension_bookmarks_read(u64 request_id)
+{
+    async_extension_bookmarks_read(request_id, Application::bookmark_store().serialize_items().serialized());
 }
 
 void HubConnection::app_display_error_dialog(String message)
@@ -1309,10 +1334,10 @@ void HubConnection::view_close_select_dropdown(u64 view_id)
         view->on_close_select_dropdown();
 }
 
-void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items)
+void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_select_dropdown)
-        view->on_request_select_dropdown(request_id, move(content_position), move(minimum_width), move(item_font_size), move(items));
+        view->on_request_select_dropdown(request_id, select_rect, item_font_size, move(items));
 }
 
 void HubConnection::view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control)

@@ -12,10 +12,24 @@
 // For content scripts, it runs in the realm of the extension's wrapper world instead, and builds only the API of
 // content scripts.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts#webextension_apis
-(function (send, reply, setHandler, bootstrapJSON, globalObject, isContentScript, publicSuffix, views, nextMenuItemId) {
+(function (
+    send,
+    reply,
+    setHandler,
+    bootstrapJSON,
+    globalObject,
+    isContentScript,
+    publicSuffix,
+    views,
+    nextMenuItemId,
+    controlFilter
+) {
     "use strict";
 
     const ArrayIsArray = Array.isArray;
+    const DateConstructor = Date;
+    const DatePrototypeGetTime = Date.prototype.getTime;
+    const ArrayPrototypeShift = Array.prototype.shift;
     const ArrayPrototypePush = Array.prototype.push;
     const ArrayPrototypeIncludes = Array.prototype.includes;
     const ErrorConstructor = Error;
@@ -53,10 +67,11 @@
     const TypeErrorConstructor = TypeError;
     const URLConstructor = URL;
     const consoleError = console.error;
-    const consoleWarn = console.warn;
     const fetchFunction = globalObject.fetch;
     const createImageBitmapFunction = globalObject.createImageBitmap;
     const OffscreenCanvasConstructor = globalObject.OffscreenCanvas;
+    const ImageConstructor = globalObject.Image;
+    const HTMLImageElementPrototypeDecode = globalObject.HTMLImageElement?.prototype.decode;
     const NumberPrototypeToString = Number.prototype.toString;
     const MathMax = Math.max;
     const MathRound = Math.round;
@@ -65,6 +80,13 @@
     const NumberParseInt = Number.parseInt;
     const reportError = globalObject.reportError;
     const navigatorObject = globalObject.navigator;
+    const ArrayBufferPrototypeGetByteLength = ObjectGetOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+    const Uint8ArrayConstructor = Uint8Array;
+    const Uint8ArrayFromBase64 = Uint8Array.fromBase64;
+    const TypedArrayPrototypeGetBuffer = ObjectGetOwnPropertyDescriptor(
+        ObjectGetPrototypeOf(Uint8Array.prototype),
+        "buffer"
+    ).get;
     const navigatorLanguagesGetter = ObjectGetOwnPropertyDescriptor(
         ObjectGetPrototypeOf(navigatorObject),
         "languages"
@@ -160,6 +182,8 @@
     const onStorageChanged = makeEvent();
     const onAlarm = makeEvent();
     const onCookieChanged = makeEvent();
+    const onHistoryVisited = makeEvent();
+    const onHistoryVisitRemoved = makeEvent();
     // NB: The onChange events of the settings, by "namespace.name", one in each of the chrome and browser namespaces.
     const settingChangeEvents = new MapConstructor();
     const onActionClicked = makeEvent();
@@ -301,33 +325,55 @@
     // The Hub keeps the filter of each listener, and sends the event of a request with the IDs of the listeners that
     // see it.
     const webRequestListeners = new MapConstructor();
-    let hasWarnedOfAuthAnswers = false;
+    // The IDs of the asyncBlocking listeners of onAuthRequired, which answer through a callback, as in other browsers.
+    const asyncBlockingListenerIds = new MapConstructor();
+    const eventsWithBlockingOption = ["onBeforeRequest", "onBeforeSendHeaders", "onHeadersReceived", "onAuthRequired"];
 
     function makeWebRequestEvent(eventName) {
-        return makeHubEvent("webRequest", eventName, webRequestListeners, (filter, extraInfoSpec) => {
-            if (filter === null || typeof filter !== "object")
-                throw new TypeErrorConstructor("The filter must be an object");
-            // NB: The Hub checks the filter and the options. What it can check here, it does at once, as other
-            //     browsers check them all at once.
-            if (!ArrayIsArray(filter.urls)) throw new TypeErrorConstructor("The filter must have a list of URLs");
-            if (extraInfoSpec !== undefined && extraInfoSpec !== null && !ArrayIsArray(extraInfoSpec))
-                throw new TypeErrorConstructor("The options of the listener must be a list");
-            const options = extraInfoSpec === undefined ? null : extraInfoSpec;
-            if (
-                eventName === "onAuthRequired" &&
-                options !== null &&
-                (call(ArrayPrototypeIncludes, options, "blocking") ||
-                    call(ArrayPrototypeIncludes, options, "asyncBlocking")) &&
-                !hasWarnedOfAuthAnswers
-            ) {
-                // FIXME: Let the answer of such a listener give credentials to the request, once the Hub can pass them
-                //        to the network without the process of the page seeing them. Until then the listener only
-                //        sees the event, as password managers add it as they start and must not fail there.
-                hasWarnedOfAuthAnswers = true;
-                call(consoleWarn, console, "webRequest.onAuthRequired: answers of listeners are not supported yet");
-            }
-            return id => [eventName, id, filter, options];
-        });
+        const forgetId = id => call(MapPrototypeDelete, asyncBlockingListenerIds, id);
+        return makeHubEvent(
+            "webRequest",
+            eventName,
+            webRequestListeners,
+            (filter, extraInfoSpec) => {
+                if (filter === null || typeof filter !== "object")
+                    throw new TypeErrorConstructor("The filter must be an object");
+                // NB: The Hub checks the filter and the options. What it can check here, it does at once, as other
+                //     browsers check them all at once.
+                if (!ArrayIsArray(filter.urls)) throw new TypeErrorConstructor("The filter must have a list of URLs");
+                if (extraInfoSpec !== undefined && extraInfoSpec !== null && !ArrayIsArray(extraInfoSpec))
+                    throw new TypeErrorConstructor("The options of the listener must be a list");
+                const options = extraInfoSpec === undefined ? null : extraInfoSpec;
+                // NB: The Hub decides by the permission itself. This throws the error of other browsers at once.
+                const isAsyncBlocking =
+                    eventName === "onAuthRequired" &&
+                    options !== null &&
+                    call(ArrayPrototypeIncludes, options, "asyncBlocking");
+                if (isAsyncBlocking && call(ArrayPrototypeIncludes, options, "blocking"))
+                    throw new ErrorConstructor("The blocking and asyncBlocking options exclude each other");
+                if (
+                    options !== null &&
+                    call(ArrayPrototypeIncludes, eventsWithBlockingOption, eventName) &&
+                    (call(ArrayPrototypeIncludes, options, "blocking") || isAsyncBlocking) &&
+                    !hasPermission("webRequestBlocking")
+                ) {
+                    if (eventName !== "onAuthRequired")
+                        throw new ErrorConstructor(
+                            "Using webRequest.addListener with the blocking option requires the 'webRequestBlocking' permission."
+                        );
+                    if (!hasPermission("webRequestAuthProvider"))
+                        throw new ErrorConstructor(
+                            "Using webRequest.onAuthRequired.addListener with the blocking option requires either the " +
+                                "'webRequestBlocking' or 'webRequestAuthProvider' permission."
+                        );
+                }
+                return id => {
+                    if (isAsyncBlocking) call(MapPrototypeSet, asyncBlockingListenerIds, id, true);
+                    return [eventName, id, filter, options];
+                };
+            },
+            forgetId
+        );
     }
 
     const webRequestEventNames = [
@@ -495,7 +541,7 @@
     // A blocking listener answers with what to do with the request, or with a promise of it. The first answer that
     // cancels the request decides. Each other part of the answer lists what the listeners gave for it, in their order,
     // and the Hub takes the first that is valid. An event without a token wants no answer.
-    const blockingResponseParts = ["redirectUrl", "requestHeaders", "responseHeaders"];
+    const blockingResponseParts = ["redirectUrl", "requestHeaders", "responseHeaders", "authCredentials"];
     // NB: The Hub reads an answer of up to 4 MiB, which this many UTF-16 code units of JSON never exceed. What a listener
     //     gives for a part that does not fit is left out, and the rest of the answer still counts.
     const maxBlockingResponseLength = 1024 * 1024;
@@ -512,6 +558,15 @@
         report(new ErrorConstructor(message));
     }
     function dispatchWebRequestEvent(token, ids, details) {
+        // NB: The bytes of a request body arrive in base64, and listeners read them as an ArrayBuffer.
+        const raw = details.requestBody === undefined ? undefined : details.requestBody.raw;
+        if (raw !== undefined) {
+            for (let i = 0; i < raw.length; ++i)
+                raw[i].bytes = call(
+                    TypedArrayPrototypeGetBuffer,
+                    call(Uint8ArrayFromBase64, Uint8ArrayConstructor, raw[i].bytes)
+                );
+        }
         // NB: The answers are kept by the position of their listener, in a Map, as arrays use built-ins that the page
         //     can change.
         const results = new MapConstructor();
@@ -573,6 +628,7 @@
                 read("redirectUrl", value => typeof value === "string");
                 read("requestHeaders", () => true);
                 read("responseHeaders", () => true);
+                read("authCredentials", () => true);
                 call(MapPrototypeSet, results, i, parts);
             }
             decide();
@@ -582,7 +638,20 @@
             if (listener === undefined) continue;
             let response;
             try {
-                response = call(listener, undefined, details);
+                if (call(MapPrototypeHas, asyncBlockingListenerIds, ids[i])) {
+                    // NB: What the listener returns is not its answer, as in other browsers. An exception after the
+                    //     listener answered keeps the answer.
+                    response = new PromiseConstructor(resolve => {
+                        try {
+                            call(listener, undefined, details, value => resolve(value));
+                        } catch (exception) {
+                            report(exception);
+                            resolve(undefined);
+                        }
+                    });
+                } else {
+                    response = call(listener, undefined, details);
+                }
             } catch (exception) {
                 report(exception);
                 continue;
@@ -905,9 +974,204 @@
         }
     }
 
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/StreamFilter
+    // The filters of webRequest.filterResponseData() of this document, by the ID that it gives each, until they end.
+    // The Hub checks each command, so a filter that the extension changed only breaks itself.
+    const responseFilters = new MapConstructor();
+    let lastResponseFilterId = 0;
+    // The commands of controlFilter(), see Bindings/Rust/src/web_extensions/extension_api.rs.
+    const filterAttach = 0;
+    const filterWrite = 1;
+    const filterAcknowledge = 2;
+    const filterClose = 3;
+    const filterDisconnect = 4;
+
+    const filterEventTypes = ["data", "start", "stop", "error"];
+
+    // NB: The listeners of addEventListener() run after the on* handler, as for an EventTarget.
+    function dispatchFilterEvent(state, handlerName, event) {
+        const responseFilter = state.filter;
+        let handler = null;
+        try {
+            handler = responseFilter[handlerName];
+        } catch (exception) {
+            report(exception);
+        }
+        const listeners = state.listeners[event.type];
+        const callbacks = typeof handler === "function" ? [handler] : [];
+        for (let i = 0; i < listeners.length; ++i) call(ArrayPrototypePush, callbacks, listeners[i]);
+        for (let i = 0; i < callbacks.length; ++i) {
+            const callback = callbacks[i];
+            try {
+                if (typeof callback === "function") call(callback, responseFilter, event);
+                else call(callback.handleEvent, callback, event);
+            } catch (exception) {
+                report(exception);
+            }
+        }
+    }
+
+    function startFilter(state) {
+        if (state.status !== "uninitialized") return;
+        state.status = "transferringdata";
+        dispatchFilterEvent(state, "onstart", { type: "start" });
+    }
+
+    // NB: Each chunk is acknowledged as it is given to ondata, so what the Hub was not told of is what ondata was not
+    //     given, which goes on unchanged if the filter goes away. The Hub sends more once it learns of it, which a
+    //     suspended filter does once it resumes.
+    function deliverFilterData(state, data) {
+        controlFilter(filterAcknowledge, state.id, call(ArrayBufferPrototypeGetByteLength, data));
+        dispatchFilterEvent(state, "ondata", { type: "data", data });
+    }
+
+    function deliverFilterEnd(state) {
+        state.status = "finishedtransferringdata";
+        dispatchFilterEvent(state, "onstop", { type: "stop" });
+    }
+
+    function didReceiveFilterData(state, data) {
+        startFilter(state);
+        if (state.status === "suspended") {
+            call(ArrayPrototypePush, state.held, data);
+            return;
+        }
+        if (state.status === "transferringdata") deliverFilterData(state, data);
+    }
+
+    function didReceiveFilterEnd(state, error) {
+        if (error !== null) {
+            call(MapPrototypeDelete, responseFilters, state.id);
+            state.held = [];
+            state.status = "failed";
+            state.error = error;
+            dispatchFilterEvent(state, "onerror", { type: "error" });
+            return;
+        }
+        startFilter(state);
+        if (state.status === "suspended") {
+            state.heldEnd = true;
+            return;
+        }
+        if (state.status === "transferringdata") deliverFilterEnd(state);
+    }
+
+    function canTransfer(state) {
+        return (
+            state.status === "transferringdata" ||
+            state.status === "finishedtransferringdata" ||
+            state.status === "suspended"
+        );
+    }
+
+    function throwFilterState(state) {
+        throw new ErrorConstructor(`The filter is ${state.status}`);
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/filterResponseData
+    function filterResponseData(requestId) {
+        const id = ++lastResponseFilterId;
+        const state = {
+            id,
+            status: "uninitialized",
+            error: "",
+            held: [],
+            heldEnd: false,
+            filter: null,
+            listeners: { data: [], start: [], stop: [], error: [] },
+        };
+        const responseFilter = {
+            ondata: null,
+            onstart: null,
+            onstop: null,
+            onerror: null,
+            get status() {
+                return state.status;
+            },
+            get error() {
+                return state.error;
+            },
+            addEventListener(type, callback) {
+                if (
+                    !call(ArrayPrototypeIncludes, filterEventTypes, type) ||
+                    callback === null ||
+                    callback === undefined
+                )
+                    return;
+                const listeners = state.listeners[type];
+                if (!call(ArrayPrototypeIncludes, listeners, callback)) call(ArrayPrototypePush, listeners, callback);
+            },
+            removeEventListener(type, callback) {
+                if (!call(ArrayPrototypeIncludes, filterEventTypes, type)) return;
+                const listeners = state.listeners[type];
+                const kept = [];
+                for (let i = 0; i < listeners.length; ++i) {
+                    if (listeners[i] !== callback) call(ArrayPrototypePush, kept, listeners[i]);
+                }
+                state.listeners[type] = kept;
+            },
+            write(data) {
+                if (!canTransfer(state)) throwFilterState(state);
+                controlFilter(filterWrite, id, data);
+            },
+            close() {
+                if (!canTransfer(state)) throwFilterState(state);
+                state.held = [];
+                call(MapPrototypeDelete, responseFilters, id);
+                state.status = "closed";
+                controlFilter(filterClose, id, 0);
+            },
+            disconnect() {
+                if (state.status === "disconnected") return;
+                if (!canTransfer(state)) throwFilterState(state);
+                // NB: As in other browsers, what ondata was not given, such as what a suspended filter held, goes on
+                //     unchanged, which the Hub passes on.
+                state.held = [];
+                call(MapPrototypeDelete, responseFilters, id);
+                state.status = "disconnected";
+                controlFilter(filterDisconnect, id, 0);
+            },
+            suspend() {
+                if (state.status === "suspended") return;
+                if (state.status !== "transferringdata") throwFilterState(state);
+                state.status = "suspended";
+            },
+            resume() {
+                if (state.status === "transferringdata") return;
+                if (state.status !== "suspended") throwFilterState(state);
+                state.status = "transferringdata";
+                while (state.held.length > 0 && state.status === "transferringdata")
+                    deliverFilterData(state, call(ArrayPrototypeShift, state.held));
+                if (state.heldEnd && state.status === "transferringdata") {
+                    state.heldEnd = false;
+                    deliverFilterEnd(state);
+                }
+            },
+        };
+        state.filter = responseFilter;
+        call(MapPrototypeSet, responseFilters, id, state);
+        // NB: The Hub refuses an ID that names no request, as it refuses any request that the filter may not attach to.
+        const text = StringConstructor(requestId);
+        const number = NumberParseInt(text, 10);
+        const isRequestId =
+            NumberIsInteger(number) &&
+            number > 0 &&
+            number <= NumberMaxSafeInteger &&
+            StringConstructor(number) === text;
+        controlFilter(filterAttach, id, isRequestId ? number : 0);
+        return responseFilter;
+    }
+
     setHandler((kind, id, text, json) => {
         if (kind === "response") {
             settleRequest(id, text, json);
+            return;
+        }
+        if (kind === "filterData" || kind === "filterEnd") {
+            const state = call(MapPrototypeGet, responseFilters, id);
+            if (state === undefined) return;
+            if (kind === "filterData") didReceiveFilterData(state, json);
+            else didReceiveFilterEnd(state, text);
             return;
         }
         if (kind !== "event") return;
@@ -973,6 +1237,14 @@
                 parsed[2] === true ? call(MapPrototypeGet, menuItemOnclicks, parsed[0].menuItemId) : undefined;
             if (onclick !== undefined) callListeners(new MapConstructor([[onclick, true]]), args);
             dispatchEvent(onMenuClicked, args);
+            return;
+        }
+        if (text === "history.onVisited") {
+            dispatchEvent(onHistoryVisited, JSONParse(json));
+            return;
+        }
+        if (text === "history.onVisitRemoved") {
+            dispatchEvent(onHistoryVisitRemoved, JSONParse(json));
             return;
         }
         if (text === "cookies.onChanged") {
@@ -1126,6 +1398,27 @@
     }
 
     // The arguments of a function that takes one, which the Hub reads as null if it is left out.
+    // The time of a date of the history API in milliseconds since the epoch, which may be given as a Date, a number, or
+    // a string, as other browsers read it. The Hub rejects a date that is not valid.
+    function historyTime(value) {
+        if (value === undefined || value === null) return null;
+        if (typeof value === "string" && call(RegExpPrototypeExec, /^\d+$/, value) !== null)
+            value = NumberParseInt(value, 10);
+        const time = call(DatePrototypeGetTime, new DateConstructor(value));
+        return time === time ? time : "invalid";
+    }
+
+    // The query of history.search(), with its dates in milliseconds.
+    function historyQuery(query) {
+        if (typeof query !== "object" || query === null) return query ?? null;
+        return {
+            text: query.text,
+            startTime: historyTime(query.startTime),
+            endTime: historyTime(query.endTime),
+            maxResults: query.maxResults ?? null,
+        };
+    }
+
     function firstArgument(args) {
         return [args[0] ?? null];
     }
@@ -2167,10 +2460,38 @@
                 onChanged: onCookieChanged.event,
             };
         }
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history
+        if (hasPermission("history")) {
+            api.history = {
+                search: hubFunctions("history", takesCallbacks)("search", args => [historyQuery(args[0])]),
+                onVisited: onHistoryVisited.event,
+                onVisitRemoved: onHistoryVisitRemoved.event,
+            };
+        }
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks
+        if (hasPermission("bookmarks")) {
+            const bookmarksFunction = hubFunctions("bookmarks", takesCallbacks);
+            api.bookmarks = {
+                get: bookmarksFunction("get"),
+                getChildren: bookmarksFunction("getChildren"),
+                getRecent: bookmarksFunction("getRecent"),
+                getSubTree: bookmarksFunction("getSubTree"),
+                getTree: bookmarksFunction("getTree", () => []),
+                search: bookmarksFunction("search"),
+            };
+        }
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/dns/resolve
         if (hasPermission("dns")) {
             api.dns = {
                 resolve: hubFunctions("dns", takesCallbacks)("resolve", args => [args[0], args[1] ?? []]),
+            };
+        }
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search
+        if (hasPermission("search")) {
+            const searchFunction = hubFunctions("search", takesCallbacks);
+            api.search = {
+                query: searchFunction("query"),
+                search: searchFunction("search"),
             };
         }
         addStubs(api, takesCallbacks);
@@ -2198,6 +2519,15 @@
             };
             for (let i = 0; i < webRequestEventNames.length; ++i)
                 webRequest[webRequestEventNames[i]] = webRequestEvents[webRequestEventNames[i]];
+            // NB: As in other browsers, from manifest version 3 on, filters need the webRequestFilterResponse
+            //     permission.
+            if (bootstrap.manifest.manifest_version < 3 || hasPermission("webRequestFilterResponse")) {
+                webRequest.filterResponseData = filterResponseData;
+            } else {
+                webRequest.filterResponseData = () => {
+                    throw new ErrorConstructor('Missing required "webRequestFilterResponse" permission');
+                };
+            }
             api.webRequest = webRequest;
         }
         // NB: Only an extension with a toolbar button has the API of the button.
@@ -2227,7 +2557,27 @@
             throw new ErrorConstructor(`The icon ${path} could not be loaded`);
         }
         if (!response.ok) throw new ErrorConstructor(`The icon ${path} could not be loaded`);
-        return await call(createImageBitmapFunction, globalObject, await response.blob());
+        const blob = await response.blob();
+        // NB: An image element decodes an SVG image as every image of a page is, with no scripts and no resources of its
+        //     own, and the canvas rasterizes it at the size that the icon is drawn at. A page with no document has no
+        //     image element, and gets the error of createImageBitmap() for an SVG image.
+        if (blob.type !== "image/svg+xml" || ImageConstructor === undefined)
+            return await call(createImageBitmapFunction, globalObject, blob);
+        const image = new ImageConstructor();
+        image.src = url;
+        try {
+            await call(HTMLImageElementPrototypeDecode, image);
+        } catch {
+            throw new ErrorConstructor(`The icon ${path} could not be decoded`);
+        }
+        // NB: An SVG image is drawn as large as an icon goes, keeping its aspect ratio, or square if it has none.
+        const hasSize = image.naturalWidth > 0 && image.naturalHeight > 0;
+        const width = hasSize ? image.naturalWidth : 1;
+        const height = hasSize ? image.naturalHeight : 1;
+        const scale = MAX_ICON_IMAGE_SIZE / MathMax(width, height);
+        image.width = MathMax(1, MathRound(width * scale));
+        image.height = MathMax(1, MathRound(height * scale));
+        return image;
     }
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browserAction/ImageDataType

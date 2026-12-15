@@ -16,6 +16,7 @@ use ak::ZoneVec;
 use crate::ir::BlockId;
 use crate::ir::Graph;
 use ak::ZoneBitSet;
+use core::cell::OnceCell;
 
 /// A block's children in reverse block order, as GVN pushes them onto its stack.
 #[derive(Clone, Copy)]
@@ -41,6 +42,13 @@ impl Links {
     }
 }
 
+/// A natural loop and the back edges to its header.
+pub(super) struct Loop<'w> {
+    pub header: BlockId,
+    pub blocks: ZoneBitSet<'w>,
+    pub back_edge_sources: ZoneVec<'w, BlockId>,
+}
+
 /// The dominator tree of a graph, in lists of a work zone. `compute()` makes them anew for the graph as it is then,
 /// in the memory they have where it is enough.
 pub struct Dominators<'w> {
@@ -60,6 +68,7 @@ pub struct Dominators<'w> {
     ranks: ZoneVec<'w, u32>,
     /// The blocks that a walk still has to enter or leave, and whether it is to leave them.
     pending: ZoneVec<'w, (BlockId, bool)>,
+    loops: OnceCell<ZoneVec<'w, Loop<'w>>>,
 }
 
 impl<'w> Dominators<'w> {
@@ -77,6 +86,25 @@ impl<'w> Dominators<'w> {
             order: ZoneVec::new_in(work),
             ranks: ZoneVec::new_in(work),
             pending: ZoneVec::new_in(work),
+            loops: OnceCell::new(),
+        }
+    }
+
+    /// Compute the tree the first time a pass asks for it. Passes sharing
+    /// the tree must call `compute()` again if they change the CFG.
+    pub(super) fn ensure_tree(&mut self, graph: &Graph) {
+        if self.links.is_empty() {
+            self.compute_tree(graph);
+        }
+        debug_assert_eq!(self.links.len(), graph.blocks.len() + 1);
+    }
+
+    /// The first pass may only need the tree for a walk. Number the tree
+    /// when a later pass needs to ask dominance questions.
+    pub(super) fn ensure_numbered(&mut self, graph: &Graph) {
+        self.ensure_tree(graph);
+        if self.tree_intervals.is_empty() {
+            self.compute_tree_intervals();
         }
     }
 
@@ -102,6 +130,7 @@ impl<'w> Dominators<'w> {
     }
 
     fn compute_tree(&mut self, graph: &Graph) {
+        self.loops.take();
         let count = graph.blocks.len();
         self.reachable.clear();
         self.reachable.resize(count, false);
@@ -298,6 +327,30 @@ impl<'w> Dominators<'w> {
         self.reachable[block.index()]
     }
 
+    /// Discover the loops once for both loop invariant code motion
+    /// and interrupt check elimination. The blocks and edges stay the
+    /// same as long as we can keep the dominator tree.
+    pub(super) fn loops(&self, graph: &Graph) -> &[Loop<'w>] {
+        self.loops.get_or_init(|| {
+            let work = self.idom.zone();
+            let mut loops = ZoneVec::new_in(work);
+            for index in 0..graph.blocks.len() {
+                let header = BlockId::from_index(index);
+                let back_edge_sources = self.back_edge_sources(graph, header, work);
+                if back_edge_sources.is_empty() {
+                    continue;
+                }
+                let blocks = self.loop_blocks(graph, header, &back_edge_sources, work);
+                loops.push(Loop {
+                    header,
+                    blocks,
+                    back_edge_sources,
+                });
+            }
+            loops
+        })
+    }
+
     /// The predecessors of `header` that it dominates: the sources of the
     /// back edges of the loop it heads, if it heads one.
     pub fn back_edge_sources<'v>(&self, graph: &Graph, header: BlockId, work: &'v Zone) -> ZoneVec<'v, BlockId> {
@@ -418,6 +471,17 @@ mod tests {
             }
             dominators.compute(&graph);
             assert_eq!(dominators.idom(BlockId(3)), parent);
+            // Only the first graph has a single entry to the loop.
+            // Recomputing the dominators also discards its loop list.
+            let loops = dominators.loops(&graph);
+            if target == 2 {
+                assert_eq!(loops.len(), 1);
+                assert_eq!(loops[0].header, BlockId(3));
+                assert_eq!(loops[0].back_edge_sources, [BlockId(4)]);
+                assert!(loops[0].blocks.iter().eq([3, 4]));
+            } else {
+                assert!(loops.is_empty());
+            }
         }
     }
 
@@ -464,7 +528,7 @@ mod tests {
             }
             // NB: The tables of one graph serve the next one.
             dominators.compute(&graph);
-            let tree = Dominators::for_walk(&graph, &work);
+            let mut tree = Dominators::for_walk(&graph, &work);
             let mut reachable = vec![false; count];
             let mut pending = graph.entries().collect::<Vec<_>>();
             while let Some(block) = pending.pop() {
@@ -479,6 +543,8 @@ mod tests {
             assert_eq!(&*dominators.reachable, &reachable[..]);
             assert_eq!(&*tree.reachable, &reachable[..]);
             assert_eq!(&*tree.idom, &*dominators.idom);
+            tree.ensure_numbered(&graph);
+            assert_eq!(&*tree.tree_intervals, &*dominators.tree_intervals);
             // NB: Independently solve the defining set equations: each
             //     block dominates itself and inherits the intersection of
             //     its predecessors' dominators.

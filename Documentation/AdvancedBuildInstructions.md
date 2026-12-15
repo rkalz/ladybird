@@ -143,9 +143,10 @@ three steps:
 [web-benchmarks](https://github.com/LadybirdBrowser/web-benchmarks), which is what the release builds are optimized
 for. On macOS, it merges with the `llvm-profdata` of Xcode unless `--llvm-profdata` names another.
 
-Then build with `LADYBIRD_PGO_PROFILE` set to the merged file. The static libraries that vcpkg builds are not
-instrumented or optimized with the profile. The build does not notice when the file at that path changes, so give a new
-profile a new path.
+Then build with `LADYBIRD_PGO_PROFILE` set to the merged file. Both builds need the release of rustc that
+`rust-toolchain.toml` pins, because rustc names Rust functions after its release. The static libraries that vcpkg builds
+are not instrumented or optimized with the profile. The build does not notice when the file at that path changes, so
+give a new profile a new path.
 
 ## Building the Flatpak
 
@@ -164,6 +165,10 @@ flatpak-builder --user --force-clean --install-deps-from=flathub \
 This command will build the Flatpak bundle and install it into the local Flatpak repository at `Build/repo`. Expect this
 to take a long time, as it will download and build all the dependencies of Ladybird as well. `flatpak-builder` will drop
 caches and build files in `.flatpak-builder`, as well as in the two subfolders `Build/repo` and `Build/flatpak`.
+
+The manifest builds Ladybird with the Rust release that `rust-toolchain.toml` pins, from the archives that
+`Meta/CMake/flatpak/rust-toolchain-sources.json` lists. After a change to `rust-toolchain.toml`, run
+`Meta/CMake/flatpak/generate-rust-toolchain-sources.py` to update that list.
 
 `flatpak-builder` 1.4.5 and newer record the license files of the dependencies, which the `LICENSES.txt` of the
 Flatpak reproduces. With an older version, `LICENSES.txt` only names the dependencies.

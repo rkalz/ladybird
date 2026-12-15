@@ -29,6 +29,7 @@
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportStore.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/NotificationBackend.h>
@@ -37,6 +38,7 @@
 #include <LibWebView/ReportSubmission.h>
 #include <UI/Qt/BackgroundTabLoader.h>
 #include <UI/Qt/BookmarksPage.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/SystemAppearance.h>
 #if defined(AK_OS_MACOS)
 #    include <AK/AtomicRefCounted.h>
@@ -624,6 +626,7 @@ Hub::UIInfo Application::current_ui_info() const
     info.prefers_more_contrast = platform_prefers_more_contrast();
     info.preferred_languages = platform_preferred_languages();
     info.presentation_gpu_device = platform_presentation_gpu_device();
+    info.presentation_render_node = platform_presentation_render_node();
     info.presentation_drm_format_modifiers = platform_presentation_drm_format_modifiers();
     return info;
 }
@@ -1375,7 +1378,16 @@ Vector<String> Application::platform_preferred_languages() const
 Optional<Gfx::GpuDeviceIdentity> Application::platform_presentation_gpu_device() const
 {
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    return WebContentView::presentation_gpu_device();
+    return PageHost::presentation_gpu_device();
+#else
+    return {};
+#endif
+}
+
+Optional<Gfx::DrmRenderNode> Application::platform_presentation_render_node() const
+{
+#ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
+    return PageHost::presentation_render_node();
 #else
     return {};
 #endif
@@ -1384,7 +1396,7 @@ Optional<Gfx::GpuDeviceIdentity> Application::platform_presentation_gpu_device()
 Vector<u64> Application::platform_presentation_drm_format_modifiers() const
 {
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    return WebContentView::presentation_drm_format_modifiers();
+    return PageHost::presentation_drm_format_modifiers();
 #else
     return {};
 #endif
@@ -1536,6 +1548,7 @@ void Application::create_history_store(ByteString const& data_directory, bool us
         m_should_remove_unreferenced_favicons = true;
         // NB: The omnibox reads the history on a thread of its own, with a connection of its own.
         create_autocomplete_service(data_directory);
+        m_autocomplete_service_reads_history = true;
         return;
     }
 
@@ -1601,7 +1614,18 @@ SessionStore& Application::session_store(WebView::IsPrivate is_private)
 
 void Application::did_clear_history_since(UnixDateTime since)
 {
+    // NB: Extensions hear which pages went, or for too many, that all did.
+    auto removed = m_history_store->list_entries({}, 0, WebView::ExtensionPlaces::max_removed_history_urls + 1, { .visited_since = since, .with_favicons = false });
     m_history_store->remove_entries_accessed_since(since);
+    if (removed.size() > WebView::ExtensionPlaces::max_removed_history_urls) {
+        HubConnection::the().async_history_pages_removed(true, {});
+    } else if (!removed.is_empty()) {
+        Vector<String> removed_urls;
+        removed_urls.ensure_capacity(removed.size());
+        for (auto& entry : removed)
+            removed_urls.unchecked_append(move(entry.url));
+        HubConnection::the().async_history_pages_removed(false, removed_urls);
+    }
     for (auto* store : { m_session_store.ptr(), m_private_session_store.ptr() }) {
         if (!store)
             continue;

@@ -24,6 +24,7 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/RemoteView.h>
@@ -101,6 +102,7 @@ bool RemoteView::open_view(Hub::View::InitialState initial_state)
         .system_theme = move(initial_state.system_theme),
         .screen_rects = move(initial_state.screen_rects),
         .owner_view_id = initial_state.owner_view_id,
+        .page_host_id = initial_state.page_host_id,
         .websites_prefer_dark = initial_state.websites_prefer_dark,
         .is_tab = initial_state.is_tab,
     });
@@ -293,6 +295,7 @@ void RemoteView::did_install_backing_stores(u64 page_id, Vector<i32> bitmap_ids,
         return;
     }
     m_backing_stores_page_id = page_id;
+    let_go_of_backing_stores();
 }
 
 void RemoteView::did_present_backing_store(u64 page_id, i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
@@ -720,8 +723,13 @@ void RemoteView::did_change_favicon(Optional<Gfx::Bitmap const&> favicon, Option
 
 void RemoteView::did_visit_page(URL::URL const& url, Optional<String> const& title, WebView::HistoryVisitTransition transition)
 {
-    if (is_private() == WebView::IsPrivate::No)
-        Application::history_store().record_visit(url, title, UnixDateTime::now(), transition);
+    if (is_private() == WebView::IsPrivate::Yes)
+        return;
+    auto& history = Application::history_store();
+    history.record_visit(url, title, UnixDateTime::now(), transition);
+    // NB: Extensions hear only of the visits that the history kept.
+    if (auto entry = history.entry_for_url(url); entry.has_value())
+        HubConnection::the().async_history_page_visited({ .url = entry->url, .title = entry->title, .visit_count = entry->visit_count, .last_visit_time = entry->last_visited_time });
 }
 
 void RemoteView::did_change_visited_page_title(URL::URL const& url, String const& title)

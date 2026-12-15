@@ -270,12 +270,20 @@ fn are_code_units_of<C: CodeUnit>(units: &[C], key: &PropertyKey) -> bool {
     C::equals_utf16_view(units, Utf16View::of_fly_string(key.as_string()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum CachedStringLength {
+    #[default]
+    Empty,
+    Ascii(u8),
+    Utf16(u8),
+}
+
 /// For ASCII text the two words hold the entire value, padded with zeros. For UTF-16 text they
-/// hold a sample of the value, so a hit must also compare the string itself.
+/// hold the first and last four code units, which may overlap.
 #[derive(Clone, Copy, Default)]
 struct StringValueEntry {
     units: [u64; 2],
-    length: u8,
+    length: CachedStringLength,
     string: Option<Gc<PrimitiveString>>,
 }
 
@@ -297,7 +305,7 @@ impl Default for StringValueCache {
                 [const {
                     Cell::new(StringValueEntry {
                         units: [0; 2],
-                        length: 0,
+                        length: CachedStringLength::Empty,
                         string: None,
                     })
                 }; Self::ENTRY_COUNT],
@@ -331,18 +339,20 @@ impl StringValueCache {
             let packed = [word(units), word(&units[units.len() - 4..])];
             let entry = self.entry(packed, units.len());
             let cached = entry.get();
+            // The first and last four code units together hold the whole string up to length eight.
+            let length = CachedStringLength::Utf16(units.len() as u8);
             if cached.units == packed
+                && cached.length == length
                 && let Some(string) = cached.string
-                && C::equals_utf16_view(units, string.utf16_string_view())
+                && (units.len() <= 8 || C::equals_utf16_view(units, string.utf16_string_view()))
             {
                 return string;
             }
 
             let string = C::make_primitive_string(vm, units);
-            // Zero is never the length of a cached ASCII value.
             entry.set(StringValueEntry {
                 units: packed,
-                length: 0,
+                length,
                 string: Some(string),
             });
             return string;
@@ -363,7 +373,7 @@ impl StringValueCache {
         }
         let packed = u128::from_le_bytes(bytes);
         let packed = [packed as u64, (packed >> 64) as u64];
-        let length = units.len() as u8;
+        let length = CachedStringLength::Ascii(units.len() as u8);
 
         let entry = self.entry(packed, units.len());
         let cached = entry.get();
@@ -617,7 +627,6 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
     }
 
     fn parse_text(mut self) -> ThrowCompletionOr<Value> {
-        self.skip_whitespace();
         let value = self.parse_value()?;
         self.skip_whitespace();
         if self.position != self.units.len() {
@@ -627,6 +636,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
     }
 
     fn parse_value(&mut self) -> ThrowCompletionOr<Value> {
+        self.skip_whitespace();
         match self.peek() {
             Some(0x7B) => self.parse_object(),
             Some(0x5B) => self.parse_array(),
@@ -654,7 +664,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
                 self.consume_literal(b"null")?;
                 Ok(Value::NULL)
             }
-            Some(0x2D | 0x30..=0x39) => self.parse_number(),
+            Some(first @ (0x2D | 0x30..=0x39)) => self.parse_number(first),
             _ => json_malformed(self.vm),
         }
     }
@@ -710,7 +720,6 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
                     break;
                 }
                 self.position += prefix.len();
-                self.skip_whitespace();
                 let value = self.parse_value()?;
                 self.values.borrow_mut().push(value);
                 matched_count = index + 1;
@@ -774,7 +783,6 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
             };
             self.skip_whitespace();
             self.consume(b':')?;
-            self.skip_whitespace();
 
             if can_predict {
                 if prefix_count < PredictedObjectShape::MAX_PROPERTIES
@@ -850,7 +858,6 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
             match self.peek() {
                 Some(0x2C) => {
                     self.position += 1;
-                    self.skip_whitespace();
                 }
                 Some(0x5D) => {
                     self.position += 1;
@@ -862,7 +869,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
 
         // NB: The elements become the packed indexed storage of the array in one step.
         let array = Array::create(self.vm, self.realm, 0, None).must();
-        array.set_indexed_property_elements(&self.values.borrow()[first_value..]);
+        array.set_packed_indexed_property_elements(&self.values.borrow()[first_value..]);
         self.values.borrow_mut().truncate(first_value);
         Ok(Value::from_object(array))
     }
@@ -944,7 +951,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
     }
 
     #[inline]
-    fn parse_number(&mut self) -> ThrowCompletionOr<Value> {
+    fn parse_number(&mut self, first: u32) -> ThrowCompletionOr<Value> {
         /// The powers of ten that a double holds exactly, up to the one that the digits below can need.
         const POWERS_OF_TEN: [f64; 16] = [
             1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
@@ -960,21 +967,21 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
                 .filter(|unit| (0x30..=0x39).contains(unit))
                 .map(|unit| u64::from(unit - 0x30))
         };
-        let mut position = start;
+        let is_negative = first == 0x2D;
+        let integer_start = start + usize::from(is_negative);
 
-        let is_negative = unit_at(position) == Some(0x2D);
-        if is_negative {
-            position += 1;
-        }
-
-        // Integer part: 0, or a digit other than 0 followed by digits.
+        // The first code unit is either a minus sign or the first digit.
         // NB: The digits are collected as a number while they are found, which is the number they spell as long as
         //     there are few enough of them. More of them wrap, and are parsed again below.
-        let integer_start = position;
-        let Some(mut digits) = digit_at(position) else {
-            return json_malformed(self.vm);
+        let mut digits = if is_negative {
+            let Some(digit) = digit_at(integer_start) else {
+                return json_malformed(self.vm);
+            };
+            digit
+        } else {
+            u64::from(first - 0x30)
         };
-        position += 1;
+        let mut position = integer_start + 1;
         if digits != 0 {
             while let Some(digit) = digit_at(position) {
                 digits = digits.wrapping_mul(10).wrapping_add(digit);

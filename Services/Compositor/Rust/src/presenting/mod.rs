@@ -23,7 +23,7 @@ use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame};
 use crate::layer_plan::{LayerPlan, LayerPlanForFrame, PendingLayerPlan, StackPreparationTask};
 use crate::raster_host::{LiveContent, PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
-use crate::remote_layers::ShowingLayer;
+use crate::remote_layers::LayerOfContext;
 use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::window_server::{FrameSublayer, PlannedSublayer, WindowServer, sublayers_for_frame};
@@ -62,8 +62,8 @@ const HIDDEN_STORE_RETIREMENT_RETRY_DELAY: Duration = Duration::from_millisecond
 // up the store that holds its latest frame too. Until the frame it presents once it is shown again, whoever shows the
 // tab shows the background color of its page.
 const TIME_HIDDEN_BEFORE_RETIRING_LAST_STORE: Duration = Duration::from_milliseconds(5 * 60 * 1000);
-// The tiles go when the stores do. The store that is kept shows the latest frame while the tab that is shown again
-// rasters its tiles anew, which takes a few milliseconds.
+// The tiles go when the stores do. While the tab that is shown again rasters its tiles anew, the store that is kept
+// shows its latest frame, or the remote layer that shows it goes on showing the frame of the tab it showed before.
 const TIME_HIDDEN_BEFORE_DROPPING_TILES: Duration = TIME_HIDDEN_BEFORE_RETIRING_STORES;
 
 pub trait NestedContexts: CompositedContexts {
@@ -79,8 +79,8 @@ impl NestedContexts for NoCompositedContexts {
 /// What presenting a frame of a context works with besides the context's own state.
 pub struct PresentingEnvironment<'a> {
     pub context_id: CompositorContextId,
-    /// The remote layer that shows the context, if one does.
-    pub remote_layer: Option<ShowingLayer>,
+    /// The remote layer that the context belongs to, if it belongs to one.
+    pub remote_layer: Option<LayerOfContext>,
     pub raster: &'a RasterHost,
     pub host: &'a Host,
     pub now: MonotonicTime,
@@ -90,7 +90,7 @@ pub struct PresentingEnvironment<'a> {
 }
 
 impl PresentingEnvironment<'_> {
-    pub fn window_server_showing_context(&self) -> Option<&dyn WindowServer> {
+    pub fn window_server_of_remote_layer(&self) -> Option<&dyn WindowServer> {
         self.remote_layer
             .as_ref()
             .map(|remote_layer| &*remote_layer.window_server)
@@ -144,7 +144,7 @@ struct LayeredPaintState {
     painted_frame: Option<PaintedFrame>,
     layer_overlay: LayerOverlaySwitch,
     viewport_size: IntSize,
-    shown_in_remote_layer: bool,
+    belongs_to_remote_layer: bool,
     backing_stores: BackingStores,
     raster_scale: FloatSize,
     raster_translation: FloatPoint,
@@ -164,7 +164,7 @@ impl LayeredPaintState {
             painted_frame: None,
             layer_overlay: LayerOverlaySwitch::default(),
             viewport_size: target_size,
-            shown_in_remote_layer: false,
+            belongs_to_remote_layer: false,
             backing_stores: BackingStores::default(),
             raster_scale: FloatSize {
                 width: 1.0,
@@ -314,11 +314,12 @@ pub struct ContextPresenting {
     /// Whether the presentation shows this context's frames from CPU memory for now, as when the UI paints it itself.
     pub presents_from_cpu_memory: bool,
     pub scales_frames_to_fit: bool,
-    pub shown_in_remote_layer: bool,
+    pub belongs_to_remote_layer: bool,
     /// The viewport size of the frame that the page presented last, which it laid out at.
     pub size_laid_out_by_page: IntSize,
     pub rendering_opportunity_request: PacedTickRequest,
     pub clock_tick_request: PacedTickRequest,
+    pub worker_display_tick_request: PacedTickRequest,
 
     viewport_size: IntSize,
     device_pixel_ratio: f64,
@@ -376,10 +377,11 @@ impl ContextPresenting {
             display_high_dynamic_range_headroom: None,
             presents_from_cpu_memory: false,
             scales_frames_to_fit: false,
-            shown_in_remote_layer: false,
+            belongs_to_remote_layer: false,
             size_laid_out_by_page: IntSize::default(),
             rendering_opportunity_request: PacedTickRequest::default(),
             clock_tick_request: PacedTickRequest::default(),
+            worker_display_tick_request: PacedTickRequest::default(),
             viewport_size: IntSize::default(),
             device_pixel_ratio: 1.0,
             window_resize_in_progress: false,
@@ -731,9 +733,18 @@ impl ContextPresenting {
                 .is_some_and(|painted_frame| painted_frame.layers.shown_by_window_server())
     }
 
-    /// Drops the tiles, and the surface the parent draws a nested context from, which the next frame rasters again.
+    /// Drops the surfaces the context holds besides its stores: the tiles, those it precomposited effects and painted
+    /// overlays into for a window server to show, and the one the parent draws a nested context from. The next frame
+    /// makes each of them again.
     pub fn drop_tiles_while_hidden(&mut self) {
+        if let Some(painted_frame) = &mut self.painted_frame {
+            painted_frame.tiles_were_dropped_while_hidden = true;
+        }
         self.layers.tiles = Default::default();
+        self.layers.surfaces_of_precomposited_effects = Default::default();
+        self.layers.window_server = Default::default();
+        // The sublayers hold the surfaces of the tiles they show.
+        self.sublayers_of_latest_frame = Vec::new();
         self.surface_drawn_by_parent = None;
     }
 
@@ -1503,7 +1514,7 @@ impl ContextPresenting {
             painted_frame,
             layer_overlay,
             viewport_size,
-            shown_in_remote_layer,
+            belongs_to_remote_layer,
             backing_stores,
             raster_scale,
             raster_translation,
@@ -1513,7 +1524,7 @@ impl ContextPresenting {
         std::mem::swap(&mut self.painted_frame, painted_frame);
         std::mem::swap(&mut self.layer_overlay, layer_overlay);
         std::mem::swap(&mut self.viewport_size, viewport_size);
-        std::mem::swap(&mut self.shown_in_remote_layer, shown_in_remote_layer);
+        std::mem::swap(&mut self.belongs_to_remote_layer, belongs_to_remote_layer);
         std::mem::swap(&mut self.backing_stores, backing_stores);
         std::mem::swap(&mut self.raster_scale, raster_scale);
         std::mem::swap(&mut self.raster_translation, raster_translation);
@@ -1546,6 +1557,13 @@ impl ContextPresenting {
             .painted_frame
             .as_ref()
             .filter(|painted_frame| painted_frame.layers.shown_by_window_server());
+        // The layers that the window server showed are composited in from their tiles, so without the tiles there is
+        // no frame to snapshot until the next one is painted.
+        if painted_frame_shown_by_window_server
+            .is_some_and(|painted_frame| painted_frame.tiles_were_dropped_while_hidden)
+        {
+            return None;
+        }
         let composite_layers_shown_by_window_server =
             |composited: &Rc<PaintingSurface>, painted_frame: &PaintedFrame| {
                 let frame = FrameToPaint {

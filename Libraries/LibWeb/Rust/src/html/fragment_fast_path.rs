@@ -6,7 +6,7 @@
 
 //! The nodes of the fragment fast path, which the scanner in the parser crate wrote down the operations for.
 
-use core::cell::RefCell;
+use core::cell::OnceCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
@@ -17,6 +17,7 @@ use libweb_html_tokenizer::code_units::RustFfiHtmlUtf16View;
 use libweb_html_tokenizer::fragment::RustFfiHtmlFragmentOperationKind;
 use libweb_html_tokenizer::fragment::ScannedFragment;
 
+use crate::dom::attributes::RepeatedAttributes;
 use crate::dom::attributes::append_attributes_to_new_element;
 use crate::dom::attributes::release_qualified_name;
 use crate::dom::element_factory::ElementRegistry;
@@ -85,11 +86,9 @@ const NEWLINE_THEN_SPACES_TABLE_SIZE: usize = 64;
 // OPTIMIZATION: Markup indents tags with a newline followed by spaces, so many Text nodes hold such a run. Like Blink,
 //               share one string for each length of these runs instead of allocating one for every Text node.
 //               The strings are kept for the thread, so that each parse shares those the parses before it made.
-struct NewlineThenSpacesStrings([Option<Utf16String>; NEWLINE_THEN_SPACES_TABLE_SIZE]);
-
 thread_local! {
-    static NEWLINE_THEN_SPACES_STRINGS: RefCell<NewlineThenSpacesStrings> =
-        const { RefCell::new(NewlineThenSpacesStrings([const { None }; NEWLINE_THEN_SPACES_TABLE_SIZE])) };
+    static NEWLINE_THEN_SPACES_STRINGS: [OnceCell<Utf16String>; NEWLINE_THEN_SPACES_TABLE_SIZE] =
+        const { [const { OnceCell::new() }; NEWLINE_THEN_SPACES_TABLE_SIZE] };
 }
 
 /// The length of `text` where it is a run of a newline followed by spaces whose string newline_then_spaces_string()
@@ -109,17 +108,20 @@ pub(crate) fn newline_then_spaces_length(text: Utf16View<'_>) -> Option<usize> {
 }
 
 /// The string of a newline followed by spaces, `length` code units in all.
+#[inline]
 pub(crate) fn newline_then_spaces_string(length: usize) -> Utf16String {
+    #[cold]
+    fn make_indent(length: usize) -> Utf16String {
+        const INDENT: [u8; NEWLINE_THEN_SPACES_TABLE_SIZE] = {
+            let mut bytes = [b' '; NEWLINE_THEN_SPACES_TABLE_SIZE];
+            bytes[0] = b'\n';
+            bytes
+        };
+        Utf16String::from_ascii(&INDENT[..length])
+    }
+
     assert!(length > 1 && length < NEWLINE_THEN_SPACES_TABLE_SIZE);
-    NEWLINE_THEN_SPACES_STRINGS.with_borrow_mut(|strings| {
-        strings.0[length]
-            .get_or_insert_with(|| {
-                let mut bytes = [b' '; NEWLINE_THEN_SPACES_TABLE_SIZE];
-                bytes[0] = b'\n';
-                Utf16String::from_ascii(&bytes[..length])
-            })
-            .clone()
-    })
+    NEWLINE_THEN_SPACES_STRINGS.with(|strings| strings[length].get_or_init(|| make_indent(length)).clone())
 }
 
 // The longest string of one byte code units that is stored in place, see AK::Detail::MAX_SHORT_STRING_BYTE_COUNT.
@@ -191,11 +193,11 @@ fn make_string(input: Utf16View<'_>, start: u32, length: u32, is_ascii: bool) ->
 }
 
 /// What making the elements of a tag name of the fragment takes.
-#[derive(Clone, Copy)]
 struct TagInterface {
     qualified_name: NonNull<QualifiedNameImpl>,
     /// The element interface for the name, or none for a name that can have a custom element definition.
     interface: Option<NodeClassId>,
+    repeated_attributes: Option<RepeatedAttributes>,
 }
 
 /// An attribute name that is found once for the markup.
@@ -254,32 +256,31 @@ fn build(
     // OPTIMIZATION: Markup repeats a few tag names, so the element interface for each one is found once. The scanner
     //               numbers the tag names of the fragment, and an element is made from the interface with the number of
     //               its tag name.
-    let mut tag_interfaces: Vec<Option<TagInterface>> = vec![None; tag_names.len()];
+    let mut tag_interfaces: Vec<Option<TagInterface>> = Vec::new();
+    tag_interfaces.resize_with(tag_names.len(), || None);
     let attributes = fragment.attributes();
     for operation in fragment.operations() {
         match operation.kind {
             RustFfiHtmlFragmentOperationKind::OpenElement | RustFfiHtmlFragmentOperationKind::AppendVoidElement => {
                 let tag_slot = usize::from(operation.tag_slot);
-                let tag_interface = match tag_interfaces[tag_slot] {
-                    Some(tag_interface) => tag_interface,
-                    None => {
-                        // NB: The name is held until the nodes are built.
-                        // SAFETY: The scanner gives the raw word of a live interned string.
-                        let qualified_name = unsafe {
-                            qualified_name::ensure(main_thread, tag_names[tag_slot], 0, namespace::HTML.raw_identity())
-                        };
-                        // SAFETY: The name is held.
-                        let local_name = unsafe { qualified_name.as_ref() }.local_name();
-                        // NB: The scanner takes no custom element names, which all hold a hyphen. One that it took
-                        //     regardless would get its definition looked up.
-                        let interface = (!units_contain_ascii(local_name.units(), b'-'))
-                            .then(|| html_element_interface(local_name));
-                        *tag_interfaces[tag_slot].insert(TagInterface {
-                            qualified_name,
-                            interface,
-                        })
+                let tag_interface = tag_interfaces[tag_slot].get_or_insert_with(|| {
+                    // NB: The name is held until the nodes are built.
+                    // SAFETY: The scanner gives the raw word of a live interned string.
+                    let qualified_name = unsafe {
+                        qualified_name::ensure(main_thread, tag_names[tag_slot], 0, namespace::HTML.raw_identity())
+                    };
+                    // SAFETY: The name is held.
+                    let local_name = unsafe { qualified_name.as_ref() }.local_name();
+                    // NB: The scanner takes no custom element names, which all hold a hyphen. One that it took
+                    //     regardless would get its definition looked up.
+                    let interface =
+                        (!units_contain_ascii(local_name.units(), b'-')).then(|| html_element_interface(local_name));
+                    TagInterface {
+                        qualified_name,
+                        interface,
+                        repeated_attributes: None,
                     }
-                };
+                });
                 // SAFETY: The name is held.
                 let name = unsafe { tag_interface.qualified_name.as_ref() };
                 let element = match tag_interface.interface {
@@ -298,67 +299,77 @@ fn build(
                             web_html_fragment_fast_path_set_parser_is_appending_attributes(element.cell(), true);
                         }
                     }
-                    attribute_names.clear();
-                    attribute_values.clear();
-                    let start = operation.start as usize;
-                    for attribute in &attributes[start..start + operation.length as usize] {
-                        let value = find_or_make_string(
-                            attribute.value_start,
-                            attribute.value_length,
-                            attribute.value_is_ascii,
-                        );
-                        let name = (attribute.name_start, attribute.name_length);
-                        let known = known_attribute_names
-                            .iter()
-                            .find(|known| match attribute.known_name {
-                                0 => known.known_name == 0 && names_are_equal(input, known.name, name),
-                                known_name => known.known_name == known_name,
-                            })
-                            .map(|known| known.qualified_name);
-                        let qualified_name = match known {
-                            Some(qualified_name) => qualified_name,
-                            None => {
-                                let local_name = match attribute.known_name {
-                                    0 => name_in(input, attribute.name_start, attribute.name_length),
-                                    // SAFETY: The scanner gives the raw word of a live interned string.
-                                    known_name => unsafe { ak::Utf16FlyString::from_raw_borrowed(known_name) },
-                                };
-                                // SAFETY: The interned string is live for the call.
-                                let qualified_name =
-                                    unsafe { qualified_name::ensure(main_thread, local_name.raw_identity(), 0, 0) };
-                                if known_attribute_names.len() < MAX_KNOWN_ATTRIBUTE_NAMES {
-                                    known_attribute_names.push(KnownAttributeName {
-                                        known_name: attribute.known_name,
-                                        name,
-                                        qualified_name,
-                                    });
-                                } else {
-                                    uncached_attribute_names.push(qualified_name);
+                    // OPTIMIZATION: The scanner only reuses a nonempty run on the tape for identical attributes.
+                    //               If we kept the shared list for that run, skip making the names and values again.
+                    if !tag_interface
+                        .repeated_attributes
+                        .as_ref()
+                        .is_some_and(|run| run.try_adopt(main_thread, element, operation.start))
+                    {
+                        attribute_names.clear();
+                        attribute_values.clear();
+                        let start = operation.start as usize;
+                        for attribute in &attributes[start..start + operation.length as usize] {
+                            let value = find_or_make_string(
+                                attribute.value_start,
+                                attribute.value_length,
+                                attribute.value_is_ascii,
+                            );
+                            let name = (attribute.name_start, attribute.name_length);
+                            let known = known_attribute_names
+                                .iter()
+                                .find(|known| match attribute.known_name {
+                                    0 => known.known_name == 0 && names_are_equal(input, known.name, name),
+                                    known_name => known.known_name == known_name,
+                                })
+                                .map(|known| known.qualified_name);
+                            let qualified_name = match known {
+                                Some(qualified_name) => qualified_name,
+                                None => {
+                                    let local_name = match attribute.known_name {
+                                        0 => name_in(input, attribute.name_start, attribute.name_length),
+                                        // SAFETY: The scanner gives the raw word of a live interned string.
+                                        known_name => unsafe { ak::Utf16FlyString::from_raw_borrowed(known_name) },
+                                    };
+                                    // SAFETY: The interned string is live for the call.
+                                    let qualified_name =
+                                        unsafe { qualified_name::ensure(main_thread, local_name.raw_identity(), 0, 0) };
+                                    if known_attribute_names.len() < MAX_KNOWN_ATTRIBUTE_NAMES {
+                                        known_attribute_names.push(KnownAttributeName {
+                                            known_name: attribute.known_name,
+                                            name,
+                                            qualified_name,
+                                        });
+                                    } else {
+                                        uncached_attribute_names.push(qualified_name);
+                                    }
+                                    qualified_name
                                 }
-                                qualified_name
-                            }
-                        };
-                        attribute_names.push(qualified_name.as_ptr());
-                        attribute_values.push(value.into_raw());
-                    }
-                    // OPTIMIZATION: The element is new and has no parent yet, and no script runs until it is inserted,
-                    //               so the steps for the change that can do nothing for it are left out. All of its
-                    //               attributes are appended in one call, which makes its list with room for them at
-                    //               once.
-                    // SAFETY: The element is new, the names are held for the call, and each value is a reference
-                    //         that passes to the call. The document keeps the lists, which nothing else borrows.
-                    unsafe {
-                        append_attributes_to_new_element(
-                            main_thread,
-                            element,
-                            &attribute_names,
-                            &attribute_values,
-                            shared_lists,
-                        );
-                    }
-                    // NB: The element holds references of its own to the names.
-                    for name in uncached_attribute_names.drain(..) {
-                        release_qualified_name(main_thread, name);
+                            };
+                            attribute_names.push(qualified_name.as_ptr());
+                            attribute_values.push(value.into_raw());
+                        }
+                        // OPTIMIZATION: The element is new and has no parent yet, and no script runs until it is inserted,
+                        //               so the steps for the change that can do nothing for it are left out. All of its
+                        //               attributes are appended in one call, which makes its list with room for them at
+                        //               once.
+                        // SAFETY: The element is new, the names are held for the call, and each value is a reference
+                        //         that passes to the call. The document keeps the lists, which nothing else borrows.
+                        unsafe {
+                            append_attributes_to_new_element(
+                                main_thread,
+                                element,
+                                &attribute_names,
+                                &attribute_values,
+                                shared_lists,
+                                operation.start,
+                                &mut tag_interface.repeated_attributes,
+                            );
+                        }
+                        // NB: The element holds references of its own to the names.
+                        for name in uncached_attribute_names.drain(..) {
+                            release_qualified_name(main_thread, name);
+                        }
                     }
                     if is_input {
                         // SAFETY: The element is live.
@@ -403,6 +414,9 @@ fn build(
     }
     for tag_interface in tag_interfaces.into_iter().flatten() {
         release_qualified_name(main_thread, tag_interface.qualified_name);
+        if let Some(run) = tag_interface.repeated_attributes {
+            run.release(main_thread);
+        }
     }
     for known in known_attribute_names {
         release_qualified_name(main_thread, known.qualified_name);
