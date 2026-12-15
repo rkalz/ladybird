@@ -694,6 +694,7 @@ impl web_gpu_server::Handler for Rc<WebGpuServerClientConnection> {
             DeviceId(msg.device_id),
             TextureId(msg.texture_id),
             SharedSurfaceId(msg.surface_id),
+            msg.wait_for_gpu,
         );
         Ok(web_gpu_server::messages::PresentCanvasTextureResponse { ok })
     }

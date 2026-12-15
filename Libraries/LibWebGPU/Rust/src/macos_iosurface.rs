@@ -183,3 +183,21 @@ pub fn create_wgpu_texture_from_iosurface(
         device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal_tex, desc, wgpu::TextureUses::empty(), true)
     })
 }
+
+pub fn wait_until_metal_queue_scheduled(queue: &wgpu::Queue) {
+    // SAFETY: We only access the Metal HAL queue when `queue` is backed by Metal.
+    let Some(hal_queue) = (unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }) else {
+        return;
+    };
+    let raw_queue = hal_queue.as_raw();
+    // Match Services/Compositor/CompositorState.cpp:1521: cross-process Metal IOSurface reads wait on GPU
+    // writes that have been scheduled with the kernel driver (~20-50 us), avoiding a full GPU finish stall.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let cmd_buf: Option<Retained<AnyObject>> =
+            msg_send![raw_queue, commandBufferWithUnretainedReferences];
+        if let Some(cb) = cmd_buf {
+            let _: () = msg_send![&*cb, commit];
+            let _: () = msg_send![&*cb, waitUntilScheduled];
+        }
+    });
+}

@@ -125,6 +125,8 @@ struct StoredConfiguration {
 struct SwapchainSlot {
     surface_id: SharedSurfaceId,
     frame: ImageFrameHandle,
+    is_iosurface: bool,
+    needs_cpu_sync: bool,
 }
 
 #[derive(Trace)]
@@ -206,7 +208,12 @@ fn allocate_swapchain_slots(
                     bytes_per_row,
                     wire_format,
                 );
-                slots.push(SwapchainSlot { surface_id, frame });
+                slots.push(SwapchainSlot {
+                    surface_id,
+                    frame,
+                    is_iosurface: true,
+                    needs_cpu_sync: false,
+                });
                 continue;
             }
         }
@@ -242,7 +249,12 @@ fn allocate_swapchain_slots(
             bytes_per_row,
             wire_format,
         );
-        slots.push(SwapchainSlot { surface_id, frame });
+        slots.push(SwapchainSlot {
+            surface_id,
+            frame,
+            is_iosurface: false,
+            needs_cpu_sync: false,
+        });
     }
     slots
 }
@@ -452,7 +464,7 @@ impl GPUCanvasContext {
         Ok(texture)
     }
 
-    fn present_current_slot(&self, expire: bool) {
+    fn present_current_slot(&self, expire: bool, wait_for_gpu: bool) {
         let vm = libjs_rust::api::Vm::of_this_thread();
         let mut st = self.state.borrow_mut(vm);
         let Some(tex) = (if expire {
@@ -474,7 +486,9 @@ impl GPUCanvasContext {
             && let Some(client) = cfg.device.live_client()
         {
             let surface_id = st.slots[idx].surface_id;
-            if client.present_canvas_texture(cfg.device.id(), tex.id(), surface_id) {
+            let effective_wait = wait_for_gpu || !st.slots[idx].is_iosurface;
+            if client.present_canvas_texture(cfg.device.id(), tex.id(), surface_id, effective_wait) {
+                st.slots[idx].needs_cpu_sync = !effective_wait;
                 // SAFETY: `st.slots[idx].frame` is a live `ImageFrameHandle`; `web_gpu_refresh_frame_id` returns a new
                 // `DecodedImageFrame` with a fresh compositor cache ID sharing the same backing.
                 let refreshed = unsafe { web_gpu_refresh_frame_id(st.slots[idx].frame.as_raw()) };
@@ -490,13 +504,22 @@ impl GPUCanvasContext {
     }
 
     pub(crate) fn prepare_for_compositing(&self) {
-        self.present_current_slot(true);
+        self.present_current_slot(true, false);
     }
 
     pub(crate) fn snapshot_frame(&self) -> Option<ImageFrameHandle> {
-        self.present_current_slot(false);
-        let st = self.state.borrow();
+        self.present_current_slot(false, true);
+        let vm = libjs_rust::api::Vm::of_this_thread();
+        let mut st = self.state.borrow_mut(vm);
         let idx = st.presented_slot?;
+        if let Some(slot) = st.slots.get(idx)
+            && slot.needs_cpu_sync
+            && let Some(ref cfg) = st.config
+            && let Some(client) = cfg.device.live_client()
+            && client.present_canvas_texture(cfg.device.id(), libwebgpu_wire::TextureId::INVALID, slot.surface_id, true)
+        {
+            st.slots[idx].needs_cpu_sync = false;
+        }
         st.slots.get(idx).map(|s| s.frame.clone())
     }
 
