@@ -296,6 +296,7 @@ struct SharedSurfaceRecord {
     width: u32,
     height: u32,
     backing: SharedSurfaceBacking,
+    in_flight: Option<(wgpu::Device, wgpu::SubmissionIndex)>,
 }
 
 enum ComputePipelineRecord {
@@ -3426,6 +3427,7 @@ impl WebGpuRuntime {
                 width,
                 height,
                 backing: SharedSurfaceBacking::IOSurface(surface),
+                in_flight: None,
             },
         );
         Ok(())
@@ -3457,20 +3459,31 @@ impl WebGpuRuntime {
                 width,
                 height,
                 backing: SharedSurfaceBacking::SharedSlab { slab_id, bytes_per_row },
+                in_flight: None,
             },
         );
         Ok(())
     }
 
     pub fn unregister_shared_surface(&self, client_id: ClientId, surface_id: SharedSurfaceId) {
-        let mut guard = self.inner.lock().unwrap();
-        let Some(client) = guard.clients.get_mut(&client_id) else {
-            return;
+        let in_flight = {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(client) = guard.clients.get_mut(&client_id) else {
+                return;
+            };
+            let Some(mut rec) = client.shared_surfaces.remove(&surface_id) else {
+                return;
+            };
+            if let SharedSurfaceBacking::SharedSlab { slab_id, .. } = rec.backing {
+                client.slabs.remove(&slab_id);
+            }
+            rec.in_flight.take()
         };
-        if let Some(rec) = client.shared_surfaces.remove(&surface_id)
-            && let SharedSurfaceBacking::SharedSlab { slab_id, .. } = rec.backing
-        {
-            client.slabs.remove(&slab_id);
+        if let Some((prev_dev, prev_sub)) = in_flight {
+            let _ = prev_dev.poll(wgpu::PollType::Wait {
+                submission_index: Some(prev_sub),
+                timeout: None,
+            });
         }
     }
 
@@ -3628,7 +3641,7 @@ impl WebGpuRuntime {
         surface_id: Option<SharedSurfaceId>,
         desc: &TextureDesc,
     ) {
-        let prep = {
+        let (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size, prev_in_flight) = {
             let mut guard = self.inner.lock().unwrap();
             let Some((wgpu_dev, wgpu_queue, limits)) = guard.clients.get(&client_id).and_then(|c| {
                 c.devices.get(&device_id).and_then(|d| {
@@ -3688,10 +3701,22 @@ impl WebGpuRuntime {
                 self.emit_single(ev);
                 return;
             }
-            (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size)
+            let prev_in_flight = surface_id.and_then(|sid| {
+                guard
+                    .clients
+                    .get_mut(&client_id)
+                    .and_then(|c| c.shared_surfaces.get_mut(&sid))
+                    .and_then(|s| s.in_flight.take())
+            });
+            (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size, prev_in_flight)
         };
 
-        let (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size) = prep;
+        if let Some((prev_dev, prev_sub)) = prev_in_flight {
+            let _ = prev_dev.poll(wgpu::PollType::Wait {
+                submission_index: Some(prev_sub),
+                timeout: None,
+            });
+        }
         let view_formats: Vec<wgpu::TextureFormat> = desc
             .view_formats
             .iter()
@@ -3812,8 +3837,13 @@ impl WebGpuRuntime {
         device_id: DeviceId,
         texture_id: TextureId,
         surface_id: SharedSurfaceId,
+        wait_for_gpu: bool,
     ) -> bool {
         enum PresentMode {
+            SyncOnly {
+                wgpu_dev: wgpu::Device,
+                wgpu_queue: wgpu::Queue,
+            },
             DirectFlushOnly {
                 wgpu_dev: wgpu::Device,
                 wgpu_queue: wgpu::Queue,
@@ -3831,8 +3861,8 @@ impl WebGpuRuntime {
         }
 
         let mode = {
-            let guard = self.inner.lock().unwrap();
-            let Some(client) = guard.clients.get(&client_id) else {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(client) = guard.clients.get_mut(&client_id) else {
                 return false;
             };
             let Some(dev) = client.devices.get(&device_id) else {
@@ -3844,48 +3874,83 @@ impl WebGpuRuntime {
             let (Some(wgpu_dev), Some(wgpu_queue)) = (dev.device.clone(), dev.queue.clone()) else {
                 return false;
             };
-            let Some(TextureRecord::Valid(vt)) = client.textures.get(&texture_id) else {
-                return false;
-            };
-            let Some(surf) = client.shared_surfaces.get(&surface_id) else {
-                return false;
-            };
-            match &surf.backing {
-                #[cfg(target_os = "macos")]
-                SharedSurfaceBacking::IOSurface(_)
-                    if matches!(
-                        vt.desc.format,
-                        TextureFormat::Bgra8Unorm
-                            | TextureFormat::Bgra8UnormSrgb
-                            | TextureFormat::Rgba8Unorm
-                            | TextureFormat::Rgba8UnormSrgb
-                    ) =>
-                {
-                    PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue }
+            if wait_for_gpu && !texture_id.is_valid() {
+                if let Some(surf) = client.shared_surfaces.get_mut(&surface_id) {
+                    surf.in_flight = None;
                 }
-                SharedSurfaceBacking::SharedSlab { slab_id, bytes_per_row } => {
-                    let Some(slab) = client.slabs.get(slab_id).cloned() else {
-                        return false;
-                    };
-                    PresentMode::CopyToSlab {
-                        wgpu_dev,
-                        wgpu_queue,
-                        texture: vt.texture.clone(),
-                        width: surf.width,
-                        height: surf.height,
-                        format: vt.desc.format,
-                        slab,
-                        dst_bytes_per_row: *bytes_per_row,
+                PresentMode::SyncOnly { wgpu_dev, wgpu_queue }
+            } else {
+                let Some(TextureRecord::Valid(vt)) = client.textures.get(&texture_id) else {
+                    return false;
+                };
+                let Some(surf) = client.shared_surfaces.get(&surface_id) else {
+                    return false;
+                };
+                match &surf.backing {
+                    #[cfg(target_os = "macos")]
+                    SharedSurfaceBacking::IOSurface(_)
+                        if matches!(
+                            vt.desc.format,
+                            TextureFormat::Bgra8Unorm
+                                | TextureFormat::Bgra8UnormSrgb
+                                | TextureFormat::Rgba8Unorm
+                                | TextureFormat::Rgba8UnormSrgb
+                        ) =>
+                    {
+                        PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue }
                     }
+                    SharedSurfaceBacking::SharedSlab { slab_id, bytes_per_row } => {
+                        let Some(slab) = client.slabs.get(slab_id).cloned() else {
+                            return false;
+                        };
+                        PresentMode::CopyToSlab {
+                            wgpu_dev,
+                            wgpu_queue,
+                            texture: vt.texture.clone(),
+                            width: surf.width,
+                            height: surf.height,
+                            format: vt.desc.format,
+                            slab,
+                            dst_bytes_per_row: *bytes_per_row,
+                        }
+                    }
+                    _ => PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue },
                 }
-                _ => PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue },
             }
         };
 
         match mode {
-            PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue } => {
+            PresentMode::SyncOnly { wgpu_dev, wgpu_queue } => {
                 wgpu_queue.submit([]);
                 let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
+                true
+            }
+            PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue } => {
+                if wait_for_gpu {
+                    wgpu_queue.submit([]);
+                    let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
+                    let mut guard = self.inner.lock().unwrap();
+                    if let Some(surf) = guard
+                        .clients
+                        .get_mut(&client_id)
+                        .and_then(|c| c.shared_surfaces.get_mut(&surface_id))
+                    {
+                        surf.in_flight = None;
+                    }
+                } else {
+                    let sub_idx = wgpu_queue.submit([]);
+                    #[cfg(target_os = "macos")]
+                    crate::macos_iosurface::wait_until_metal_queue_scheduled(&wgpu_queue);
+                    let _ = wgpu_dev.poll(wgpu::PollType::Poll);
+                    let mut guard = self.inner.lock().unwrap();
+                    if let Some(surf) = guard
+                        .clients
+                        .get_mut(&client_id)
+                        .and_then(|c| c.shared_surfaces.get_mut(&surface_id))
+                    {
+                        surf.in_flight = sub_idx.map(|sub| (wgpu_dev, sub));
+                    }
+                }
                 true
             }
             PresentMode::CopyToSlab {

@@ -1136,6 +1136,7 @@ impl WebGpuClient {
         device_id: DeviceId,
         texture_id: TextureId,
         surface_id: SharedSurfaceId,
+        wait_for_gpu: bool,
     ) -> bool {
         if !self.is_open() {
             return false;
@@ -1146,6 +1147,7 @@ impl WebGpuClient {
                 device_id: device_id.0,
                 texture_id: texture_id.0,
                 surface_id: surface_id.0,
+                wait_for_gpu,
             })
             .is_ok_and(|reply| reply.ok)
     }

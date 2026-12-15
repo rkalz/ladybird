@@ -45,7 +45,7 @@ endpoint WebGPUServer
     register_shared_surface(u64 surface_id, WebGPU::SurfaceHandle surface, u32 width, u32 height, u32 bytes_per_row, u8 format) =|
     unregister_shared_surface(u64 surface_id) =|
     create_canvas_texture(u64 device_id, u64 texture_id, u64 surface_id, ByteBuffer encoded_desc) =|
-    present_canvas_texture(u64 device_id, u64 texture_id, u64 surface_id) => (bool ok)
+    present_canvas_texture(u64 device_id, u64 texture_id, u64 surface_id, bool wait_for_gpu) => (bool ok)
 
     submit_batch(u64 queue_id, ByteBuffer encoded_batch) =|
     finish_command_encoder(u64 device_id, u64 command_buffer_id, ByteBuffer encoded_command_buffer) =|
