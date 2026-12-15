@@ -146,10 +146,11 @@ def wrapper_host_class_flags(context: GenerationContext, interface: Interface) -
         flags.append("JS_HOST_CLASS_IS_GLOBAL_OBJECT")
     if is_global:
         flags.append("JS_HOST_CLASS_IMMUTABLE_PROTOTYPE")
-    if legacy_platform_object_fields is not None and set(legacy_platform_object_fields) <= INDEXED_PROPERTY_FIELDS:
-        flags.append("JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE")
-    elif legacy_platform_object_fields is not None or is_location:
-        flags.append("JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE")
+    if not is_global:
+        if legacy_platform_object_fields is not None and set(legacy_platform_object_fields) <= INDEXED_PROPERTY_FIELDS:
+            flags.append("JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE")
+        elif legacy_platform_object_fields is not None or is_location:
+            flags.append("JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE")
     return flags
 
 
