@@ -19,7 +19,7 @@ use crate::bindings::conversions::{BufferSource, UsvString, with_bytes_of_buffer
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ReferencedGpuObject};
 use crate::web_gpu::gpu_bind_group::GPUBindGroup;
 use crate::web_gpu::gpu_buffer::GPUBuffer;
 use crate::web_gpu::gpu_command_encoder::GPUCommandEncoder;
@@ -240,7 +240,7 @@ impl GPURenderPassEncoder {
 
     pub(crate) fn set_pipeline(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         pipeline: Ref<GPURenderPipeline>,
     ) -> WebIdlResult<()> {
         let err = if pipeline.device() != self.encoder.device() {
@@ -248,6 +248,8 @@ impl GPURenderPassEncoder {
         } else if pipeline.is_invalid() {
             Some("GPURenderPassEncoder.setPipeline() pipeline is invalid".to_owned())
         } else {
+            self.encoder
+                .track_object(cx.vm(), &pipeline, ReferencedGpuObject::RenderPipeline(pipeline));
             None
         };
         self.record_op(RenderPassCmd::SetPipeline(pipeline.id()), err);
@@ -256,7 +258,7 @@ impl GPURenderPassEncoder {
 
     pub(crate) fn set_bind_group(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         index: u32,
         bind_group: Option<Ref<GPUBindGroup>>,
         dynamic_offsets: Vec<u32>,
@@ -275,11 +277,17 @@ impl GPURenderPassEncoder {
             } else if dynamic_offsets.len() > MAX_DYNAMIC_OFFSETS {
                 Some("GPURenderPassEncoder.setBindGroup() too many dynamic offsets".to_owned())
             } else {
+                self.encoder
+                    .track_object(cx.vm(), &bg, ReferencedGpuObject::BindGroup(bg));
                 None
             }
         } else {
             None
         };
+        if let Some(bg) = bind_group {
+            self.encoder
+                .track_object(cx.vm(), &bg, ReferencedGpuObject::BindGroup(bg));
+        }
         let bg_id: Option<BindGroupId> = bind_group.map(|b| b.id());
         self.record_op(
             RenderPassCmd::SetBindGroup {
@@ -294,7 +302,7 @@ impl GPURenderPassEncoder {
 
     pub(crate) fn set_bind_group_typed_array(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         index: u32,
         bind_group: Option<Ref<GPUBindGroup>>,
         dynamic_offsets_data: Gc<TypedArrayBase>,
@@ -343,6 +351,8 @@ impl GPURenderPassEncoder {
             if bg.device() != dev || bg.is_invalid() {
                 Some("GPURenderPassEncoder.setBindGroup() invalid bindGroup".to_owned())
             } else {
+                self.encoder
+                    .track_object(cx.vm(), &bg, ReferencedGpuObject::BindGroup(bg));
                 None
             }
         } else {
@@ -602,7 +612,7 @@ impl GPURenderPassEncoder {
 
     pub(crate) fn execute_bundles(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         bundles: MarkedVec<'_, Ref<GPURenderBundle>>,
     ) -> WebIdlResult<()> {
         let dev = self.encoder.device();
@@ -617,6 +627,8 @@ impl GPURenderPassEncoder {
                 err = Some("executeBundles bundle is invalid".to_owned());
                 break;
             }
+            self.encoder
+                .track_object(cx.vm(), b, ReferencedGpuObject::RenderBundle(*b));
             ids.push(b.id());
         }
         self.record_op(RenderPassCmd::ExecuteBundles(ids), err);

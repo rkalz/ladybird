@@ -21,8 +21,8 @@ use libwebgpu_wire::{
     CommandBufferId, CompilationMessageKind, CompilationMessageRecord, ComputePipelineDesc, ComputePipelineId,
     DeviceId, DeviceLostReason, EncodedCommandBuffer, ErrorFilter, Extent3D, GpuErrorKind, GpuErrorPayload,
     MapAsyncStatus, MemoryQuotaConfig, PipelineLayoutId, PowerPreference, QuerySetId, QuerySetKind, QueueId,
-    QueuedWriteOp, RenderBundleCreateDesc, RenderBundleId, RenderPipelineDesc, RenderPipelineId, SamplerDesc,
-    SamplerId, ShaderModuleId, SharedSurfaceId, SlabId, SubmitBatch, TexelCopyBufferLayoutDesc,
+    QueuedWriteOp, RenderBundleCreateDesc, RenderBundleId, RenderPipelineDesc, RenderPipelineId, ResourceKind,
+    SamplerDesc, SamplerId, ShaderModuleId, SharedSurfaceId, SlabId, SubmitBatch, TexelCopyBufferLayoutDesc,
     TexelCopyTextureInfoDesc, TextureDesc, TextureFormat, TextureId, TextureViewDesc, TextureViewId, WebGpuLimits,
     encode_bind_group_entries, encode_bind_group_layout_entries, encode_command_buffer, encode_compute_pipeline_desc,
     encode_render_bundle_create_desc, encode_render_pipeline_desc, encode_sampler_desc, encode_submit_batch,
@@ -87,6 +87,7 @@ pub struct WebGpuClient {
     slabs: RefCell<SharedSlabPool>,
     pending_queue_writes: RefCell<HashMap<QueueId, Vec<QueuedWriteOp>>>,
     transient_slabs_after_flush: RefCell<HashMap<QueueId, Vec<SlabId>>>,
+    pending_releases: RefCell<Vec<(u8, u64)>>,
 
     devices: RefCell<HashMap<DeviceId, DeviceListeners>>,
     pending_adapters: RefCell<HashMap<u64, (AdapterId, AdapterCallback)>>,
@@ -153,6 +154,7 @@ impl WebGpuClient {
                 slabs: RefCell::new(SharedSlabPool::new()),
                 pending_queue_writes: RefCell::new(HashMap::new()),
                 transient_slabs_after_flush: RefCell::new(HashMap::new()),
+                pending_releases: RefCell::new(Vec::new()),
                 devices: RefCell::new(HashMap::new()),
                 pending_adapters: RefCell::new(HashMap::new()),
                 pending_devices: RefCell::new(HashMap::new()),
@@ -179,6 +181,65 @@ impl WebGpuClient {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1).max(1));
         id
+    }
+
+    /// Queue a WebGPU resource ID whose JS wrapper was garbage-collected for batched server-side reclamation.
+    ///
+    /// Safe to call from a GC `Drop` handler: never performs IPC or panics on `RefCell` contention.
+    pub fn queue_release_resource(&self, kind: ResourceKind, id: u64) {
+        if id == 0 || self.has_died.get() {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_releases.try_borrow_mut() {
+            pending.push((kind as u8, id));
+        }
+    }
+
+    pub fn queue_release_for_generation(client_generation: u64, kind: ResourceKind, id: u64) {
+        if id == 0 || client_generation == 0 {
+            return;
+        }
+        let _ = CLIENT.try_with(|slot| {
+            if let Ok(guard) = slot.try_borrow()
+                && let Some(client) = guard.as_ref()
+                && client.generation() == client_generation
+            {
+                client.queue_release_resource(kind, id);
+            }
+        });
+    }
+
+    pub fn flush_pending_releases(&self) {
+        if !self.is_open() {
+            return;
+        }
+        let Ok(mut pending_ref) = self.pending_releases.try_borrow_mut() else {
+            return;
+        };
+        if pending_ref.is_empty() {
+            return;
+        }
+        let entries = core::mem::take(&mut *pending_ref);
+        drop(pending_ref);
+
+        let mut kinds = Vec::with_capacity(entries.len());
+        let mut ids = Vec::with_capacity(entries.len());
+        for (kind, id) in entries {
+            if kind == ResourceKind::Buffer as u8
+                && let Ok(mut slabs) = self.slabs.try_borrow_mut()
+            {
+                slabs.release_buffer_readback(BufferId(id), |sid| self.send_unregister_slab(sid));
+            }
+            kinds.push(kind);
+            ids.push(id);
+        }
+        self.post(web_gpu_server::messages::ReleaseResources { kinds, ids });
+    }
+
+    fn flush_pending_releases_if_large(&self) {
+        if self.pending_releases.try_borrow().is_ok_and(|p| p.len() >= 256) {
+            self.flush_pending_releases();
+        }
     }
 
     fn post<M: EndpointMessage<Endpoint = web_gpu_server::Endpoint>>(&self, message: M) {
@@ -474,6 +535,7 @@ impl WebGpuClient {
             usage,
             mapped_at_creation,
         });
+        self.flush_pending_releases_if_large();
         buffer_id
     }
 
@@ -600,6 +662,7 @@ impl WebGpuClient {
         for sid in retired {
             self.send_unregister_slab(sid);
         }
+        self.flush_pending_releases();
     }
 
     /// Submit all queued `writeBuffer` operations followed by `command_buffers` in one single IPC `SubmitBatch`!
@@ -626,6 +689,7 @@ impl WebGpuClient {
         for sid in retired {
             self.send_unregister_slab(sid);
         }
+        self.flush_pending_releases();
     }
 
     pub fn on_submitted_work_done(&self, queue_id: QueueId, callback: WorkDoneCallback) {
@@ -921,6 +985,7 @@ impl WebGpuClient {
             layout_id: layout_id.0,
             encoded_entries: encode_bind_group_entries(entries),
         });
+        self.flush_pending_releases_if_large();
         id
     }
 
@@ -949,6 +1014,7 @@ impl WebGpuClient {
             texture_id: id.0,
             encoded_desc: encode_texture_desc(desc),
         });
+        self.flush_pending_releases_if_large();
         id
     }
 
@@ -965,6 +1031,7 @@ impl WebGpuClient {
             view_id: id.0,
             encoded_desc: encode_texture_view_desc(desc),
         });
+        self.flush_pending_releases_if_large();
         id
     }
 
@@ -1179,6 +1246,7 @@ impl WebGpuClient {
             texture_id: texture_id.0,
             surface_id: surface_id.0,
         });
+        self.flush_pending_releases();
     }
 
     pub fn sync_canvas_surface_for_readback(

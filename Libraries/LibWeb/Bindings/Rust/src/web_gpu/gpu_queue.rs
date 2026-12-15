@@ -115,7 +115,7 @@ impl GPUQueue {
             if cmd_buf.is_invalid() && validation_error.is_none() {
                 validation_error = Some("GPUQueue.submit() command buffer is invalid".to_owned());
             }
-            for buf in cmd_buf.referenced_buffers() {
+            for buf in cmd_buf.release_referenced_buffers(vm) {
                 if !buf.is_unmapped_for_submission() && validation_error.is_none() {
                     validation_error = Some(
                         "GPUQueue.submit() references a GPUBuffer that is currently mapped or pending mapping"
@@ -123,7 +123,7 @@ impl GPUQueue {
                     );
                 }
             }
-            match cmd_buf.mark_consumed_and_take_id() {
+            match cmd_buf.mark_consumed_and_take_id(vm) {
                 Some(cb_id) => {
                     if !cb_id.is_valid() && validation_error.is_none() {
                         validation_error = Some("GPUQueue.submit() command buffer is invalid".to_owned());

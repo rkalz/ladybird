@@ -11,15 +11,15 @@ use core::cell::Cell;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use libwebgpu_wire::{
-    Extent3D, Origin3D, TextureDesc, TextureDimension as WireTextureDimension, TextureFormat as WireTextureFormat,
-    TextureId, TextureViewDesc, TextureViewDimension as WireTextureViewDimension,
+    Extent3D, Origin3D, ResourceKind, TextureDesc, TextureDimension as WireTextureDimension,
+    TextureFormat as WireTextureFormat, TextureId, TextureViewDesc, TextureViewDimension as WireTextureViewDimension,
 };
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ResourceReleaseGuard};
 use crate::web_gpu::gpu::GPUTextureFormat;
 use crate::web_gpu::gpu_bind_group_layout::GPUTextureViewDimension;
 use crate::web_gpu::gpu_device::GPUDevice;
@@ -170,6 +170,8 @@ pub(crate) struct GPUTexture {
     invalid: Cell<bool>,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPUTexture {}
@@ -187,6 +189,8 @@ impl GPUTexture {
         invalid: bool,
         label: &UsvString,
     ) -> Ref<Self> {
+        let release_id = if texture_id.is_valid() { texture_id.0 } else { 0 };
+        let client_generation = device.client_generation();
         allocate(vm, |_| Self {
             device,
             texture_id: Cell::new(texture_id),
@@ -202,6 +206,7 @@ impl GPUTexture {
             destroyed: Cell::new(false),
             invalid: Cell::new(invalid),
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::Texture, release_id),
         })
     }
 

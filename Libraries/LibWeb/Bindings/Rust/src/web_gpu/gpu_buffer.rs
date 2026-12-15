@@ -13,7 +13,7 @@ use libjs_rust::api::{
     ArrayBuffer, CellRoot, EmbedderCell, Gc, GcRefCell, Must, Object, Trace, Value, Vm, create_byte_data_block,
     detach_array_buffer,
 };
-use libwebgpu_wire::{BufferId, MapAsyncStatus, buffer_usage, map_mode};
+use libwebgpu_wire::{BufferId, MapAsyncStatus, ResourceKind, buffer_usage, map_mode};
 
 use crate::bindings::conversions::{UsvString, with_bytes_of_buffer};
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
@@ -22,7 +22,7 @@ use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValu
 use crate::bindings::{Exception, WebIdlResult};
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
-use crate::web_gpu::{LabelSlot, settle_in_webgpu_realm, webgpu_detach_key};
+use crate::web_gpu::{LabelSlot, ResourceReleaseGuard, settle_in_webgpu_realm, webgpu_detach_key};
 
 #[derive(Clone, Trace)]
 struct DeferredMapRejection {
@@ -98,6 +98,8 @@ pub(crate) struct GPUBuffer {
     state: GcRefCell<ClientBufferState>,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPUBuffer {}
@@ -139,6 +141,8 @@ impl GPUBuffer {
             ClientBufferState::Unmapped
         };
 
+        let release_id = if buffer_id.is_valid() { buffer_id.0 } else { 0 };
+        let client_generation = device.client_generation();
         let buf = allocate(vm, |_| Self {
             device,
             buffer_id,
@@ -149,6 +153,7 @@ impl GPUBuffer {
             map_generation: Cell::new(0),
             state: GcRefCell::new(initial_state),
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::Buffer, release_id),
         });
         if mapped_at_creation {
             device.register_active_mapped_buffer(vm, buf);

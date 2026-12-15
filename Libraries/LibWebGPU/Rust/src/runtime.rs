@@ -23,7 +23,8 @@ use libwebgpu_wire::{
     EncodedGpuCmd, ErrorFilter, Extent3D, FilterMode, FrontFace, GpuErrorKind, GpuErrorPayload, IndexFormat, LoadOp,
     MapAsyncStatus, MemoryQuotaConfig, MemoryQuotaSnapshot, PipelineLayoutChoice, PipelineLayoutId, PowerPreference,
     PrimitiveTopology, QuerySetId, QuerySetKind, QueueId, QueuedWriteOp, RenderBundleCmd, RenderBundleCreateDesc,
-    RenderBundleId, RenderPassCmd, RenderPipelineDesc, RenderPipelineId, SamplerDesc, SamplerId, ShaderModuleId,
+    RenderBundleId, RenderPassCmd, RenderPipelineDesc, RenderPipelineId, ResourceKind, SamplerDesc, SamplerId,
+    ShaderModuleId,
     SharedSurfaceId, SlabId, StencilFaceStateDesc, StencilOperation, StoreOp, SubmitBatch, TexelCopyBufferLayoutDesc,
     TexelCopyTextureInfoDesc, TextureAspect, TextureDesc, TextureDimension, TextureFormat, TextureId, TextureViewDesc,
     TextureViewDimension, TextureViewId, VertexFormat, VertexStepMode, WebGpuLimits, buffer_usage, features, map_mode,
@@ -404,10 +405,12 @@ enum PresentMode {
 enum DeferredDestroy {
     Buffer(wgpu::Buffer),
     Texture(wgpu::Texture),
+    DropResource(Box<dyn std::any::Any + Send>),
 }
 
 struct PollerState {
     pending_devices: Vec<wgpu::Device>,
+    pending_polls: Vec<wgpu::Device>,
     pending_destroys: Vec<DeferredDestroy>,
 }
 
@@ -1444,6 +1447,7 @@ impl WebGpuRuntime {
         let poller = Arc::new(PollerControl {
             state: Mutex::new(PollerState {
                 pending_devices: Vec::new(),
+                pending_polls: Vec::new(),
                 pending_destroys: Vec::new(),
             }),
             condvar: Condvar::new(),
@@ -1455,9 +1459,10 @@ impl WebGpuRuntime {
             .name("webgpu-waiter".to_owned())
             .spawn(move || {
                 loop {
-                    let (devices, destroys) = {
+                    let (devices, polls, destroys) = {
                         let mut guard = poller_ctrl.state.lock().unwrap();
                         while guard.pending_devices.is_empty()
+                            && guard.pending_polls.is_empty()
                             && guard.pending_destroys.is_empty()
                             && !poller_ctrl.shutdown.load(Ordering::Acquire)
                         {
@@ -1465,12 +1470,14 @@ impl WebGpuRuntime {
                         }
                         if poller_ctrl.shutdown.load(Ordering::Acquire)
                             && guard.pending_devices.is_empty()
+                            && guard.pending_polls.is_empty()
                             && guard.pending_destroys.is_empty()
                         {
                             break;
                         }
                         (
                             std::mem::take(&mut guard.pending_devices),
+                            std::mem::take(&mut guard.pending_polls),
                             std::mem::take(&mut guard.pending_destroys),
                         )
                     };
@@ -1480,6 +1487,12 @@ impl WebGpuRuntime {
                         match resource {
                             DeferredDestroy::Buffer(buf) => buf.destroy(),
                             DeferredDestroy::Texture(tex) => tex.destroy(),
+                            DeferredDestroy::DropResource(res) => drop(res),
+                        }
+                    }
+                    for dev in polls {
+                        if !devices.contains(&dev) {
+                            let _ = dev.poll(wgpu::PollType::Poll);
                         }
                     }
                     for dev in devices {
@@ -1597,11 +1610,25 @@ impl WebGpuRuntime {
         }
     }
 
+    fn schedule_device_poll(&self, device: wgpu::Device) {
+        if self.poller_thread.is_none() {
+            let _ = device.poll(wgpu::PollType::Poll);
+            return;
+        }
+        let mut state = self.poller.state.lock().unwrap();
+        if !state.pending_polls.contains(&device) && !state.pending_devices.contains(&device) {
+            state.pending_polls.push(device);
+            drop(state);
+            self.poller.condvar.notify_one();
+        }
+    }
+
     fn schedule_deferred_destroy(&self, resource: DeferredDestroy) {
         if self.poller_thread.is_none() {
             match resource {
                 DeferredDestroy::Buffer(buf) => buf.destroy(),
                 DeferredDestroy::Texture(tex) => tex.destroy(),
+                DeferredDestroy::DropResource(res) => drop(res),
             }
             return;
         }
@@ -1609,6 +1636,190 @@ impl WebGpuRuntime {
         state.pending_destroys.push(resource);
         drop(state);
         self.poller.condvar.notify_one();
+    }
+
+    fn schedule_deferred_destroys(&self, resources: Vec<DeferredDestroy>, devices_to_poll: Vec<wgpu::Device>) {
+        if resources.is_empty() && devices_to_poll.is_empty() {
+            return;
+        }
+        if self.poller_thread.is_none() {
+            for resource in resources {
+                match resource {
+                    DeferredDestroy::Buffer(buf) => buf.destroy(),
+                    DeferredDestroy::Texture(tex) => tex.destroy(),
+                    DeferredDestroy::DropResource(res) => drop(res),
+                }
+            }
+            for dev in devices_to_poll {
+                let _ = dev.poll(wgpu::PollType::Poll);
+            }
+            return;
+        }
+        let mut state = self.poller.state.lock().unwrap();
+        state.pending_destroys.extend(resources);
+        for dev in devices_to_poll {
+            if !state.pending_polls.contains(&dev) && !state.pending_devices.contains(&dev) {
+                state.pending_polls.push(dev);
+            }
+        }
+        drop(state);
+        self.poller.condvar.notify_one();
+    }
+
+    /// Reclaims server-side handles and `wgpu` resources whose JS wrappers were garbage-collected.
+    pub fn release_resources(&self, client_id: ClientId, resources: &[(ResourceKind, u64)]) {
+        if resources.is_empty() {
+            return;
+        }
+        let mut deferred = Vec::with_capacity(resources.len());
+        let mut affected_device_ids: Vec<DeviceId> = Vec::new();
+        let mut events = Vec::new();
+        let devices_to_poll = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut quota_releases: Vec<(DeviceId, u64)> = Vec::new();
+            let mut note_device = |dev_id: DeviceId| {
+                if !affected_device_ids.contains(&dev_id) {
+                    affected_device_ids.push(dev_id);
+                }
+            };
+            if let Some(client) = guard.clients.get_mut(&client_id) {
+                for &(kind, raw_id) in resources {
+                    match kind {
+                        ResourceKind::Buffer => {
+                            if let Some(rec) = client.buffers.remove(&BufferId(raw_id))
+                                && let BufferRecord::Valid(vb) = rec
+                            {
+                                client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                                if let ServerBufferMapState::Pending { request_id, .. } = vb.map_state {
+                                    vb.map_generation.fetch_add(1, Ordering::SeqCst);
+                                    events.push(RuntimeEvent::MapAsyncComplete {
+                                        client_id,
+                                        request_id,
+                                        buffer_id: BufferId(raw_id),
+                                        status: MapAsyncStatus::Aborted,
+                                        error_message: "GPUBuffer was garbage collected".to_owned(),
+                                    });
+                                }
+                                quota_releases.push((vb.device_id, vb.size));
+                                note_device(vb.device_id);
+                                deferred.push(DeferredDestroy::Buffer(vb.buffer));
+                            }
+                        }
+                        ResourceKind::Texture => {
+                            if let Some(rec) = client.textures.remove(&TextureId(raw_id))
+                                && let TextureRecord::Valid(vt) = rec
+                            {
+                                client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                                quota_releases.push((vt.device_id, vt.byte_size));
+                                note_device(vt.device_id);
+                                deferred.push(DeferredDestroy::Texture(vt.texture));
+                            }
+                        }
+                        ResourceKind::TextureView => {
+                            if let Some(rec) = client.texture_views.remove(&TextureViewId(raw_id))
+                                && let TextureViewRecord::Valid(vv) = rec
+                            {
+                                note_device(vv.device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(vv.view)));
+                            }
+                        }
+                        ResourceKind::Sampler => {
+                            if let Some(SamplerRecord::Valid { device_id, sampler }) =
+                                client.samplers.remove(&SamplerId(raw_id))
+                            {
+                                note_device(device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(sampler)));
+                            }
+                        }
+                        ResourceKind::BindGroupLayout => {
+                            if let Some(BindGroupLayoutRecord::Valid { device_id, layout }) =
+                                client.bind_group_layouts.remove(&BindGroupLayoutId(raw_id))
+                            {
+                                note_device(device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(layout)));
+                            }
+                        }
+                        ResourceKind::PipelineLayout => {
+                            if let Some(PipelineLayoutRecord::Valid { device_id, layout }) =
+                                client.pipeline_layouts.remove(&PipelineLayoutId(raw_id))
+                            {
+                                note_device(device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(layout)));
+                            }
+                        }
+                        ResourceKind::BindGroup => {
+                            if let Some(BindGroupRecord::Valid {
+                                device_id, bind_group, ..
+                            }) = client.bind_groups.remove(&BindGroupId(raw_id))
+                            {
+                                note_device(device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(bind_group)));
+                            }
+                        }
+                        ResourceKind::ShaderModule => {
+                            if let Some(ShaderModuleRecord::Valid(sm)) =
+                                client.shader_modules.remove(&ShaderModuleId(raw_id))
+                            {
+                                note_device(sm.device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(sm.module)));
+                            }
+                        }
+                        ResourceKind::ComputePipeline => {
+                            if let Some(ComputePipelineRecord::Valid { device_id, pipeline }) =
+                                client.compute_pipelines.remove(&ComputePipelineId(raw_id))
+                            {
+                                note_device(device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(pipeline)));
+                            }
+                        }
+                        ResourceKind::RenderPipeline => {
+                            if let Some(RenderPipelineRecord::Valid { device_id, pipeline }) =
+                                client.render_pipelines.remove(&RenderPipelineId(raw_id))
+                            {
+                                note_device(device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(pipeline)));
+                            }
+                        }
+                        ResourceKind::QuerySet => {
+                            if let Some(QuerySetRecord::Valid {
+                                device_id, query_set, ..
+                            }) = client.query_sets.remove(&QuerySetId(raw_id))
+                            {
+                                note_device(device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(query_set)));
+                            }
+                        }
+                        ResourceKind::CommandBuffer => {
+                            client.command_buffers.remove(&CommandBufferId(raw_id));
+                        }
+                        ResourceKind::RenderBundle => {
+                            if let Some(RenderBundleRecord::Valid { device_id, bundle, .. }) =
+                                client.render_bundles.remove(&RenderBundleId(raw_id))
+                            {
+                                note_device(device_id);
+                                deferred.push(DeferredDestroy::DropResource(Box::new(bundle)));
+                            }
+                        }
+                    }
+                }
+            }
+            let devices_to_poll: Vec<wgpu::Device> = guard
+                .clients
+                .get(&client_id)
+                .map(|client| {
+                    affected_device_ids
+                        .iter()
+                        .filter_map(|dev_id| client.devices.get(dev_id).and_then(|d| d.device.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (dev_id, bytes) in quota_releases {
+                guard.quotas.release_gpu_bytes(client_id, dev_id, bytes);
+            }
+            devices_to_poll
+        };
+        self.schedule_deferred_destroys(deferred, devices_to_poll);
+        self.emit_events(events);
     }
 
     fn enqueue_present_work(&self, work: PresentWork) {
@@ -3932,7 +4143,7 @@ impl WebGpuRuntime {
         surface_id: Option<SharedSurfaceId>,
         desc: &TextureDesc,
     ) {
-        let (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size, prev_in_flight) = {
+        let (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size) = {
             let mut guard = self.inner.lock().unwrap();
             let Some((wgpu_dev, wgpu_queue, limits)) = guard.clients.get(&client_id).and_then(|c| {
                 c.devices.get(&device_id).and_then(|d| {
@@ -3992,22 +4203,8 @@ impl WebGpuRuntime {
                 self.emit_single(ev);
                 return;
             }
-            let prev_in_flight = surface_id.and_then(|sid| {
-                guard
-                    .clients
-                    .get_mut(&client_id)
-                    .and_then(|c| c.shared_surfaces.get_mut(&sid))
-                    .and_then(|s| s.in_flight.take())
-            });
-            (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size, prev_in_flight)
+            (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size)
         };
-
-        if let Some((prev_dev, prev_sub)) = prev_in_flight {
-            let _ = prev_dev.poll(wgpu::PollType::Wait {
-                submission_index: Some(prev_sub),
-                timeout: None,
-            });
-        }
         let view_formats: Vec<wgpu::TextureFormat> = desc
             .view_formats
             .iter()
@@ -4253,7 +4450,7 @@ impl WebGpuRuntime {
                 let sub_idx = wgpu_queue.submit([]);
                 #[cfg(target_os = "macos")]
                 let fence = crate::macos_iosurface::commit_metal_queue_schedule_fence(&wgpu_queue);
-                let _ = wgpu_dev.poll(wgpu::PollType::Poll);
+                self.schedule_device_poll(wgpu_dev.clone());
                 {
                     let mut guard = self.inner.lock().unwrap();
                     if let Some(surf) = guard
@@ -6285,7 +6482,6 @@ impl WebGpuRuntime {
                         match run_scoped_wgpu_op(&wgpu_dev, || wgpu_queue.submit(std::iter::once(wgpu_cb))) {
                             Ok(sub) => {
                                 prev_sub = sub;
-                                let _ = wgpu_dev.poll(wgpu::PollType::Poll);
                             }
                             Err(err) => {
                                 chunk_err = Some(err);
@@ -6313,7 +6509,7 @@ impl WebGpuRuntime {
             if active_waiters.load(Ordering::Acquire) > 0 {
                 self.schedule_device_wait(dev);
             } else {
-                let _ = dev.poll(wgpu::PollType::Poll);
+                self.schedule_device_poll(dev);
             }
         }
         self.emit_events(events);

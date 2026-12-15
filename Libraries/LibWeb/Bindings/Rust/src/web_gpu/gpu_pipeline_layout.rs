@@ -7,13 +7,13 @@
 //! GPUPipelineLayout, https://www.w3.org/TR/webgpu/#gpupipelinelayout
 
 use libjs_rust::api::{MarkedVec, Trace, Vm};
-use libwebgpu_wire::PipelineLayoutId;
+use libwebgpu_wire::{PipelineLayoutId, ResourceKind};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ResourceReleaseGuard};
 use crate::web_gpu::gpu_bind_group_layout::GPUBindGroupLayout;
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
@@ -44,6 +44,8 @@ pub(crate) struct GPUPipelineLayout {
     invalid: bool,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPUPipelineLayout {}
@@ -56,11 +58,18 @@ impl GPUPipelineLayout {
         invalid: bool,
         label: &UsvString,
     ) -> Ref<Self> {
+        let release_id = if pipeline_layout_id.is_valid() {
+            pipeline_layout_id.0
+        } else {
+            0
+        };
+        let client_generation = device.client_generation();
         allocate(vm, |_| Self {
             device,
             pipeline_layout_id,
             invalid,
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::PipelineLayout, release_id),
         })
     }
 

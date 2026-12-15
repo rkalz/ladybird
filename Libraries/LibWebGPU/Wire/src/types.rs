@@ -890,6 +890,45 @@ pub struct MemoryQuotaSnapshot {
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResourceKind {
+    Buffer = 1,
+    Texture = 2,
+    TextureView = 3,
+    Sampler = 4,
+    BindGroupLayout = 5,
+    PipelineLayout = 6,
+    BindGroup = 7,
+    ShaderModule = 8,
+    ComputePipeline = 9,
+    RenderPipeline = 10,
+    QuerySet = 11,
+    CommandBuffer = 12,
+    RenderBundle = 13,
+}
+
+impl ResourceKind {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Buffer),
+            2 => Some(Self::Texture),
+            3 => Some(Self::TextureView),
+            4 => Some(Self::Sampler),
+            5 => Some(Self::BindGroupLayout),
+            6 => Some(Self::PipelineLayout),
+            7 => Some(Self::BindGroup),
+            8 => Some(Self::ShaderModule),
+            9 => Some(Self::ComputePipeline),
+            10 => Some(Self::RenderPipeline),
+            11 => Some(Self::QuerySet),
+            12 => Some(Self::CommandBuffer),
+            13 => Some(Self::RenderBundle),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureFormat {
     R8Unorm = 0,
     R8Snorm = 1,
