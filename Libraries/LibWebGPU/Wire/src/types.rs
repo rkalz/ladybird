@@ -68,6 +68,17 @@ pub mod features {
     pub const BGRA8UNORM_STORAGE: u32 = 1 << 6;
     pub const FLOAT32_FILTERABLE: u32 = 1 << 7;
     pub const SUBGROUPS: u32 = 1 << 8;
+    pub const CORE_FEATURES_AND_LIMITS: u32 = 1 << 9;
+    pub const TEXTURE_COMPRESSION_BC: u32 = 1 << 10;
+    pub const TEXTURE_COMPRESSION_BC_SLICED_3D: u32 = 1 << 11;
+    pub const TEXTURE_COMPRESSION_ETC2: u32 = 1 << 12;
+    pub const TEXTURE_COMPRESSION_ASTC: u32 = 1 << 13;
+    pub const TEXTURE_COMPRESSION_ASTC_SLICED_3D: u32 = 1 << 14;
+    pub const FLOAT32_BLENDABLE: u32 = 1 << 15;
+    pub const CLIP_DISTANCES: u32 = 1 << 16;
+    pub const DUAL_SOURCE_BLENDING: u32 = 1 << 17;
+    pub const PRIMITIVE_INDEX: u32 = 1 << 18;
+    pub const TEXTURE_COMPONENT_SWIZZLE: u32 = 1 << 19;
 
     pub const ALL_KNOWN: &[(u32, &str)] = &[
         (DEPTH_CLIP_CONTROL, "depth-clip-control"),
@@ -79,6 +90,17 @@ pub mod features {
         (BGRA8UNORM_STORAGE, "bgra8unorm-storage"),
         (FLOAT32_FILTERABLE, "float32-filterable"),
         (SUBGROUPS, "subgroups"),
+        (CORE_FEATURES_AND_LIMITS, "core-features-and-limits"),
+        (TEXTURE_COMPRESSION_BC, "texture-compression-bc"),
+        (TEXTURE_COMPRESSION_BC_SLICED_3D, "texture-compression-bc-sliced-3d"),
+        (TEXTURE_COMPRESSION_ETC2, "texture-compression-etc2"),
+        (TEXTURE_COMPRESSION_ASTC, "texture-compression-astc"),
+        (TEXTURE_COMPRESSION_ASTC_SLICED_3D, "texture-compression-astc-sliced-3d"),
+        (FLOAT32_BLENDABLE, "float32-blendable"),
+        (CLIP_DISTANCES, "clip-distances"),
+        (DUAL_SOURCE_BLENDING, "dual-source-blending"),
+        (PRIMITIVE_INDEX, "primitive-index"),
+        (TEXTURE_COMPONENT_SWIZZLE, "texture-component-swizzle"),
     ];
 
     pub fn bit_from_name(name: &str) -> Option<u32> {
@@ -1526,6 +1548,8 @@ pub struct TextureDesc {
     pub texture_binding_view_dimension: Option<TextureViewDimension>,
 }
 
+pub const IDENTITY_SWIZZLE: [u8; 4] = *b"rgba";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextureViewDesc {
     pub label: String,
@@ -1537,6 +1561,7 @@ pub struct TextureViewDesc {
     pub mip_level_count: Option<u32>,
     pub base_array_layer: u32,
     pub array_layer_count: Option<u32>,
+    pub swizzle: [u8; 4],
 }
 
 #[repr(u8)]

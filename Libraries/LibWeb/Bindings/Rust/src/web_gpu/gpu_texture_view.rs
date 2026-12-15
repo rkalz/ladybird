@@ -48,7 +48,6 @@ pub(crate) struct GPUTextureViewDescriptor {
     pub(crate) mip_level_count: Option<u32>,
     pub(crate) base_array_layer: u32,
     pub(crate) array_layer_count: Option<u32>,
-    #[expect(dead_code, reason = "WebIDL dictionary member")]
     pub(crate) swizzle: Utf16String,
 }
 

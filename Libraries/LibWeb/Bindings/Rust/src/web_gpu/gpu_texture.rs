@@ -257,6 +257,7 @@ impl GPUTexture {
                     mip_level_count: None,
                     base_array_layer: 0,
                     array_layer_count: None,
+                    swizzle: libwebgpu_wire::IDENTITY_SWIZZLE,
                 },
             )
         } else {
@@ -278,6 +279,23 @@ impl GPUTexture {
         descriptor: GPUTextureViewDescriptor,
     ) -> WebIdlResult<Ref<GPUTextureView>> {
         let vm = cx.vm();
+        let swizzle_utf8 = UsvString::from_utf16_string(&descriptor.swizzle).to_utf8();
+        let swizzle_bytes = swizzle_utf8.as_bytes();
+        if swizzle_bytes.len() != 4
+            || !swizzle_bytes
+                .iter()
+                .all(|b| matches!(b, b'r' | b'g' | b'b' | b'a' | b'0' | b'1'))
+        {
+            return Err(Exception::TypeError(Utf16String::from_utf8(
+                "Invalid GPUTextureComponentSwizzle: must be 4 characters from [rgba01]",
+            )));
+        }
+        let swizzle = [
+            swizzle_bytes[0],
+            swizzle_bytes[1],
+            swizzle_bytes[2],
+            swizzle_bytes[3],
+        ];
         let label_str = descriptor.parent.label.to_utf8();
         let view_desc = TextureViewDesc {
             label: label_str,
@@ -289,6 +307,7 @@ impl GPUTexture {
             mip_level_count: descriptor.mip_level_count,
             base_array_layer: descriptor.base_array_layer,
             array_layer_count: descriptor.array_layer_count,
+            swizzle,
         };
         let invalid = this.invalid.get();
         let view_id = if let Some(client) = this.device.live_client()

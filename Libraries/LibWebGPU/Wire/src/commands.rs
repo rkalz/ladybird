@@ -1608,7 +1608,7 @@ pub fn decode_texture_desc(bytes: &[u8]) -> Result<TextureDesc, &'static str> {
 }
 
 pub fn encode_texture_view_desc(desc: &TextureViewDesc) -> Vec<u8> {
-    let mut w = WireWriter::with_capacity(48);
+    let mut w = WireWriter::with_capacity(52);
     w.write_str(&desc.label);
     w.write_opt_u32(desc.format.map(|f| u32::from(f as u8)));
     w.write_opt_u32(desc.dimension.map(|d| u32::from(d as u8)));
@@ -1618,6 +1618,9 @@ pub fn encode_texture_view_desc(desc: &TextureViewDesc) -> Vec<u8> {
     w.write_opt_u32(desc.mip_level_count);
     w.write_u32(desc.base_array_layer);
     w.write_opt_u32(desc.array_layer_count);
+    for b in desc.swizzle {
+        w.write_u8(b);
+    }
     w.into_bytes()
 }
 
@@ -1638,6 +1641,13 @@ pub fn decode_texture_view_desc(bytes: &[u8]) -> Result<TextureViewDesc, &'stati
     let mip_level_count = r.read_opt_u32()?;
     let base_array_layer = r.read_u32()?;
     let array_layer_count = r.read_opt_u32()?;
+    let swizzle = [r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?];
+    if !swizzle
+        .iter()
+        .all(|b| matches!(b, b'r' | b'g' | b'b' | b'a' | b'0' | b'1'))
+    {
+        return Err("invalid texture component swizzle");
+    }
     if !r.is_exhausted() {
         return Err("trailing bytes in texture view descriptor");
     }
@@ -1651,6 +1661,7 @@ pub fn decode_texture_view_desc(bytes: &[u8]) -> Result<TextureViewDesc, &'stati
         mip_level_count,
         base_array_layer,
         array_layer_count,
+        swizzle,
     })
 }
 
@@ -2321,6 +2332,7 @@ mod tests {
             mip_level_count: Some(1),
             base_array_layer: 0,
             array_layer_count: Some(1),
+            swizzle: *b"rgba",
         };
         assert_eq!(
             decode_texture_view_desc(&encode_texture_view_desc(&view_desc)).unwrap(),

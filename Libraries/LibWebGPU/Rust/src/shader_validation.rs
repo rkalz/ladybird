@@ -213,6 +213,15 @@ fn capabilities_for_features(enabled_features_mask: u32) -> Capabilities {
     if (enabled_features_mask & features::SUBGROUPS) != 0 {
         caps |= Capabilities::SUBGROUP | Capabilities::SUBGROUP_BARRIER | Capabilities::SUBGROUP_VERTEX_STAGE;
     }
+    if (enabled_features_mask & features::CLIP_DISTANCES) != 0 {
+        caps |= Capabilities::CLIP_DISTANCES;
+    }
+    if (enabled_features_mask & features::DUAL_SOURCE_BLENDING) != 0 {
+        caps |= Capabilities::DUAL_SOURCE_BLENDING;
+    }
+    if (enabled_features_mask & features::PRIMITIVE_INDEX) != 0 {
+        caps |= Capabilities::PRIMITIVE_INDEX;
+    }
     caps
 }
 

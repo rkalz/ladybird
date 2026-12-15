@@ -228,6 +228,7 @@ struct TextureViewMeta {
     mip_height: u32,
     mip_depth_or_layers: u32,
     aspect: TextureAspect,
+    is_identity_swizzle: bool,
 }
 
 struct ValidTextureView {
@@ -429,6 +430,39 @@ fn wgpu_features_to_wire_mask(f: wgpu::Features) -> u32 {
     if f.contains(wgpu::Features::SUBGROUP) {
         mask |= features::SUBGROUPS;
     }
+    if f.contains(wgpu::Features::CORE_FEATURES_AND_LIMITS) {
+        mask |= features::CORE_FEATURES_AND_LIMITS;
+    }
+    if f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+        mask |= features::TEXTURE_COMPRESSION_BC;
+    }
+    if f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D) {
+        mask |= features::TEXTURE_COMPRESSION_BC_SLICED_3D;
+    }
+    if f.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2) {
+        mask |= features::TEXTURE_COMPRESSION_ETC2;
+    }
+    if f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) {
+        mask |= features::TEXTURE_COMPRESSION_ASTC;
+    }
+    if f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D) {
+        mask |= features::TEXTURE_COMPRESSION_ASTC_SLICED_3D;
+    }
+    if f.contains(wgpu::Features::FLOAT32_BLENDABLE) {
+        mask |= features::FLOAT32_BLENDABLE;
+    }
+    if f.contains(wgpu::Features::CLIP_DISTANCES) {
+        mask |= features::CLIP_DISTANCES;
+    }
+    if f.contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+        mask |= features::DUAL_SOURCE_BLENDING;
+    }
+    if f.contains(wgpu::Features::PRIMITIVE_INDEX) {
+        mask |= features::PRIMITIVE_INDEX;
+    }
+    if f.contains(wgpu::Features::TEXTURE_COMPONENT_SWIZZLE) {
+        mask |= features::TEXTURE_COMPONENT_SWIZZLE;
+    }
     mask
 }
 
@@ -460,6 +494,39 @@ fn wire_mask_to_wgpu_features(mask: u32) -> wgpu::Features {
     }
     if (mask & features::SUBGROUPS) != 0 {
         out |= wgpu::Features::SUBGROUP;
+    }
+    if (mask & features::CORE_FEATURES_AND_LIMITS) != 0 {
+        out |= wgpu::Features::CORE_FEATURES_AND_LIMITS;
+    }
+    if (mask & features::TEXTURE_COMPRESSION_BC) != 0 {
+        out |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+    }
+    if (mask & features::TEXTURE_COMPRESSION_BC_SLICED_3D) != 0 {
+        out |= wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D;
+    }
+    if (mask & features::TEXTURE_COMPRESSION_ETC2) != 0 {
+        out |= wgpu::Features::TEXTURE_COMPRESSION_ETC2;
+    }
+    if (mask & features::TEXTURE_COMPRESSION_ASTC) != 0 {
+        out |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
+    }
+    if (mask & features::TEXTURE_COMPRESSION_ASTC_SLICED_3D) != 0 {
+        out |= wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D;
+    }
+    if (mask & features::FLOAT32_BLENDABLE) != 0 {
+        out |= wgpu::Features::FLOAT32_BLENDABLE;
+    }
+    if (mask & features::CLIP_DISTANCES) != 0 {
+        out |= wgpu::Features::CLIP_DISTANCES;
+    }
+    if (mask & features::DUAL_SOURCE_BLENDING) != 0 {
+        out |= wgpu::Features::DUAL_SOURCE_BLENDING;
+    }
+    if (mask & features::PRIMITIVE_INDEX) != 0 {
+        out |= wgpu::Features::PRIMITIVE_INDEX;
+    }
+    if (mask & features::TEXTURE_COMPONENT_SWIZZLE) != 0 {
+        out |= wgpu::Features::TEXTURE_COMPONENT_SWIZZLE;
     }
     out
 }
@@ -1007,54 +1074,28 @@ fn wire_shader_stage_to_wgpu(visibility: u32) -> wgpu::ShaderStages {
     out
 }
 
-fn parse_wgpu_texture_format(name: &str) -> Option<wgpu::TextureFormat> {
-    use wgpu::TextureFormat as F;
-    Some(match name {
-        "r8unorm" => F::R8Unorm,
-        "r8snorm" => F::R8Snorm,
-        "r8uint" => F::R8Uint,
-        "r8sint" => F::R8Sint,
-        "r16uint" => F::R16Uint,
-        "r16sint" => F::R16Sint,
-        "r16float" => F::R16Float,
-        "rg8unorm" => F::Rg8Unorm,
-        "rg8snorm" => F::Rg8Snorm,
-        "rg8uint" => F::Rg8Uint,
-        "rg8sint" => F::Rg8Sint,
-        "r32uint" => F::R32Uint,
-        "r32sint" => F::R32Sint,
-        "r32float" => F::R32Float,
-        "rg16uint" => F::Rg16Uint,
-        "rg16sint" => F::Rg16Sint,
-        "rg16float" => F::Rg16Float,
-        "rgba8unorm" => F::Rgba8Unorm,
-        "rgba8unorm-srgb" => F::Rgba8UnormSrgb,
-        "rgba8snorm" => F::Rgba8Snorm,
-        "rgba8uint" => F::Rgba8Uint,
-        "rgba8sint" => F::Rgba8Sint,
-        "bgra8unorm" => F::Bgra8Unorm,
-        "bgra8unorm-srgb" => F::Bgra8UnormSrgb,
-        "rgb9e5ufloat" => F::Rgb9e5Ufloat,
-        "rgb10a2uint" => F::Rgb10a2Uint,
-        "rgb10a2unorm" => F::Rgb10a2Unorm,
-        "rg11b10ufloat" => F::Rg11b10Ufloat,
-        "rg32uint" => F::Rg32Uint,
-        "rg32sint" => F::Rg32Sint,
-        "rg32float" => F::Rg32Float,
-        "rgba16uint" => F::Rgba16Uint,
-        "rgba16sint" => F::Rgba16Sint,
-        "rgba16float" => F::Rgba16Float,
-        "rgba32uint" => F::Rgba32Uint,
-        "rgba32sint" => F::Rgba32Sint,
-        "rgba32float" => F::Rgba32Float,
-        "stencil8" => F::Stencil8,
-        "depth16unorm" => F::Depth16Unorm,
-        "depth24plus" => F::Depth24Plus,
-        "depth24plus-stencil8" => F::Depth24PlusStencil8,
-        "depth32float" => F::Depth32Float,
-        "depth32float-stencil8" => F::Depth32FloatStencil8,
-        _ => return None,
+fn wire_swizzle_to_wgpu(s: [u8; 4]) -> Result<wgpu::TextureComponentSwizzle, String> {
+    let map_comp = |b: u8| -> Result<wgpu::ComponentSwizzle, String> {
+        match b {
+            b'r' => Ok(wgpu::ComponentSwizzle::R),
+            b'g' => Ok(wgpu::ComponentSwizzle::G),
+            b'b' => Ok(wgpu::ComponentSwizzle::B),
+            b'a' => Ok(wgpu::ComponentSwizzle::A),
+            b'0' => Ok(wgpu::ComponentSwizzle::Zero),
+            b'1' => Ok(wgpu::ComponentSwizzle::One),
+            _ => Err(format!("Invalid texture component swizzle byte 0x{b:02x}")),
+        }
+    };
+    Ok(wgpu::TextureComponentSwizzle {
+        r: map_comp(s[0])?,
+        g: map_comp(s[1])?,
+        b: map_comp(s[2])?,
+        a: map_comp(s[3])?,
     })
+}
+
+fn parse_wgpu_texture_format(name: &str) -> Option<wgpu::TextureFormat> {
+    TextureFormat::from_webgpu_str(name).and_then(wire_texture_format_to_wgpu)
 }
 
 fn wgpu_limits_to_wire(l: &wgpu::Limits) -> WebGpuLimits {
@@ -1557,6 +1598,8 @@ impl WebGpuRuntime {
             }
             enabled_features_mask |= bit;
         }
+        // Per W3C WebGPU §5.2.2, Core-capable adapters always enable "core-features-and-limits".
+        enabled_features_mask |= adapter_summary.features_mask & features::CORE_FEATURES_AND_LIMITS;
 
         // 2. Limit negotiation: per W3C WebGPU §5.2.2, unknown/exceeded/misaligned limits reject with OperationError.
         let mut negotiated_limits = WebGpuLimits::default();
@@ -3434,7 +3477,7 @@ impl WebGpuRuntime {
     fn validate_texture_descriptor(
         desc: &TextureDesc,
         limits: &WebGpuLimits,
-        _features_mask: u32,
+        device_features: wgpu::Features,
     ) -> Result<wgpu::TextureFormat, String> {
         if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
             return Err("GPUTexture size dimensions must all be > 0".to_owned());
@@ -3450,8 +3493,50 @@ impl WebGpuRuntime {
         }
         let wgpu_fmt = wire_texture_format_to_wgpu(desc.format)
             .ok_or_else(|| format!("Unsupported GPUTextureFormat {:?}", desc.format))?;
+        if !device_features.contains(wgpu_fmt.required_features()) {
+            return Err(format!(
+                "GPUTextureFormat {:?} requires feature(s) {:?}",
+                desc.format,
+                wgpu_fmt.required_features()
+            ));
+        }
+        for &vf in &desc.view_formats {
+            let wgpu_vf = wire_texture_format_to_wgpu(vf)
+                .ok_or_else(|| format!("Unsupported viewFormat {vf:?}"))?;
+            if !device_features.contains(wgpu_vf.required_features()) {
+                return Err(format!(
+                    "GPUTextureDescriptor.viewFormats {vf:?} requires feature(s) {:?}",
+                    wgpu_vf.required_features()
+                ));
+            }
+        }
         if (desc.usage & texture_usage::TRANSIENT_ATTACHMENT) != 0 && desc.dimension != TextureDimension::D2 {
             return Err("TRANSIENT_ATTACHMENT is only valid on 2D GPUTextures".to_owned());
+        }
+        if wgpu_fmt.is_compressed() {
+            let (bw, bh) = wgpu_fmt.block_dimensions();
+            if !desc.size.width.is_multiple_of(bw) || !desc.size.height.is_multiple_of(bh) {
+                return Err(format!(
+                    "Compressed GPUTexture {:?} size {}x{} must be a multiple of block size {}x{}",
+                    desc.format, desc.size.width, desc.size.height, bw, bh
+                ));
+            }
+            if desc.dimension == TextureDimension::D3 {
+                if wgpu_fmt.is_bcn() {
+                    if !device_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D) {
+                        return Err("3D BC compressed texture requires 'texture-compression-bc-sliced-3d'".to_owned());
+                    }
+                } else if wgpu_fmt.is_astc() {
+                    if !device_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D) {
+                        return Err("3D ASTC compressed texture requires 'texture-compression-astc-sliced-3d'".to_owned());
+                    }
+                } else {
+                    return Err(format!(
+                        "3D compressed texture is not supported for format {:?}",
+                        desc.format
+                    ));
+                }
+            }
         }
         match desc.dimension {
             TextureDimension::D1 => {
@@ -3545,22 +3630,19 @@ impl WebGpuRuntime {
     ) {
         let prep = {
             let mut guard = self.inner.lock().unwrap();
-            let Some((wgpu_dev, wgpu_queue, limits, features_mask)) = guard.clients.get(&client_id).and_then(|c| {
+            let Some((wgpu_dev, wgpu_queue, limits)) = guard.clients.get(&client_id).and_then(|c| {
                 c.devices.get(&device_id).and_then(|d| {
                     if d.is_lost {
                         None
                     } else {
-                        d.device
-                            .clone()
-                            .zip(d.queue.clone())
-                            .map(|(dev, q)| (dev, q, d.limits, d.features_mask))
+                        d.device.clone().zip(d.queue.clone()).map(|(dev, q)| (dev, q, d.limits))
                     }
                 })
             }) else {
                 return;
             };
 
-            let wgpu_fmt = match Self::validate_texture_descriptor(desc, &limits, features_mask) {
+            let wgpu_fmt = match Self::validate_texture_descriptor(desc, &limits, wgpu_dev.features()) {
                 Ok(f) => f,
                 Err(msg) => {
                     guard.clients.entry(client_id).or_default().textures.insert(
@@ -4082,6 +4164,12 @@ impl WebGpuRuntime {
             ));
         }
 
+        let wgpu_swizzle = wire_swizzle_to_wgpu(view_desc.swizzle)?;
+        let is_identity_swizzle = wgpu_swizzle == wgpu::TextureComponentSwizzle::default();
+        if !is_identity_swizzle && !device_features.contains(wgpu::Features::TEXTURE_COMPONENT_SWIZZLE) {
+            return Err("Non-identity texture view swizzle requires 'texture-component-swizzle' feature".to_owned());
+        }
+
         let mip_width = (tex_desc.size.width >> view_desc.base_mip_level).max(1);
         let mip_height = if tex_desc.dimension == TextureDimension::D1 {
             1
@@ -4108,6 +4196,7 @@ impl WebGpuRuntime {
             mip_height,
             mip_depth_or_layers,
             aspect: view_desc.aspect,
+            is_identity_swizzle,
         })
     }
 
@@ -4284,7 +4373,7 @@ impl WebGpuRuntime {
             mip_level_count: desc.mip_level_count,
             base_array_layer: desc.base_array_layer,
             array_layer_count: desc.array_layer_count,
-            swizzle: wgpu::TextureComponentSwizzle::default(),
+            swizzle: wire_swizzle_to_wgpu(desc.swizzle).unwrap_or_default(),
         };
 
         let created = run_scoped_wgpu_op(&wgpu_dev, || texture.create_view(&wgpu_view_desc));
@@ -6247,6 +6336,11 @@ impl WebGpuRuntime {
                                 "RenderPass colorAttachment.view missing RENDER_ATTACHMENT usage".to_owned(),
                             ));
                         }
+                        if !vv.is_identity_swizzle {
+                            return Err(mk_val(
+                                "RenderPass colorAttachment.view must have identity swizzle".to_owned(),
+                            ));
+                        }
                         if vv.mip_level_count != 1 || vv.aspect != TextureAspect::All {
                             return Err(mk_val(
                                 "RenderPass colorAttachment.view must have mipLevelCount == 1 and aspect == 'all'"
@@ -6340,6 +6434,11 @@ impl WebGpuRuntime {
                                     "RenderPass resolveTarget missing RENDER_ATTACHMENT usage".to_owned(),
                                 ));
                             }
+                            if !rv.is_identity_swizzle {
+                                return Err(mk_val(
+                                    "RenderPass resolveTarget must have identity swizzle".to_owned(),
+                                ));
+                            }
                             if vv.sample_count <= 1
                                 || rv.sample_count != 1
                                 || vv.format != rv.format
@@ -6392,6 +6491,11 @@ impl WebGpuRuntime {
                         if (ds_meta.usage & texture_usage::RENDER_ATTACHMENT) == 0 {
                             return Err(mk_val(
                                 "RenderPass depthStencilAttachment.view missing RENDER_ATTACHMENT usage".to_owned(),
+                            ));
+                        }
+                        if !ds_meta.is_identity_swizzle {
+                            return Err(mk_val(
+                                "RenderPass depthStencilAttachment.view must have identity swizzle".to_owned(),
                             ));
                         }
                         if !matches!(

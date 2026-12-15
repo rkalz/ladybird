@@ -672,6 +672,7 @@ mod tests {
                 mip_level_count: None,
                 base_array_layer: 0,
                 array_layer_count: None,
+                swizzle: libwebgpu_wire::IDENTITY_SWIZZLE,
             },
         );
 
@@ -711,6 +712,7 @@ mod tests {
                 mip_level_count: None,
                 base_array_layer: 0,
                 array_layer_count: None,
+                swizzle: libwebgpu_wire::IDENTITY_SWIZZLE,
             },
         );
 
@@ -750,6 +752,7 @@ mod tests {
                 mip_level_count: None,
                 base_array_layer: 0,
                 array_layer_count: None,
+                swizzle: libwebgpu_wire::IDENTITY_SWIZZLE,
             },
         );
 
