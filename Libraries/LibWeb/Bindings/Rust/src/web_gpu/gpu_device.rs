@@ -434,7 +434,10 @@ impl GPUDevice {
             );
         }
         if descriptor.size > max_buf {
-            this.record_client_oom_error(vm, "GPUDevice.createBuffer(): buffer size exceeds device maxBufferSize");
+            this.record_client_validation_error(
+                vm,
+                "GPUDevice.createBuffer(): buffer size exceeds device maxBufferSize",
+            );
             return GPUBuffer::create(
                 vm,
                 *this,
@@ -550,6 +553,19 @@ impl GPUDevice {
         descriptor: GPUPipelineLayoutDescriptor<'_>,
     ) -> WebIdlResult<Ref<GPUPipelineLayout>> {
         let vm = cx.vm();
+        if descriptor.immediate_size > 0 {
+            this.record_client_validation_error(
+                vm,
+                "GPUDevice.createPipelineLayout(): immediateSize exceeds device maxImmediateSize (0)",
+            );
+            return Ok(GPUPipelineLayout::create(
+                vm,
+                *this,
+                PipelineLayoutId(0),
+                true,
+                &descriptor.parent.label,
+            ));
+        }
         let mut layout_ids = Vec::with_capacity(descriptor.bind_group_layouts.len());
         for opt_bgl in descriptor.bind_group_layouts.values().iter() {
             let Some(bgl) = opt_bgl else {
@@ -705,19 +721,7 @@ impl GPUDevice {
                     let view = GPUTexture::create_default_view(t, vm);
                     BindGroupResourceDesc::TextureView(view.id())
                 }
-                GPUBindingResource::GPUExternalTexture(_) => {
-                    this.record_client_validation_error(
-                        vm,
-                        "GPUDevice.createBindGroup(): GPUExternalTexture binding is not yet supported",
-                    );
-                    return Ok(GPUBindGroup::create(
-                        vm,
-                        *this,
-                        BindGroupId(0),
-                        true,
-                        &descriptor.parent.label,
-                    ));
-                }
+                GPUBindingResource::GPUExternalTexture(_) => BindGroupResourceDesc::ExternalTexture,
             };
             wire_entries.push(BindGroupEntryDesc {
                 binding: entry.binding,
@@ -967,7 +971,7 @@ impl GPUDevice {
                 &tex_desc,
                 descriptor.format,
                 descriptor.dimension,
-                descriptor.texture_binding_view_dimension,
+                None,
                 false,
                 &descriptor.parent.label,
             ));
@@ -980,7 +984,7 @@ impl GPUDevice {
             &tex_desc,
             descriptor.format,
             descriptor.dimension,
-            descriptor.texture_binding_view_dimension,
+            None,
             false,
             &descriptor.parent.label,
         ))

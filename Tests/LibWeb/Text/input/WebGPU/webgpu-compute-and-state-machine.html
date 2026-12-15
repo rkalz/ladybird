@@ -97,10 +97,13 @@
             const valErr = await device.popErrorScope();
             println(`inner scope validation: ${valErr instanceof GPUValidationError}`);
 
-            const tooBig = Math.min(Number.MAX_SAFE_INTEGER, device.limits.maxBufferSize + 4096);
-            const oomBuf = device.createBuffer({ size: tooBig, usage: GPUBufferUsage.STORAGE });
+            const oomBufs = [];
+            const chunk = device.limits.maxBufferSize;
+            for (let i = 0; i < 20; i++) {
+                oomBufs.push(device.createBuffer({ size: chunk, usage: GPUBufferUsage.STORAGE }));
+            }
             const oomErr = await device.popErrorScope();
-            oomBuf.destroy();
+            for (const b of oomBufs) b.destroy();
             println(`outer scope oom: ${oomErr instanceof GPUOutOfMemoryError}`);
 
             let pipeErrReason = "none";

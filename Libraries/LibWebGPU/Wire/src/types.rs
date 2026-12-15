@@ -742,6 +742,7 @@ pub enum BindingLayoutKindDesc {
         format: String,
         view_dimension: u8,
     },
+    ExternalTexture,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -760,6 +761,7 @@ pub enum BindGroupResourceDesc {
     },
     Sampler(SamplerId),
     TextureView(TextureViewId),
+    ExternalTexture,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -847,8 +849,8 @@ pub struct MemoryQuotaConfig {
 impl Default for MemoryQuotaConfig {
     fn default() -> Self {
         Self {
-            max_device_bytes: 2 * 1024 * 1024 * 1024,
-            max_client_gpu_bytes: 3 * 1024 * 1024 * 1024,
+            max_device_bytes: 4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
+            max_client_gpu_bytes: 8 * 1024 * 1024 * 1024,
             max_client_slab_bytes: 512 * 1024 * 1024,
             max_in_flight_ops: 2048,
         }

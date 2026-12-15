@@ -426,6 +426,11 @@ void HTMLCanvasElement::prepare_for_compositing()
     Painting::push_canvas_paint_facts(*this);
 }
 
+bool HTMLCanvasElement::has_webgpu_context() const
+{
+    return m_context.has<GC::Ref<WebGPU::GPUCanvasContext>>();
+}
+
 // Defined in Bindings/Rust/src/canvas_2d/exports.rs.
 extern "C" void web_canvas_2d_context_notify_backing_storage_lost(Bindings::RustInterfaceCell*);
 

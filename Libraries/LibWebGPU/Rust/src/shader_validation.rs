@@ -203,12 +203,15 @@ fn check_lexical_nesting(source: &str) -> Result<(), WgslValidationFailure> {
 }
 
 fn capabilities_for_features(enabled_features_mask: u32) -> Capabilities {
-    let mut caps = Capabilities::empty();
+    let mut caps = Capabilities::TEXTURE_EXTERNAL
+        | Capabilities::CUBE_ARRAY_TEXTURES
+        | Capabilities::MULTISAMPLED_SHADING
+        | Capabilities::LINEAR_INTERPOLATION;
     if (enabled_features_mask & features::SHADER_F16) != 0 {
         caps |= Capabilities::SHADER_FLOAT16;
     }
     if (enabled_features_mask & features::SUBGROUPS) != 0 {
-        caps |= Capabilities::SUBGROUP;
+        caps |= Capabilities::SUBGROUP | Capabilities::SUBGROUP_BARRIER | Capabilities::SUBGROUP_VERTEX_STAGE;
     }
     caps
 }

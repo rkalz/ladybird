@@ -210,20 +210,43 @@ struct ValidTexture {
 enum TextureRecord {
     Valid(ValidTexture),
     Invalid { device_id: DeviceId, reason: String },
-    Destroyed { device_id: DeviceId },
+    Destroyed { device_id: DeviceId, desc: TextureDesc },
+}
+
+#[derive(Clone)]
+struct TextureViewMeta {
+    format: TextureFormat,
+    dimension: TextureViewDimension,
+    tex_dimension: TextureDimension,
+    usage: u32,
+    sample_count: u32,
+    base_mip_level: u32,
+    mip_level_count: u32,
+    base_array_layer: u32,
+    array_layer_count: u32,
+    mip_width: u32,
+    mip_height: u32,
+    mip_depth_or_layers: u32,
+    aspect: TextureAspect,
 }
 
 struct ValidTextureView {
     device_id: DeviceId,
     texture_id: TextureId,
     view: wgpu::TextureView,
-    format: TextureFormat,
-    sample_count: u32,
+    meta: TextureViewMeta,
 }
 
 enum TextureViewRecord {
     Valid(ValidTextureView),
-    Invalid { reason: String },
+    DestroyedTexture {
+        device_id: DeviceId,
+        texture_id: TextureId,
+        meta: TextureViewMeta,
+    },
+    Invalid {
+        reason: String,
+    },
 }
 
 enum SamplerRecord {
@@ -687,6 +710,9 @@ fn wire_texture_usage_to_wgpu(usage: u32) -> wgpu::TextureUsages {
     if (usage & texture_usage::RENDER_ATTACHMENT) != 0 {
         out |= wgpu::TextureUsages::RENDER_ATTACHMENT;
     }
+    if (usage & texture_usage::TRANSIENT_ATTACHMENT) != 0 {
+        out |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+    }
     out
 }
 
@@ -1039,7 +1065,7 @@ fn wgpu_limits_to_wire(l: &wgpu::Limits) -> WebGpuLimits {
         max_texture_array_layers: l.max_texture_array_layers,
         max_bind_groups: l.max_bind_groups,
         max_bind_groups_plus_vertex_buffers: l.max_bind_groups.saturating_add(l.max_vertex_buffers).max(24),
-        max_bindings_per_bind_group: l.max_bindings_per_bind_group,
+        max_bindings_per_bind_group: l.max_bindings_per_bind_group.min(1000),
         max_dynamic_uniform_buffers_per_pipeline_layout: l.max_dynamic_uniform_buffers_per_pipeline_layout,
         max_dynamic_storage_buffers_per_pipeline_layout: l.max_dynamic_storage_buffers_per_pipeline_layout,
         max_sampled_textures_per_shader_stage: l.max_sampled_textures_per_shader_stage,
@@ -1048,11 +1074,11 @@ fn wgpu_limits_to_wire(l: &wgpu::Limits) -> WebGpuLimits {
         max_storage_textures_per_shader_stage: l.max_storage_textures_per_shader_stage,
         max_uniform_buffers_per_shader_stage: l.max_uniform_buffers_per_shader_stage,
         max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size,
-        max_storage_buffer_binding_size: l.max_storage_buffer_binding_size,
+        max_storage_buffer_binding_size: l.max_storage_buffer_binding_size.min(2 * 1024 * 1024 * 1024),
         min_uniform_buffer_offset_alignment: l.min_uniform_buffer_offset_alignment,
         min_storage_buffer_offset_alignment: l.min_storage_buffer_offset_alignment,
         max_vertex_buffers: l.max_vertex_buffers,
-        max_buffer_size: l.max_buffer_size,
+        max_buffer_size: l.max_buffer_size.min(2 * 1024 * 1024 * 1024),
         max_vertex_attributes: l.max_vertex_attributes,
         max_vertex_buffer_array_stride: l.max_vertex_buffer_array_stride,
         max_inter_stage_shader_variables: l.max_inter_stage_shader_variables.max(16),
@@ -1064,7 +1090,7 @@ fn wgpu_limits_to_wire(l: &wgpu::Limits) -> WebGpuLimits {
         max_compute_workgroup_size_y: l.max_compute_workgroup_size_y,
         max_compute_workgroup_size_z: l.max_compute_workgroup_size_z,
         max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dimension,
-        max_immediate_size: l.max_immediate_size,
+        max_immediate_size: 0,
         max_storage_buffers_in_vertex_stage: l.max_storage_buffers_in_vertex_stage,
         max_storage_buffers_in_fragment_stage: l.max_storage_buffers_in_fragment_stage,
         max_storage_textures_in_vertex_stage: l.max_storage_textures_in_vertex_stage,
@@ -1079,7 +1105,7 @@ fn wire_limits_to_wgpu(l: &WebGpuLimits, adapter_base: &wgpu::Limits) -> wgpu::L
         max_texture_dimension_3d: l.max_texture_dimension_3d,
         max_texture_array_layers: l.max_texture_array_layers,
         max_bind_groups: l.max_bind_groups,
-        max_bindings_per_bind_group: l.max_bindings_per_bind_group,
+        max_bindings_per_bind_group: l.max_bindings_per_bind_group.min(1000),
         max_dynamic_uniform_buffers_per_pipeline_layout: l.max_dynamic_uniform_buffers_per_pipeline_layout,
         max_dynamic_storage_buffers_per_pipeline_layout: l.max_dynamic_storage_buffers_per_pipeline_layout,
         max_sampled_textures_per_shader_stage: l.max_sampled_textures_per_shader_stage,
@@ -1088,11 +1114,11 @@ fn wire_limits_to_wgpu(l: &WebGpuLimits, adapter_base: &wgpu::Limits) -> wgpu::L
         max_storage_textures_per_shader_stage: l.max_storage_textures_per_shader_stage,
         max_uniform_buffers_per_shader_stage: l.max_uniform_buffers_per_shader_stage,
         max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size,
-        max_storage_buffer_binding_size: l.max_storage_buffer_binding_size,
+        max_storage_buffer_binding_size: l.max_storage_buffer_binding_size.min(2 * 1024 * 1024 * 1024),
         min_uniform_buffer_offset_alignment: l.min_uniform_buffer_offset_alignment,
         min_storage_buffer_offset_alignment: l.min_storage_buffer_offset_alignment,
         max_vertex_buffers: l.max_vertex_buffers,
-        max_buffer_size: l.max_buffer_size,
+        max_buffer_size: l.max_buffer_size.min(2 * 1024 * 1024 * 1024),
         max_vertex_attributes: l.max_vertex_attributes,
         max_vertex_buffer_array_stride: l.max_vertex_buffer_array_stride,
         max_inter_stage_shader_variables: l.max_inter_stage_shader_variables,
@@ -1104,7 +1130,7 @@ fn wire_limits_to_wgpu(l: &WebGpuLimits, adapter_base: &wgpu::Limits) -> wgpu::L
         max_compute_workgroup_size_y: l.max_compute_workgroup_size_y,
         max_compute_workgroup_size_z: l.max_compute_workgroup_size_z,
         max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dimension,
-        max_immediate_size: l.max_immediate_size,
+        max_immediate_size: 0,
         max_storage_buffers_in_vertex_stage: l.max_storage_buffers_in_vertex_stage,
         max_storage_buffers_in_fragment_stage: l.max_storage_buffers_in_fragment_stage,
         max_storage_textures_in_vertex_stage: l.max_storage_textures_in_vertex_stage,
@@ -1452,10 +1478,27 @@ impl WebGpuRuntime {
             wgpu::Backend::Vulkan => "vulkan".to_owned(),
             _ => format!("{:?}", info.backend).to_lowercase(),
         };
+        let normalize_adapter_identifier = |raw: &str| -> String {
+            let mut out = String::with_capacity(raw.len());
+            let mut prev_dash = false;
+            for ch in raw.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    out.push(ch.to_ascii_lowercase());
+                    prev_dash = false;
+                } else if !out.is_empty() && !prev_dash {
+                    out.push('-');
+                    prev_dash = true;
+                }
+            }
+            while out.ends_with('-') {
+                out.pop();
+            }
+            out
+        };
         let summary = AdapterSummary {
-            vendor,
-            architecture,
-            device: info.name.clone(),
+            vendor: normalize_adapter_identifier(&vendor),
+            architecture: normalize_adapter_identifier(&architecture),
+            device: normalize_adapter_identifier(&info.name),
             description: info.driver_info.clone(),
             backend_name: format!("{:?}", info.backend),
             subgroup_min_size: info.subgroup_min_size.max(4),
@@ -1532,33 +1575,11 @@ impl WebGpuRuntime {
         }
 
         // 3. Per W3C WebGPU §5.2.2: if the adapter was already consumed by a prior requestDevice(),
-        //    fulfill with an immediately lost GPUDevice (without panicking wgpu::Adapter).
+        //    reject with OperationError.
         if was_consumed {
-            let events = {
-                let mut guard = self.inner.lock().unwrap();
-                let client = guard.clients.entry(client_id).or_default();
-                client.queue_to_device.insert(queue_id, device_id);
-                client.devices.insert(
-                    device_id,
-                    DeviceRecord {
-                        device: None,
-                        queue: None,
-                        features_mask: enabled_features_mask,
-                        limits: negotiated_limits,
-                        is_lost: true,
-                        error_scopes: Vec::new(),
-                        active_waiters: Arc::new(AtomicU32::new(0)),
-                    },
-                );
-                vec![RuntimeEvent::DeviceLost {
-                    client_id,
-                    device_id,
-                    reason: DeviceLostReason::Unknown,
-                    message: "GPUAdapter was already consumed by a prior requestDevice() call".to_owned(),
-                }]
-            };
-            self.emit_events(events);
-            return Ok((enabled_features_mask, negotiated_limits));
+            return Err(RequestDeviceFailure::OperationError(
+                "GPUAdapter was already consumed by a prior requestDevice() call".to_owned(),
+            ));
         }
 
         // Mark adapter consumed before calling wgpu::Adapter::request_device.
@@ -1574,9 +1595,16 @@ impl WebGpuRuntime {
         }
 
         let adapter_raw_limits = wgpu_adapter.limits();
+        let adapter_features = wgpu_adapter.features();
+        let mut required_features = wire_mask_to_wgpu_features(enabled_features_mask) & adapter_features;
+        if (enabled_features_mask & features::SUBGROUPS) != 0 {
+            required_features |=
+                (wgpu::Features::SUBGROUP_BARRIER | wgpu::Features::SUBGROUP_VERTEX) & adapter_features;
+        }
+        required_features |= wgpu::Features::EXTERNAL_TEXTURE & adapter_features;
         let wgpu_desc = wgpu::DeviceDescriptor {
             label: (!label.is_empty()).then_some(label),
-            required_features: wire_mask_to_wgpu_features(enabled_features_mask),
+            required_features,
             required_limits: wire_limits_to_wgpu(&negotiated_limits, &adapter_raw_limits),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -2622,6 +2650,14 @@ impl WebGpuRuntime {
                         break;
                     }
                 },
+                BindingLayoutKindDesc::ExternalTexture => {
+                    if wgpu_dev.features().contains(wgpu::Features::EXTERNAL_TEXTURE) {
+                        wgpu::BindingType::ExternalTexture
+                    } else {
+                        validation_err = Some("GPUExternalTexture is not supported on this device".to_owned());
+                        break;
+                    }
+                }
             };
             wgpu_entries.push(wgpu::BindGroupLayoutEntry {
                 binding: e.binding,
@@ -3218,6 +3254,13 @@ impl WebGpuRuntime {
                                         resource: ResolvedBinding::TextureView(vv.view.clone()),
                                     });
                                 }
+                                Some(TextureViewRecord::DestroyedTexture { device_id: v_dev, .. })
+                                    if *v_dev == device_id =>
+                                {
+                                    bad =
+                                        Some("BindGroup references GPUTextureView of destroyed GPUTexture".to_owned());
+                                    break;
+                                }
                                 Some(TextureViewRecord::Invalid { reason, .. }) => {
                                     bad = Some(format!("BindGroup references invalid GPUTextureView: {reason}"));
                                     break;
@@ -3228,6 +3271,10 @@ impl WebGpuRuntime {
                                     break;
                                 }
                             },
+                            BindGroupResourceDesc::ExternalTexture => {
+                                bad = Some("GPUExternalTexture binding resource is not valid".to_owned());
+                                break;
+                            }
                         }
                     }
                     match bad {
@@ -3401,6 +3448,11 @@ impl WebGpuRuntime {
         if (desc.usage & texture_usage::ALL_VALID) != desc.usage || desc.usage == 0 {
             return Err("GPUTexture usage flags must be non-zero and valid".to_owned());
         }
+        let wgpu_fmt = wire_texture_format_to_wgpu(desc.format)
+            .ok_or_else(|| format!("Unsupported GPUTextureFormat {:?}", desc.format))?;
+        if (desc.usage & texture_usage::TRANSIENT_ATTACHMENT) != 0 && desc.dimension != TextureDimension::D2 {
+            return Err("TRANSIENT_ATTACHMENT is only valid on 2D GPUTextures".to_owned());
+        }
         match desc.dimension {
             TextureDimension::D1 => {
                 if desc.size.width > limits.max_texture_dimension_1d
@@ -3408,6 +3460,18 @@ impl WebGpuRuntime {
                     || desc.size.depth_or_array_layers != 1
                 {
                     return Err("1D GPUTexture dimensions exceed limits or height/depth != 1".to_owned());
+                }
+                if desc.mip_level_count > 1 {
+                    return Err("1D GPUTexture mipLevelCount must be 1".to_owned());
+                }
+                if desc.sample_count != 1 {
+                    return Err("1D GPUTexture sampleCount must be 1".to_owned());
+                }
+                if (desc.usage & texture_usage::RENDER_ATTACHMENT) != 0 {
+                    return Err("1D GPUTexture cannot have RENDER_ATTACHMENT usage".to_owned());
+                }
+                if wgpu_fmt.is_compressed() || wgpu_fmt.is_depth_stencil_format() {
+                    return Err("1D GPUTexture cannot use compressed or depth/stencil format".to_owned());
                 }
             }
             TextureDimension::D2 => {
@@ -3417,6 +3481,13 @@ impl WebGpuRuntime {
                 {
                     return Err("2D GPUTexture dimensions exceed device limits".to_owned());
                 }
+                let max_mips = 32 - desc.size.width.max(desc.size.height).leading_zeros();
+                if desc.mip_level_count > max_mips {
+                    return Err(format!(
+                        "2D GPUTexture mipLevelCount={} exceeds maximum {} for size {}x{}",
+                        desc.mip_level_count, max_mips, desc.size.width, desc.size.height
+                    ));
+                }
             }
             TextureDimension::D3 => {
                 if desc.size.width > limits.max_texture_dimension_3d
@@ -3425,10 +3496,27 @@ impl WebGpuRuntime {
                 {
                     return Err("3D GPUTexture dimensions exceed device limits".to_owned());
                 }
+                let max_mips = 32
+                    - desc
+                        .size
+                        .width
+                        .max(desc.size.height)
+                        .max(desc.size.depth_or_array_layers)
+                        .leading_zeros();
+                if desc.mip_level_count > max_mips {
+                    return Err(format!(
+                        "3D GPUTexture mipLevelCount={} exceeds maximum {}",
+                        desc.mip_level_count, max_mips
+                    ));
+                }
+                if desc.sample_count != 1 {
+                    return Err("3D GPUTexture sampleCount must be 1".to_owned());
+                }
+                if (desc.usage & texture_usage::RENDER_ATTACHMENT) != 0 && wgpu_fmt.is_depth_stencil_format() {
+                    return Err("3D GPUTexture with RENDER_ATTACHMENT cannot use depth/stencil format".to_owned());
+                }
             }
         }
-        let wgpu_fmt = wire_texture_format_to_wgpu(desc.format)
-            .ok_or_else(|| format!("Unsupported GPUTextureFormat {:?}", desc.format))?;
         Ok(wgpu_fmt)
     }
 
@@ -3457,12 +3545,15 @@ impl WebGpuRuntime {
     ) {
         let prep = {
             let mut guard = self.inner.lock().unwrap();
-            let Some((wgpu_dev, limits, features_mask)) = guard.clients.get(&client_id).and_then(|c| {
+            let Some((wgpu_dev, wgpu_queue, limits, features_mask)) = guard.clients.get(&client_id).and_then(|c| {
                 c.devices.get(&device_id).and_then(|d| {
                     if d.is_lost {
                         None
                     } else {
-                        d.device.clone().map(|dev| (dev, d.limits, d.features_mask))
+                        d.device
+                            .clone()
+                            .zip(d.queue.clone())
+                            .map(|(dev, q)| (dev, q, d.limits, d.features_mask))
                     }
                 })
             }) else {
@@ -3515,10 +3606,10 @@ impl WebGpuRuntime {
                 self.emit_single(ev);
                 return;
             }
-            (wgpu_dev, wgpu_fmt, byte_size)
+            (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size)
         };
 
-        let (wgpu_dev, wgpu_fmt, byte_size) = prep;
+        let (wgpu_dev, wgpu_queue, wgpu_fmt, byte_size) = prep;
         let view_formats: Vec<wgpu::TextureFormat> = desc
             .view_formats
             .iter()
@@ -3537,14 +3628,12 @@ impl WebGpuRuntime {
             format: wgpu_fmt,
             usage: wire_texture_usage_to_wgpu(desc.usage)
                 | if surface_id.is_some() {
-                    wgpu::TextureUsages::COPY_SRC
+                    wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT
                 } else {
                     wgpu::TextureUsages::empty()
                 },
             view_formats: &view_formats,
-            texture_binding_view_dimension: desc
-                .texture_binding_view_dimension
-                .map(wire_texture_view_dimension_to_wgpu),
+            texture_binding_view_dimension: None,
         };
 
         // On macOS, directly import IOSurface into Metal `MTLTexture` when the format is BGRA8/RGBA8
@@ -3581,6 +3670,31 @@ impl WebGpuRuntime {
 
         match created {
             Ok(texture) => {
+                if surface_id.is_some() {
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    let mut encoder = wgpu_dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("WebGPU canvas swapchain initial clear"),
+                    });
+                    {
+                        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: None,
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                    }
+                    wgpu_queue.submit([encoder.finish()]);
+                }
                 let mut guard = self.inner.lock().unwrap();
                 guard.clients.entry(client_id).or_default().textures.insert(
                     texture_id,
@@ -3796,9 +3910,205 @@ impl WebGpuRuntime {
             let device_id = vt.device_id;
             let bytes = vt.byte_size;
             vt.texture.destroy();
-            *rec = TextureRecord::Destroyed { device_id };
+            *rec = TextureRecord::Destroyed {
+                device_id,
+                desc: vt.desc.clone(),
+            };
             guard.quotas.release_gpu_bytes(client_id, device_id, bytes);
         }
+    }
+
+    fn resolve_and_validate_texture_view_meta(
+        tex_desc: &TextureDesc,
+        view_desc: &TextureViewDesc,
+        device_features: wgpu::Features,
+    ) -> Result<TextureViewMeta, String> {
+        let wgpu_tex_fmt = wire_texture_format_to_wgpu(tex_desc.format)
+            .ok_or_else(|| format!("Unsupported GPUTextureFormat {:?}", tex_desc.format))?;
+
+        match view_desc.aspect {
+            TextureAspect::All => {}
+            TextureAspect::DepthOnly => {
+                if !wgpu_tex_fmt.has_depth_aspect() {
+                    return Err("TextureAspect::DepthOnly requires a depth texture format".to_owned());
+                }
+            }
+            TextureAspect::StencilOnly => {
+                if !wgpu_tex_fmt.has_stencil_aspect() {
+                    return Err("TextureAspect::StencilOnly requires a stencil texture format".to_owned());
+                }
+            }
+        }
+
+        let resolved_format = match view_desc.format {
+            Some(fmt) => {
+                let allowed = fmt == tex_desc.format
+                    || tex_desc.view_formats.contains(&fmt)
+                    || (view_desc.aspect == TextureAspect::DepthOnly
+                        && matches!(
+                            (tex_desc.format, fmt),
+                            (TextureFormat::Depth24PlusStencil8, TextureFormat::Depth24Plus)
+                                | (TextureFormat::Depth32FloatStencil8, TextureFormat::Depth32Float)
+                        ))
+                    || (view_desc.aspect == TextureAspect::StencilOnly
+                        && matches!(
+                            (tex_desc.format, fmt),
+                            (
+                                TextureFormat::Depth24PlusStencil8 | TextureFormat::Depth32FloatStencil8,
+                                TextureFormat::Stencil8
+                            )
+                        ));
+                if !allowed {
+                    return Err(format!(
+                        "GPUTextureView format {:?} is not compatible with texture format {:?}",
+                        fmt, tex_desc.format
+                    ));
+                }
+                fmt
+            }
+            None => match (view_desc.aspect, tex_desc.format) {
+                (TextureAspect::DepthOnly, TextureFormat::Depth24PlusStencil8) => TextureFormat::Depth24Plus,
+                (TextureAspect::DepthOnly, TextureFormat::Depth32FloatStencil8) => TextureFormat::Depth32Float,
+                (
+                    TextureAspect::StencilOnly,
+                    TextureFormat::Depth24PlusStencil8 | TextureFormat::Depth32FloatStencil8,
+                ) => TextureFormat::Stencil8,
+                _ => tex_desc.format,
+            },
+        };
+
+        let wgpu_view_fmt = wire_texture_format_to_wgpu(resolved_format)
+            .ok_or_else(|| format!("Unsupported GPUTextureView format {resolved_format:?}"))?;
+
+        if (view_desc.usage & texture_usage::ALL_VALID) != view_desc.usage {
+            return Err("GPUTextureView usage flags contain invalid bits".to_owned());
+        }
+        let resolved_usage = if view_desc.usage == 0 {
+            tex_desc.usage
+        } else {
+            if (view_desc.usage & !tex_desc.usage) != 0 {
+                return Err("GPUTextureView usage must be a subset of texture usage".to_owned());
+            }
+            if (tex_desc.usage & texture_usage::TRANSIENT_ATTACHMENT) != 0 && view_desc.usage != tex_desc.usage {
+                return Err("TRANSIENT_ATTACHMENT texture view cannot subset texture usage".to_owned());
+            }
+            view_desc.usage
+        };
+
+        let allowed_usages = wgpu_view_fmt.guaranteed_format_features(device_features).allowed_usages;
+        let wgpu_view_usage = wire_texture_usage_to_wgpu(resolved_usage);
+        if !allowed_usages.contains(wgpu_view_usage) {
+            return Err(format!(
+                "GPUTextureView usage 0x{resolved_usage:x} is not supported for format {resolved_format:?}"
+            ));
+        }
+
+        if view_desc.base_mip_level >= tex_desc.mip_level_count {
+            return Err("GPUTextureView baseMipLevel out of range".to_owned());
+        }
+        let mip_level_count = view_desc
+            .mip_level_count
+            .unwrap_or(tex_desc.mip_level_count - view_desc.base_mip_level);
+        if mip_level_count == 0
+            || view_desc
+                .base_mip_level
+                .checked_add(mip_level_count)
+                .is_none_or(|end| end > tex_desc.mip_level_count)
+        {
+            return Err("GPUTextureView mipLevelCount out of range".to_owned());
+        }
+
+        let total_layers = if tex_desc.dimension == TextureDimension::D2 {
+            tex_desc.size.depth_or_array_layers
+        } else {
+            1
+        };
+        if view_desc.base_array_layer >= total_layers {
+            return Err("GPUTextureView baseArrayLayer out of range".to_owned());
+        }
+
+        let dimension = view_desc.dimension.unwrap_or(match tex_desc.dimension {
+            TextureDimension::D1 => TextureViewDimension::D1,
+            TextureDimension::D3 => TextureViewDimension::D3,
+            TextureDimension::D2 => {
+                if tex_desc.size.depth_or_array_layers > 1 {
+                    TextureViewDimension::D2Array
+                } else {
+                    TextureViewDimension::D2
+                }
+            }
+        });
+
+        let array_layer_count = view_desc.array_layer_count.unwrap_or_else(|| match dimension {
+            TextureViewDimension::D1 | TextureViewDimension::D2 | TextureViewDimension::D3 => 1,
+            TextureViewDimension::Cube => 6,
+            TextureViewDimension::D2Array | TextureViewDimension::CubeArray => {
+                total_layers.saturating_sub(view_desc.base_array_layer)
+            }
+        });
+
+        if array_layer_count == 0
+            || view_desc
+                .base_array_layer
+                .checked_add(array_layer_count)
+                .is_none_or(|end| end > total_layers)
+        {
+            return Err("GPUTextureView arrayLayerCount out of range".to_owned());
+        }
+
+        let dim_ok = match dimension {
+            TextureViewDimension::D1 => tex_desc.dimension == TextureDimension::D1 && array_layer_count == 1,
+            TextureViewDimension::D2 => tex_desc.dimension == TextureDimension::D2 && array_layer_count == 1,
+            TextureViewDimension::D2Array => tex_desc.dimension == TextureDimension::D2 && tex_desc.sample_count == 1,
+            TextureViewDimension::Cube => {
+                tex_desc.dimension == TextureDimension::D2
+                    && array_layer_count == 6
+                    && tex_desc.size.width == tex_desc.size.height
+                    && tex_desc.sample_count == 1
+            }
+            TextureViewDimension::CubeArray => {
+                tex_desc.dimension == TextureDimension::D2
+                    && array_layer_count.is_multiple_of(6)
+                    && tex_desc.size.width == tex_desc.size.height
+                    && tex_desc.sample_count == 1
+            }
+            TextureViewDimension::D3 => {
+                tex_desc.dimension == TextureDimension::D3 && array_layer_count == 1 && tex_desc.sample_count == 1
+            }
+        };
+        if !dim_ok {
+            return Err(format!(
+                "GPUTextureView dimension {dimension:?} is incompatible with texture descriptor"
+            ));
+        }
+
+        let mip_width = (tex_desc.size.width >> view_desc.base_mip_level).max(1);
+        let mip_height = if tex_desc.dimension == TextureDimension::D1 {
+            1
+        } else {
+            (tex_desc.size.height >> view_desc.base_mip_level).max(1)
+        };
+        let mip_depth_or_layers = if tex_desc.dimension == TextureDimension::D3 {
+            (tex_desc.size.depth_or_array_layers >> view_desc.base_mip_level).max(1)
+        } else {
+            array_layer_count
+        };
+
+        Ok(TextureViewMeta {
+            format: resolved_format,
+            dimension,
+            tex_dimension: tex_desc.dimension,
+            usage: resolved_usage,
+            sample_count: tex_desc.sample_count,
+            base_mip_level: view_desc.base_mip_level,
+            mip_level_count,
+            base_array_layer: view_desc.base_array_layer,
+            array_layer_count,
+            mip_width,
+            mip_height,
+            mip_depth_or_layers,
+            aspect: view_desc.aspect,
+        })
     }
 
     pub fn create_texture_view(
@@ -3808,6 +4118,19 @@ impl WebGpuRuntime {
         view_id: TextureViewId,
         desc: &TextureViewDesc,
     ) {
+        enum ViewPrep {
+            Live {
+                device_id: DeviceId,
+                wgpu_dev: wgpu::Device,
+                texture: wgpu::Texture,
+                tex_desc: TextureDesc,
+            },
+            Destroyed {
+                device_id: DeviceId,
+                tex_desc: TextureDesc,
+                features: wgpu::Features,
+            },
+        }
         let prep = {
             let guard = self.inner.lock().unwrap();
             let Some(client) = guard.clients.get(&client_id) else {
@@ -3824,20 +4147,86 @@ impl WebGpuRuntime {
                     let Some(wgpu_dev) = dev.device.clone() else {
                         return;
                     };
-                    Ok((vt.device_id, wgpu_dev, vt.texture.clone(), vt.desc.clone()))
+                    Ok(ViewPrep::Live {
+                        device_id: vt.device_id,
+                        wgpu_dev,
+                        texture: vt.texture.clone(),
+                        tex_desc: vt.desc.clone(),
+                    })
                 }
                 Some(TextureRecord::Invalid { device_id, reason }) => {
                     Err((*device_id, format!("createView on invalid GPUTexture: {reason}")))
                 }
-                Some(TextureRecord::Destroyed { device_id }) => {
-                    Err((*device_id, "createView on destroyed GPUTexture".to_owned()))
+                Some(TextureRecord::Destroyed {
+                    device_id,
+                    desc: tex_desc,
+                }) => {
+                    let Some(dev) = client.devices.get(device_id) else {
+                        return;
+                    };
+                    if dev.is_lost {
+                        return;
+                    }
+                    let Some(wgpu_dev) = dev.device.clone() else {
+                        return;
+                    };
+                    Ok(ViewPrep::Destroyed {
+                        device_id: *device_id,
+                        tex_desc: tex_desc.clone(),
+                        features: wgpu_dev.features(),
+                    })
                 }
                 None => return,
             }
         };
 
         let (device_id, wgpu_dev, texture, tex_desc) = match prep {
-            Ok(v) => v,
+            Ok(ViewPrep::Live {
+                device_id,
+                wgpu_dev,
+                texture,
+                tex_desc,
+            }) => (device_id, wgpu_dev, texture, tex_desc),
+            Ok(ViewPrep::Destroyed {
+                device_id,
+                tex_desc,
+                features,
+            }) => {
+                match Self::resolve_and_validate_texture_view_meta(&tex_desc, desc, features) {
+                    Ok(meta) => {
+                        let mut guard = self.inner.lock().unwrap();
+                        guard.clients.entry(client_id).or_default().texture_views.insert(
+                            view_id,
+                            TextureViewRecord::DestroyedTexture {
+                                device_id,
+                                texture_id,
+                                meta,
+                            },
+                        );
+                    }
+                    Err(reason) => {
+                        let ev = {
+                            let mut guard = self.inner.lock().unwrap();
+                            guard
+                                .clients
+                                .entry(client_id)
+                                .or_default()
+                                .texture_views
+                                .insert(view_id, TextureViewRecord::Invalid { reason: reason.clone() });
+                            guard.record_device_error(
+                                client_id,
+                                device_id,
+                                GpuErrorPayload {
+                                    kind: GpuErrorKind::Validation,
+                                    message: reason,
+                                },
+                            )
+                        };
+                        self.emit_single(ev);
+                    }
+                }
+                return;
+            }
             Err((device_id, reason)) => {
                 let ev = {
                     let mut guard = self.inner.lock().unwrap();
@@ -3861,7 +4250,30 @@ impl WebGpuRuntime {
             }
         };
 
-        let effective_format = desc.format.unwrap_or(tex_desc.format);
+        let meta = match Self::resolve_and_validate_texture_view_meta(&tex_desc, desc, wgpu_dev.features()) {
+            Ok(m) => m,
+            Err(reason) => {
+                let ev = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard
+                        .clients
+                        .entry(client_id)
+                        .or_default()
+                        .texture_views
+                        .insert(view_id, TextureViewRecord::Invalid { reason: reason.clone() });
+                    guard.record_device_error(
+                        client_id,
+                        device_id,
+                        GpuErrorPayload {
+                            kind: GpuErrorKind::Validation,
+                            message: reason,
+                        },
+                    )
+                };
+                self.emit_single(ev);
+                return;
+            }
+        };
         let wgpu_view_desc = wgpu::TextureViewDescriptor {
             label: (!desc.label.is_empty()).then_some(desc.label.as_str()),
             format: desc.format.and_then(wire_texture_format_to_wgpu),
@@ -3885,8 +4297,7 @@ impl WebGpuRuntime {
                         device_id,
                         texture_id,
                         view,
-                        format: effective_format,
-                        sample_count: tex_desc.sample_count,
+                        meta,
                     }),
                 );
             }
@@ -5395,7 +5806,7 @@ impl WebGpuRuntime {
             Some(TextureRecord::Invalid { reason, .. }) => {
                 Err(mk_err(format!("{op_name}: GPUTexture is invalid ({reason})")))
             }
-            Some(TextureRecord::Destroyed { device_id: t_dev }) => {
+            Some(TextureRecord::Destroyed { device_id: t_dev, .. }) => {
                 if *t_dev != device_id {
                     return Err(mk_err(format!("{op_name}: GPUTexture belongs to another GPUDevice")));
                 }
@@ -5426,7 +5837,7 @@ impl WebGpuRuntime {
         view_id: TextureViewId,
         op_name: &str,
         check_submit_state: bool,
-    ) -> Result<&'a ValidTextureView, GpuErrorPayload> {
+    ) -> Result<(TextureId, &'a TextureViewMeta), GpuErrorPayload> {
         let mk_err = |msg: String| GpuErrorPayload {
             kind: GpuErrorKind::Validation,
             message: msg,
@@ -5434,6 +5845,23 @@ impl WebGpuRuntime {
         match client.texture_views.get(&view_id) {
             Some(TextureViewRecord::Invalid { reason, .. }) => {
                 Err(mk_err(format!("{op_name}: GPUTextureView is invalid ({reason})")))
+            }
+            Some(TextureViewRecord::DestroyedTexture {
+                device_id: v_dev,
+                texture_id,
+                meta,
+            }) => {
+                if *v_dev != device_id {
+                    return Err(mk_err(format!(
+                        "{op_name}: GPUTextureView belongs to another GPUDevice"
+                    )));
+                }
+                if check_submit_state {
+                    return Err(mk_err(format!(
+                        "{op_name}: GPUTextureView references a destroyed GPUTexture"
+                    )));
+                }
+                Ok((*texture_id, meta))
             }
             Some(TextureViewRecord::Valid(vv)) => {
                 if vv.device_id != device_id {
@@ -5449,7 +5877,7 @@ impl WebGpuRuntime {
                     op_name,
                     check_submit_state,
                 )?;
-                Ok(vv)
+                Ok((vv.texture_id, &vv.meta))
             }
             None => Err(mk_err(format!("{op_name}: unknown GPUTextureView handle"))),
         }
@@ -5759,38 +6187,308 @@ impl WebGpuRuntime {
                             "RenderPass must have at least one color or depthStencil attachment".to_owned(),
                         ));
                     }
+                    let (dev_limits, dev_features) = client
+                        .devices
+                        .get(&device_id)
+                        .map(|d| {
+                            (
+                                d.limits,
+                                d.device.as_ref().map(|dev| dev.features()).unwrap_or_default(),
+                            )
+                        })
+                        .unwrap_or((WebGpuLimits::default(), wgpu::Features::empty()));
+                    if color_attachments.len() > dev_limits.max_color_attachments as usize {
+                        return Err(mk_val(format!(
+                            "RenderPass colorAttachments count {} exceeds maxColorAttachments {}",
+                            color_attachments.len(),
+                            dev_limits.max_color_attachments
+                        )));
+                    }
+
+                    let mut common_size: Option<(u32, u32)> = None;
+                    let mut common_sample_count: Option<u32> = None;
+                    let mut check_dims_and_samples =
+                        |width: u32, height: u32, samples: u32| -> Result<(), GpuErrorPayload> {
+                            if let Some((cw, ch)) = common_size {
+                                if (cw, ch) != (width, height) {
+                                    return Err(mk_val(format!(
+                                        "RenderPass attachment dimensions {width}x{height} do not match {cw}x{ch}"
+                                    )));
+                                }
+                            } else {
+                                common_size = Some((width, height));
+                            }
+                            if let Some(cs) = common_sample_count {
+                                if cs != samples {
+                                    return Err(mk_val(format!(
+                                        "RenderPass attachment sampleCount {samples} does not match {cs}"
+                                    )));
+                                }
+                            } else {
+                                common_sample_count = Some(samples);
+                            }
+                            Ok(())
+                        };
+
+                    // Track (texture_id, mip_level, layer_or_depth_slice) for overlap detection.
+                    let mut used_subresources: Vec<(TextureId, u32, u32)> = Vec::new();
+                    let mut color_bytes_per_sample: u32 = 0;
+
                     for att in color_attachments.iter().flatten() {
-                        let vv = Self::require_texture_view_for_render_pass(
+                        let (tex_id, vv) = Self::require_texture_view_for_render_pass(
                             client,
                             device_id,
                             att.view,
                             "RenderPass colorAttachment.view",
                             check_submit_state,
                         )?;
+                        if (vv.usage & texture_usage::RENDER_ATTACHMENT) == 0 {
+                            return Err(mk_val(
+                                "RenderPass colorAttachment.view missing RENDER_ATTACHMENT usage".to_owned(),
+                            ));
+                        }
+                        if vv.mip_level_count != 1 || vv.aspect != TextureAspect::All {
+                            return Err(mk_val(
+                                "RenderPass colorAttachment.view must have mipLevelCount == 1 and aspect == 'all'"
+                                    .to_owned(),
+                            ));
+                        }
+                        let wgpu_fmt = wire_texture_format_to_wgpu(vv.format)
+                            .ok_or_else(|| mk_val(format!("Unsupported color attachment format {:?}", vv.format)))?;
+                        if wgpu_fmt.is_depth_stencil_format()
+                            || !wgpu_fmt
+                                .guaranteed_format_features(dev_features)
+                                .allowed_usages
+                                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                        {
+                            return Err(mk_val(format!(
+                                "RenderPass colorAttachment.view format {:?} is not color-renderable",
+                                vv.format
+                            )));
+                        }
+                        if (vv.usage & texture_usage::TRANSIENT_ATTACHMENT) != 0
+                            && (att.load_op != LoadOp::Clear || att.store_op != StoreOp::Discard)
+                        {
+                            return Err(mk_val(
+                                "RenderPass TRANSIENT_ATTACHMENT color attachment requires loadOp='clear' and storeOp='discard'"
+                                    .to_owned(),
+                            ));
+                        }
+
+                        let slice_or_layer = if vv.tex_dimension == TextureDimension::D3 {
+                            if vv.dimension != TextureViewDimension::D3 {
+                                return Err(mk_val(
+                                    "RenderPass 3D colorAttachment.view must have dimension '3d'".to_owned(),
+                                ));
+                            }
+                            let Some(ds) = att.depth_slice else {
+                                return Err(mk_val(
+                                    "RenderPass 3D colorAttachment requires depthSlice to be defined".to_owned(),
+                                ));
+                            };
+                            if ds >= vv.mip_depth_or_layers {
+                                return Err(mk_val(format!(
+                                    "RenderPass colorAttachment.depthSlice ({ds}) >= mip depth ({})",
+                                    vv.mip_depth_or_layers
+                                )));
+                            }
+                            ds
+                        } else {
+                            if att.depth_slice.is_some() {
+                                return Err(mk_val(
+                                    "RenderPass non-3D colorAttachment must not set depthSlice".to_owned(),
+                                ));
+                            }
+                            if !matches!(vv.dimension, TextureViewDimension::D2 | TextureViewDimension::D2Array)
+                                || vv.array_layer_count != 1
+                            {
+                                return Err(mk_val(
+                                    "RenderPass colorAttachment.view must be 2d or 2d-array with arrayLayerCount == 1"
+                                        .to_owned(),
+                                ));
+                            }
+                            vv.base_array_layer
+                        };
+
+                        let key = (tex_id, vv.base_mip_level, slice_or_layer);
+                        if used_subresources.contains(&key) {
+                            return Err(mk_val(
+                                "RenderPass colorAttachments reference overlapping subresources".to_owned(),
+                            ));
+                        }
+                        used_subresources.push(key);
+
+                        check_dims_and_samples(vv.mip_width, vv.mip_height, vv.sample_count)?;
+
+                        if let (Some(cost), Some(align)) =
+                            (wgpu_fmt.target_pixel_byte_cost(), wgpu_fmt.target_component_alignment())
+                        {
+                            let aligned = color_bytes_per_sample.next_multiple_of(align);
+                            color_bytes_per_sample = aligned.saturating_add(cost);
+                        }
+
                         if let Some(res_id) = att.resolve_target {
-                            let rv = Self::require_texture_view_for_render_pass(
+                            let (r_tex_id, rv) = Self::require_texture_view_for_render_pass(
                                 client,
                                 device_id,
                                 res_id,
                                 "RenderPass colorAttachment.resolveTarget",
                                 check_submit_state,
                             )?;
-                            if vv.sample_count <= 1 || rv.sample_count != 1 || vv.format != rv.format {
+                            if (rv.usage & texture_usage::RENDER_ATTACHMENT) == 0 {
                                 return Err(mk_val(
-                                    "RenderPass resolveTarget requires multisampled source and single-sampled matching format"
+                                    "RenderPass resolveTarget missing RENDER_ATTACHMENT usage".to_owned(),
+                                ));
+                            }
+                            if vv.sample_count <= 1
+                                || rv.sample_count != 1
+                                || vv.format != rv.format
+                                || (vv.mip_width, vv.mip_height) != (rv.mip_width, rv.mip_height)
+                                || !matches!(rv.dimension, TextureViewDimension::D2 | TextureViewDimension::D2Array)
+                                || rv.mip_level_count != 1
+                                || rv.array_layer_count != 1
+                                || rv.aspect != TextureAspect::All
+                            {
+                                return Err(mk_val(
+                                    "RenderPass resolveTarget requires multisampled source, single-sampled 2D target, matching format and size"
                                         .to_owned(),
                                 ));
                             }
+                            if !wgpu_fmt
+                                .guaranteed_format_features(dev_features)
+                                .flags
+                                .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+                            {
+                                return Err(mk_val(format!(
+                                    "RenderPass resolveTarget format {:?} does not support multisample resolve",
+                                    rv.format
+                                )));
+                            }
+                            let r_key = (r_tex_id, rv.base_mip_level, rv.base_array_layer);
+                            if used_subresources.contains(&r_key) {
+                                return Err(mk_val(
+                                    "RenderPass resolveTarget overlaps another attachment subresource".to_owned(),
+                                ));
+                            }
+                            used_subresources.push(r_key);
                         }
                     }
+
+                    if color_bytes_per_sample > dev_limits.max_color_attachment_bytes_per_sample {
+                        return Err(mk_val(format!(
+                            "RenderPass color attachments use {color_bytes_per_sample} bytes/sample > maxColorAttachmentBytesPerSample {}",
+                            dev_limits.max_color_attachment_bytes_per_sample
+                        )));
+                    }
+
                     if let Some(ds) = depth_stencil_attachment {
-                        let _ = Self::require_texture_view_for_render_pass(
+                        let (_, ds_meta) = Self::require_texture_view_for_render_pass(
                             client,
                             device_id,
                             ds.view,
                             "RenderPass depthStencilAttachment.view",
                             check_submit_state,
                         )?;
+                        if (ds_meta.usage & texture_usage::RENDER_ATTACHMENT) == 0 {
+                            return Err(mk_val(
+                                "RenderPass depthStencilAttachment.view missing RENDER_ATTACHMENT usage".to_owned(),
+                            ));
+                        }
+                        if !matches!(
+                            ds_meta.dimension,
+                            TextureViewDimension::D2 | TextureViewDimension::D2Array
+                        ) || ds_meta.mip_level_count != 1
+                            || ds_meta.array_layer_count != 1
+                            || ds_meta.aspect != TextureAspect::All
+                        {
+                            return Err(mk_val(
+                                "RenderPass depthStencilAttachment.view must be 2d or 2d-array with 1 mip, 1 layer, aspect 'all'"
+                                    .to_owned(),
+                            ));
+                        }
+                        let wgpu_ds_fmt = wire_texture_format_to_wgpu(ds_meta.format)
+                            .ok_or_else(|| mk_val(format!("Unsupported depthStencil format {:?}", ds_meta.format)))?;
+                        if !wgpu_ds_fmt.is_depth_stencil_format() {
+                            return Err(mk_val(format!(
+                                "RenderPass depthStencilAttachment.view format {:?} is not a depth/stencil format",
+                                ds_meta.format
+                            )));
+                        }
+                        check_dims_and_samples(ds_meta.mip_width, ds_meta.mip_height, ds_meta.sample_count)?;
+
+                        let has_depth = wgpu_ds_fmt.has_depth_aspect();
+                        let has_stencil = wgpu_ds_fmt.has_stencil_aspect();
+                        let is_transient = (ds_meta.usage & texture_usage::TRANSIENT_ATTACHMENT) != 0;
+
+                        if has_depth {
+                            if ds.depth_read_only {
+                                if ds.depth_load_op.is_some() || ds.depth_store_op.is_some() {
+                                    return Err(mk_val(
+                                        "RenderPass depthReadOnly=true requires depthLoadOp and depthStoreOp omitted"
+                                            .to_owned(),
+                                    ));
+                                }
+                            } else {
+                                if ds.depth_load_op.is_none() || ds.depth_store_op.is_none() {
+                                    return Err(mk_val(
+                                        "RenderPass depthStencilAttachment with depth aspect requires depthLoadOp and depthStoreOp"
+                                            .to_owned(),
+                                    ));
+                                }
+                                if ds.depth_load_op == Some(LoadOp::Clear)
+                                    && !ds.depth_clear_value.is_some_and(|v| (0.0..=1.0).contains(&v))
+                                {
+                                    return Err(mk_val(
+                                        "RenderPass depthClearValue must be in [0.0, 1.0] when depthLoadOp is 'clear'"
+                                            .to_owned(),
+                                    ));
+                                }
+                            }
+                            if is_transient
+                                && (ds.depth_load_op != Some(LoadOp::Clear)
+                                    || ds.depth_store_op != Some(StoreOp::Discard))
+                            {
+                                return Err(mk_val(
+                                    "RenderPass TRANSIENT_ATTACHMENT depth requires depthLoadOp='clear' and depthStoreOp='discard'"
+                                        .to_owned(),
+                                ));
+                            }
+                        } else if ds.depth_load_op.is_some() || ds.depth_store_op.is_some() {
+                            return Err(mk_val(
+                                "RenderPass stencil-only depthStencilAttachment must omit depthLoadOp and depthStoreOp"
+                                    .to_owned(),
+                            ));
+                        }
+
+                        if has_stencil {
+                            if ds.stencil_read_only {
+                                if ds.stencil_load_op.is_some() || ds.stencil_store_op.is_some() {
+                                    return Err(mk_val(
+                                        "RenderPass stencilReadOnly=true requires stencilLoadOp and stencilStoreOp omitted"
+                                            .to_owned(),
+                                    ));
+                                }
+                            } else if ds.stencil_load_op.is_none() || ds.stencil_store_op.is_none() {
+                                return Err(mk_val(
+                                    "RenderPass depthStencilAttachment with stencil aspect requires stencilLoadOp and stencilStoreOp"
+                                        .to_owned(),
+                                ));
+                            }
+                            if is_transient
+                                && (ds.stencil_load_op != Some(LoadOp::Clear)
+                                    || ds.stencil_store_op != Some(StoreOp::Discard))
+                            {
+                                return Err(mk_val(
+                                    "RenderPass TRANSIENT_ATTACHMENT stencil requires stencilLoadOp='clear' and stencilStoreOp='discard'"
+                                        .to_owned(),
+                                ));
+                            }
+                        } else if ds.stencil_load_op.is_some() || ds.stencil_store_op.is_some() {
+                            return Err(mk_val(
+                                "RenderPass depth-only depthStencilAttachment must omit stencilLoadOp and stencilStoreOp"
+                                    .to_owned(),
+                            ));
+                        }
                     }
                     if let Some(qs_id) = occlusion_query_set {
                         match client.query_sets.get(qs_id) {
@@ -5812,8 +6510,28 @@ impl WebGpuRuntime {
                             Some(QuerySetRecord::Valid {
                                 device_id: q_dev,
                                 kind: QuerySetKind::Timestamp,
+                                count,
                                 ..
-                            }) if *q_dev == device_id => {}
+                            }) if *q_dev == device_id => {
+                                if tw.beginning_of_pass_write_index.is_none() && tw.end_of_pass_write_index.is_none() {
+                                    return Err(mk_val(
+                                        "RenderPass timestampWrites must specify at least one write index".to_owned(),
+                                    ));
+                                }
+                                if tw.beginning_of_pass_write_index.is_some_and(|i| i >= *count)
+                                    || tw.end_of_pass_write_index.is_some_and(|i| i >= *count)
+                                {
+                                    return Err(mk_val("RenderPass timestampWrites index out of bounds".to_owned()));
+                                }
+                                if let (Some(a), Some(b)) =
+                                    (tw.beginning_of_pass_write_index, tw.end_of_pass_write_index)
+                                    && a == b
+                                {
+                                    return Err(mk_val(
+                                        "RenderPass timestampWrites beginning and end indices must differ".to_owned(),
+                                    ));
+                                }
+                            }
                             Some(QuerySetRecord::Destroyed) if !check_submit_state => {}
                             _ => {
                                 return Err(mk_val(

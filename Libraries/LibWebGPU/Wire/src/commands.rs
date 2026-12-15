@@ -1380,6 +1380,9 @@ pub fn encode_bind_group_layout_entries(entries: &[BindGroupLayoutEntryDesc]) ->
                 w.write_str(format);
                 w.write_u8(*view_dimension);
             }
+            BindingLayoutKindDesc::ExternalTexture => {
+                w.write_u8(4);
+            }
         }
     }
     w.into_bytes()
@@ -1412,6 +1415,7 @@ pub fn decode_bind_group_layout_entries(bytes: &[u8]) -> Result<Vec<BindGroupLay
                 format: r.read_string(128)?,
                 view_dimension: r.read_u8()?,
             },
+            4 => BindingLayoutKindDesc::ExternalTexture,
             _ => return Err("unknown binding layout kind tag"),
         };
         out.push(BindGroupLayoutEntryDesc {
@@ -1450,6 +1454,9 @@ pub fn encode_bind_group_entries(entries: &[BindGroupEntryDesc]) -> Vec<u8> {
                 w.write_u8(2);
                 w.write_u64(id.0);
             }
+            BindGroupResourceDesc::ExternalTexture => {
+                w.write_u8(3);
+            }
         }
     }
     w.into_bytes()
@@ -1472,6 +1479,7 @@ pub fn decode_bind_group_entries(bytes: &[u8]) -> Result<Vec<BindGroupEntryDesc>
             },
             1 => BindGroupResourceDesc::Sampler(SamplerId(r.read_u64()?)),
             2 => BindGroupResourceDesc::TextureView(TextureViewId(r.read_u64()?)),
+            3 => BindGroupResourceDesc::ExternalTexture,
             _ => return Err("unknown bind group resource tag"),
         };
         out.push(BindGroupEntryDesc { binding, resource });

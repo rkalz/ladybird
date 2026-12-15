@@ -98,7 +98,6 @@ pub(crate) struct GPUExternalTextureBindingLayout;
 pub(crate) struct GPUBindGroupLayoutEntry {
     pub(crate) binding: u32,
     pub(crate) buffer: Option<GPUBufferBindingLayout>,
-    #[expect(dead_code, reason = "WebIDL dictionary member")]
     pub(crate) external_texture: Option<GPUExternalTextureBindingLayout>,
     pub(crate) sampler: Option<GPUSamplerBindingLayout>,
     pub(crate) storage_texture: Option<GPUStorageTextureBindingLayout>,
@@ -134,10 +133,11 @@ pub(crate) fn convert_layout_entries(
         let present_count = usize::from(entry.buffer.is_some())
             + usize::from(entry.sampler.is_some())
             + usize::from(entry.texture.is_some())
-            + usize::from(entry.storage_texture.is_some());
+            + usize::from(entry.storage_texture.is_some())
+            + usize::from(entry.external_texture.is_some());
         if present_count != 1 {
             return Err(format!(
-                "GPUBindGroupLayoutEntry (binding={}) must specify exactly one of buffer, sampler, texture, or storageTexture (got {present_count})",
+                "GPUBindGroupLayoutEntry (binding={}) must specify exactly one of buffer, sampler, texture, storageTexture, or externalTexture (got {present_count})",
                 entry.binding
             ));
         }
@@ -182,6 +182,8 @@ pub(crate) fn convert_layout_entries(
                 format: texture_format_name(st.format).to_owned(),
                 view_dimension: view_dim_code(st.view_dimension),
             }
+        } else if entry.external_texture.is_some() {
+            BindingLayoutKindDesc::ExternalTexture
         } else {
             unreachable!()
         };

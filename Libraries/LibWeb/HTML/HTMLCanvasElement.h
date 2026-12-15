@@ -68,6 +68,7 @@ public:
     WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStream>> capture_stream(Optional<double> frame_request_rate);
 
     void prepare_for_compositing();
+    bool has_webgpu_context() const;
     bool has_unpresented_content() const { return m_canvas_content_dirty; }
     void notify_compositor_backing_storage_lost();
     void set_canvas_content_dirty();

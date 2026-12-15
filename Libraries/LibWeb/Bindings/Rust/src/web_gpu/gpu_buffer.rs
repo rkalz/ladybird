@@ -17,11 +17,30 @@ use libwebgpu_wire::{BufferId, MapAsyncStatus, buffer_usage, map_mode};
 
 use crate::bindings::conversions::{UsvString, with_bytes_of_buffer};
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
 use crate::web_gpu::{LabelSlot, settle_in_webgpu_realm, webgpu_detach_key};
+
+#[derive(Clone, Trace)]
+struct DeferredMapRejection {
+    buffer: Ref<GPUBuffer>,
+    #[gc(untraced)]
+    generation: u64,
+    #[gc(untraced)]
+    status: MapAsyncStatus,
+    #[gc(untraced)]
+    message: &'static str,
+}
+
+fn finish_deferred_map_rejection(vm: &Vm, payload: DeferredMapRejection) {
+    let realm = payload.buffer.device.realm();
+    settle_in_webgpu_realm(realm, |_| {
+        GPUBuffer::complete_pending_map(&payload.buffer, vm, payload.generation, payload.status, payload.message);
+    });
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GPUBufferMapState {
@@ -200,8 +219,13 @@ impl GPUBuffer {
         let vm = cx.vm();
         let promise = StoredPromise::create(vm, cx.realm());
 
-        // 1. If [[mapping]] / [[pending_map]] is not null, reject immediately with OperationError without mutating state.
+        // 1. If [[mapping]] / [[pending_map]] is not null, record a validation error AND reject early with
+        //    OperationError without mutating state.
         if !matches!(&*this.state.borrow(), ClientBufferState::Unmapped) {
+            this.device.record_client_validation_error(
+                vm,
+                "GPUBuffer.mapAsync() called while buffer is mapped or has a mapAsync() pending",
+            );
             promise.reject_with_exception(
                 vm,
                 Exception::Dom(
@@ -212,26 +236,52 @@ impl GPUBuffer {
             return Ok(promise.load(cx));
         }
 
-        let map_size = match opt_size {
-            Some(s) => s,
-            None => {
-                let Some(rem) = this.size.checked_sub(offset) else {
-                    this.device
-                        .record_client_validation_error(vm, "GPUBuffer.mapAsync() offset exceeds buffer size");
-                    promise.reject_with_exception(
-                        vm,
-                        Exception::Dom(
-                            "OperationError",
-                            Utf16String::from_ascii(b"GPUBuffer.mapAsync() offset exceeds buffer size"),
-                        ),
-                    );
-                    return Ok(promise.load(cx));
-                };
-                rem
-            }
+        let schedule_deferred_rejection = |status: MapAsyncStatus, message: &'static str| {
+            let generation = this.map_generation.get().wrapping_add(1);
+            this.map_generation.set(generation);
+            *this.state.borrow_mut(vm) = ClientBufferState::Pending {
+                promise,
+                map_generation: generation,
+                mode,
+                offset,
+                size: 0,
+            };
+            this.device.register_active_mapped_buffer(vm, *this);
+            queue_a_global_task(
+                vm,
+                cx.realm().global_object(),
+                TaskSource::DOMManipulation,
+                DeferredMapRejection {
+                    buffer: *this,
+                    generation,
+                    status,
+                    message,
+                },
+                finish_deferred_map_rejection,
+            );
         };
 
-        // Validate mode, alignment, range, invalid/destroyed state, and usage flags per W3C WebGPU §6.2.1.
+        // 2. If device is already lost/destroyed, reject deferred with AbortError and NO validation error.
+        let Some(client) = this.device.live_client() else {
+            schedule_deferred_rejection(MapAsyncStatus::DeviceLost, "GPUDevice is lost");
+            return Ok(promise.load(cx));
+        };
+
+        let Some(map_size) = (match opt_size {
+            Some(s) => Some(s),
+            None => this.size.checked_sub(offset),
+        }) else {
+            this.device
+                .record_client_validation_error(vm, "GPUBuffer.mapAsync() offset exceeds buffer size");
+            schedule_deferred_rejection(
+                MapAsyncStatus::ValidationError,
+                "GPUBuffer.mapAsync() offset exceeds buffer size",
+            );
+            return Ok(promise.load(cx));
+        };
+
+        // 3. Device-timeline validation failures (invalid, destroyed, usage, alignment, bounds) record a validation
+        //    error and reject deferred with OperationError.
         let valid_mode = mode == map_mode::READ || mode == map_mode::WRITE;
         let required_usage = if mode == map_mode::READ {
             buffer_usage::MAP_READ
@@ -243,24 +293,18 @@ impl GPUBuffer {
         if this.invalid {
             this.device
                 .record_client_validation_error(vm, "GPUBuffer.mapAsync() called on an invalid GPUBuffer");
-            promise.reject_with_exception(
-                vm,
-                Exception::Dom(
-                    "OperationError",
-                    Utf16String::from_ascii(b"GPUBuffer.mapAsync() called on an invalid GPUBuffer"),
-                ),
+            schedule_deferred_rejection(
+                MapAsyncStatus::ValidationError,
+                "GPUBuffer.mapAsync() called on an invalid GPUBuffer",
             );
             return Ok(promise.load(cx));
         }
         if this.destroyed.get() {
             this.device
                 .record_client_validation_error(vm, "GPUBuffer.mapAsync() called on a destroyed GPUBuffer");
-            promise.reject_with_exception(
-                vm,
-                Exception::Dom(
-                    "OperationError",
-                    Utf16String::from_ascii(b"GPUBuffer.mapAsync() called on a destroyed GPUBuffer"),
-                ),
+            schedule_deferred_rejection(
+                MapAsyncStatus::ValidationError,
+                "GPUBuffer.mapAsync() called on a destroyed GPUBuffer",
             );
             return Ok(promise.load(cx));
         }
@@ -272,23 +316,12 @@ impl GPUBuffer {
         {
             this.device
                 .record_client_validation_error(vm, "GPUBuffer.mapAsync() failed usage, alignment, or bounds check");
-            promise.reject_with_exception(
-                vm,
-                Exception::Dom(
-                    "OperationError",
-                    Utf16String::from_ascii(b"GPUBuffer.mapAsync() validation failed"),
-                ),
+            schedule_deferred_rejection(
+                MapAsyncStatus::ValidationError,
+                "GPUBuffer.mapAsync() validation failed",
             );
             return Ok(promise.load(cx));
         }
-
-        let Some(client) = this.device.live_client() else {
-            promise.reject_with_exception(
-                vm,
-                Exception::Dom("OperationError", Utf16String::from_ascii(b"GPUDevice is lost")),
-            );
-            return Ok(promise.load(cx));
-        };
 
         let generation = this.map_generation.get().wrapping_add(1);
         this.map_generation.set(generation);
@@ -364,7 +397,7 @@ impl GPUBuffer {
                 };
                 promise.resolve(vm, ());
             }
-            MapAsyncStatus::Aborted => {
+            MapAsyncStatus::Aborted | MapAsyncStatus::DeviceLost => {
                 *this.state.borrow_mut(vm) = ClientBufferState::Unmapped;
                 this.device.unregister_active_mapped_buffer(vm, *this);
                 promise.reject_with_exception(
@@ -379,7 +412,7 @@ impl GPUBuffer {
                     ),
                 );
             }
-            MapAsyncStatus::ValidationError | MapAsyncStatus::DeviceLost => {
+            MapAsyncStatus::ValidationError => {
                 *this.state.borrow_mut(vm) = ClientBufferState::Unmapped;
                 this.device.unregister_active_mapped_buffer(vm, *this);
                 promise.reject_with_exception(
@@ -424,10 +457,10 @@ impl GPUBuffer {
             let map_end = map_offset.saturating_add(*map_size);
             let range_size = match opt_size {
                 Some(s) => s,
-                None => map_end.checked_sub(offset).ok_or_else(|| {
+                None => self.size.checked_sub(offset).ok_or_else(|| {
                     Exception::Dom(
                         "OperationError",
-                        Utf16String::from_ascii(b"GPUBuffer.getMappedRange() offset exceeds mapped range"),
+                        Utf16String::from_ascii(b"GPUBuffer.getMappedRange() offset exceeds buffer size"),
                     )
                 })?,
             };

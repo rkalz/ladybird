@@ -32,6 +32,7 @@ pub(crate) enum GPUPipelineLayoutOrAutoLayoutMode {
 pub(crate) struct GPUPipelineLayoutDescriptor<'a> {
     pub(crate) parent: GPUObjectDescriptorBase,
     pub(crate) bind_group_layouts: MarkedVec<'a, Option<Ref<GPUBindGroupLayout>>>,
+    pub(crate) immediate_size: u32,
 }
 
 #[derive(Trace)]

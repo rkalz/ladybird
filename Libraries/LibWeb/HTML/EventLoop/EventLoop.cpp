@@ -1174,6 +1174,11 @@ void EventLoop::update_the_rendering()
     for (auto& document : docs)
         document->run_the_video_frame_request_callbacks(relative_frame_timestamp_for(*document));
 
+    // Present/expire any WebGPU canvas textures acquired prior to this rendering update
+    // so requestAnimationFrame callbacks observe a fresh frame texture.
+    for (auto& document : docs)
+        document->page().prepare_webgpu_canvas_contexts_for_compositing();
+
     // 14. For each doc of docs, run the animation frame callbacks for doc, passing in the relative high resolution time given frameTimestamp and doc's relevant global object as the timestamp.
     for (auto& document : docs) {
         auto now = relative_frame_timestamp_for(*document);
@@ -1222,6 +1227,9 @@ void EventLoop::update_the_rendering()
                     flies = document.let_layout_fly(blocker);
                 }
                 if (flies) {
+                    for (auto& doc : docs)
+                        doc->page().prepare_webgpu_canvas_contexts_for_compositing();
+
                     // The rendering task ends here: a rendering opportunity meanwhile queues the next one, which keeps
                     // its place in the queue until this update has finished.
                     m_running_rendering_task = false;

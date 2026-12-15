@@ -2318,6 +2318,14 @@ void Page::prepare_canvas_contexts_for_compositing()
         offscreen_canvas->commit_to_placeholder();
 }
 
+void Page::prepare_webgpu_canvas_contexts_for_compositing()
+{
+    for_each_canvas_element([](auto& canvas_element) {
+        if (canvas_element.has_webgpu_context())
+            canvas_element.prepare_for_compositing();
+    });
+}
+
 void Page::restore_lost_webgl_contexts()
 {
     web_webgl_restore_contexts_of_this_thread();

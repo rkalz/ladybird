@@ -521,15 +521,15 @@ impl GPUCanvasContext {
     pub(crate) fn set_size(&self, new_size: IntSize) {
         let vm = libjs_rust::api::Vm::of_this_thread();
         let mut st = self.state.borrow_mut(vm);
-        if st.size == new_size {
-            return;
-        }
-        st.size = new_size;
         if let Some(tex) = st.current_texture.take() {
             tex.expire_canvas_texture();
         }
         st.current_slot = None;
         st.presented_slot = None;
+        if st.size == new_size {
+            return;
+        }
+        st.size = new_size;
 
         let Some(ref cfg) = st.config else {
             return;
