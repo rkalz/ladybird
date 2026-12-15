@@ -439,9 +439,9 @@ fn set_typed_array_from_typed_array(
         //     iii. Set sourceByteIndex to sourceByteIndex + 1.
         //     iv. Set targetByteIndex to targetByteIndex + 1.
         // OPTIMIZATION: If neither buffer is shared, a single bulk copy realizes the byte-granular Unordered events
-        //               above. A shared buffer instead uses per-byte relaxed-atomic accesses so the copy never races
-        //               another agent with a non-atomic memcpy. (Step 17 above cloned sourceBuffer if it aliased
-        //               targetBuffer — so the two never overlap here.)
+        //               above. If either buffer is shared, a single relaxed-atomic bulk copy realizes the same
+        //               Unordered byte events without per-byte handle-table locking. (Step 17 above cloned
+        //               sourceBuffer if it aliased targetBuffer — so the two never overlap here.)
         if !source_buffer.is_shared_array_buffer() && !target_buffer.is_shared_array_buffer() {
             source_buffer.copy_data_to(
                 &target_buffer,
@@ -450,21 +450,12 @@ fn set_typed_array_from_typed_array(
                 limit - target_byte_index,
             );
         } else {
-            while target_byte_index < limit {
-                let value =
-                    source_buffer.get_value(vm, source_byte_index, ElementType::Uint8, true, Order::Unordered, true);
-                target_buffer.set_value(
-                    vm,
-                    target_byte_index,
-                    ElementType::Uint8,
-                    value,
-                    true,
-                    Order::Unordered,
-                    true,
-                );
-                source_byte_index += 1;
-                target_byte_index += 1;
-            }
+            source_buffer.copy_data_to_relaxed(
+                &target_buffer,
+                source_byte_index,
+                target_byte_index,
+                limit - target_byte_index,
+            );
         }
     }
     // 22. Else,
@@ -2078,19 +2069,27 @@ impl TypedArrayPrototype {
                 // viii. Let limit be targetByteIndex + (count × elementSize).
                 let limit = target_byte_index + count * element_size;
 
-                // OPTIMIZATION: If the buffers are not detached and not shared, we can do a single bulk copy.
+                // OPTIMIZATION: If the buffers are not detached and do not share storage, we can do a single bulk
+                //               copy (using relaxed atomics when either buffer is shared).
                 if !target_buffer.is_detached()
-                    && !target_buffer.is_shared_array_buffer()
                     && !source_buffer.is_detached()
-                    && !source_buffer.is_shared_array_buffer()
                     && !target_buffer.shares_storage_with(&source_buffer)
                 {
-                    source_buffer.copy_data_to(
-                        &target_buffer,
-                        source_byte_index as usize,
-                        target_byte_index as usize,
-                        (limit - target_byte_index) as usize,
-                    );
+                    if !target_buffer.is_shared_array_buffer() && !source_buffer.is_shared_array_buffer() {
+                        source_buffer.copy_data_to(
+                            &target_buffer,
+                            source_byte_index as usize,
+                            target_byte_index as usize,
+                            (limit - target_byte_index) as usize,
+                        );
+                    } else {
+                        source_buffer.copy_data_to_relaxed(
+                            &target_buffer,
+                            source_byte_index as usize,
+                            target_byte_index as usize,
+                            (limit - target_byte_index) as usize,
+                        );
+                    }
                 } else {
                     // ix. Repeat, while targetByteIndex < limit,
                     while target_byte_index < limit {

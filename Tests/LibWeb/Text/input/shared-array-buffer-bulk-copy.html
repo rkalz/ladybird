@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<script src="include.js"></script>
+<script>
+    test(() => {
+        function eq(a, b) {
+            if (a.length !== b.length) return false;
+            for (let i = 0; i < a.length; i++) {
+                if (a[i] !== b[i]) return false;
+            }
+            return true;
+        }
+
+        // 1. SAB Uint8Array -> plain Uint8Array via set() (unaligned byteOffset=3, length=1001)
+        {
+            const sab = new SharedArrayBuffer(1024);
+            const srcFull = new Uint8Array(sab);
+            for (let i = 0; i < srcFull.length; i++) srcFull[i] = (i * 7 + 13) & 0xff;
+            const src = new Uint8Array(sab, 3, 1001);
+            const dst = new Uint8Array(1010);
+            dst.set(src, 4);
+
+            const ref = new Uint8Array(1010);
+            for (let i = 0; i < src.length; i++) ref[4 + i] = src[i];
+            println("sab_to_plain_set: " + eq(dst, ref));
+        }
+
+        // 2. Plain -> SAB via set() at target offset 5
+        {
+            const src = new Uint8Array(1001);
+            for (let i = 0; i < src.length; i++) src[i] = (i * 11 + 3) & 0xff;
+            const sab = new SharedArrayBuffer(1024);
+            const dst = new Uint8Array(sab);
+            dst.set(src, 5);
+
+            const ref = new Uint8Array(1024);
+            for (let i = 0; i < src.length; i++) ref[5 + i] = src[i];
+            println("plain_to_sab_set: " + eq(dst, ref));
+        }
+
+        // 3. SAB -> different SAB
+        {
+            const sab1 = new SharedArrayBuffer(1024);
+            const sab2 = new SharedArrayBuffer(1024);
+            const u1 = new Uint8Array(sab1);
+            for (let i = 0; i < u1.length; i++) u1[i] = (i * 5 + 1) & 0xff;
+            const src = new Uint8Array(sab1, 7, 997);
+            const dst = new Uint8Array(sab2);
+            dst.set(src, 11);
+
+            const ref = new Uint8Array(1024);
+            for (let i = 0; i < src.length; i++) ref[11 + i] = src[i];
+            println("sab_to_sab_set: " + eq(dst, ref));
+        }
+
+        // 4. Same SAB, overlapping
+        {
+            const sab = new SharedArrayBuffer(1024);
+            const u8 = new Uint8Array(sab);
+            for (let i = 0; i < u8.length; i++) u8[i] = (i * 3 + 9) & 0xff;
+            const ref = new Uint8Array(1024);
+            for (let i = 0; i < ref.length; i++) ref[i] = u8[i];
+            const copy = new Uint8Array(500);
+            for (let i = 0; i < 500; i++) copy[i] = ref[i];
+            for (let i = 0; i < 500; i++) ref[7 + i] = copy[i];
+
+            u8.set(u8.subarray(0, 500), 7);
+            println("same_sab_overlap_set: " + eq(u8, ref));
+        }
+
+        // 5. SAB Uint32Array -> Int32Array (same encoding)
+        {
+            const sab = new SharedArrayBuffer(1024);
+            const src = new Uint32Array(sab);
+            for (let i = 0; i < src.length; i++) src[i] = 0x80000000 + i * 17;
+            const dst = new Int32Array(src.length);
+            dst.set(src);
+
+            const ref = new Int32Array(src.length);
+            for (let i = 0; i < src.length; i++) ref[i] = src[i] | 0;
+            println("sab_u32_to_i32_set: " + eq(dst, ref));
+        }
+
+        // 6. slice(3, 1004) on SAB Uint8Array and slice() on SAB Float64Array
+        {
+            const sab = new SharedArrayBuffer(1024);
+            const u8 = new Uint8Array(sab);
+            for (let i = 0; i < u8.length; i++) u8[i] = (i * 13 + 7) & 0xff;
+            const sl = u8.slice(3, 1004);
+            const ref = new Uint8Array(1001);
+            for (let i = 0; i < 1001; i++) ref[i] = u8[3 + i];
+            println("sab_u8_slice: " + eq(sl, ref));
+
+            const sabF = new SharedArrayBuffer(64 * 8);
+            const f64 = new Float64Array(sabF);
+            for (let i = 0; i < f64.length; i++) f64[i] = i * 1.25 - 7.5;
+            const slF = f64.slice(5, 50);
+            const refF = new Float64Array(45);
+            for (let i = 0; i < 45; i++) refF[i] = f64[5 + i];
+            println("sab_f64_slice: " + eq(slF, refF));
+        }
+
+        // 7. Large 8 MiB SAB -> plain copy
+        {
+            const len = 8 * 1024 * 1024;
+            const sab = new SharedArrayBuffer(len);
+            const src = new Uint8Array(sab);
+            for (let i = 0; i < len; i += 4096) {
+                src[i] = (i >> 12) & 0xff;
+                src[i + 123] = 0xa5;
+                src[i + 4095] = 0x5a;
+            }
+            const dst = new Uint8Array(len);
+            dst.set(src);
+            let ok = dst.length === len;
+            for (let i = 0; i < len && ok; i += 4096) {
+                if (dst[i] !== ((i >> 12) & 0xff) || dst[i + 123] !== 0xa5 || dst[i + 4095] !== 0x5a) ok = false;
+            }
+            println("sab_8mib_set: " + ok);
+        }
+    });
+</script>

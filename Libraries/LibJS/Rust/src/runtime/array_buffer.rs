@@ -450,6 +450,50 @@ impl DataBlock {
         };
     }
 
+    pub fn copy_to_block_relaxed(
+        &self,
+        destination: &DataBlock,
+        source_offset: usize,
+        destination_offset: usize,
+        count: usize,
+    ) {
+        let (source_size, destination_size) = (self.size(), destination.size());
+        assert!(source_offset <= source_size);
+        assert!(count <= source_size - source_offset);
+        assert!(destination_offset <= destination_size);
+        assert!(count <= destination_size - destination_offset);
+        if count == 0 {
+            return;
+        }
+        let src = self.data_at_or_null(source_offset);
+        let dst = destination.data_at_or_null(destination_offset);
+        assert!(!src.is_null() && !dst.is_null());
+
+        // SAFETY: Both ranges are bounds-checked; the bytes are only touched atomically while shared; callers guarantee
+        //         the ranges do not overlap.
+        unsafe {
+            let mut i = 0;
+            if src.addr() % 8 == dst.addr() % 8 {
+                let head = ((8 - (src.addr() % 8)) % 8).min(count);
+                while i < head {
+                    let v = (*src.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed);
+                    (*dst.add(i).cast::<AtomicU8>()).store(v, Ordering::Relaxed);
+                    i += 1;
+                }
+                while i + 8 <= count {
+                    let v = (*src.add(i).cast::<AtomicU64>()).load(Ordering::Relaxed);
+                    (*dst.add(i).cast::<AtomicU64>()).store(v, Ordering::Relaxed);
+                    i += 8;
+                }
+            }
+            while i < count {
+                let v = (*src.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed);
+                (*dst.add(i).cast::<AtomicU8>()).store(v, Ordering::Relaxed);
+                i += 1;
+            }
+        }
+    }
+
     pub fn copy_to_byte_buffer(&self, offset: usize, count: usize) -> Vec<u8> {
         let size = self.size();
         assert!(offset <= size);
@@ -917,6 +961,18 @@ impl ArrayBuffer {
         let source_block = self.data_block.borrow();
         let destination_block = destination.data_block.borrow();
         source_block.copy_to_block(&destination_block, source_offset, destination_offset, count);
+    }
+
+    pub fn copy_data_to_relaxed(
+        &self,
+        destination: &ArrayBuffer,
+        source_offset: usize,
+        destination_offset: usize,
+        count: usize,
+    ) {
+        let source_block = self.data_block.borrow();
+        let destination_block = destination.data_block.borrow();
+        source_block.copy_to_block_relaxed(&destination_block, source_offset, destination_offset, count);
     }
 
     /// GetValueFromBuffer of `count` elements of `source_type` from `source_offset` of this buffer, each followed by
