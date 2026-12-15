@@ -15,7 +15,7 @@ const ENDPOINTS: [(&str, &str); 2] = [
 
 const FFI_SOURCES: [&str; 2] = ["src/ffi.rs", "src/connection.rs"];
 
-fn generate_ffi_header(manifest_dir: &Path, out_dir: &Path) {
+pub fn generate_ffi_header(manifest_dir: &Path, out_dir: &Path) {
     let mut config = cbindgen::Config {
         language: cbindgen::Language::Cxx,
         header: Some(

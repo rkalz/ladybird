@@ -601,6 +601,10 @@ ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process(Byte
         arguments.append("--gpu-device"sv);
         arguments.append(gpu_device->to_byte_string());
     }
+    if (auto render_node = WebView::Application::the().platform_presentation_render_node(); render_node.has_value()) {
+        arguments.append("--presentation-render-node"sv);
+        arguments.append(render_node->to_byte_string());
+    }
     if (auto modifiers = WebView::Application::the().platform_presentation_drm_format_modifiers(); !modifiers.is_empty()) {
         StringBuilder builder;
         for (auto modifier : modifiers) {
@@ -725,7 +729,7 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
         client->async_set_top_level_site(*site);
     client->async_set_disk_cache_settings(Application::settings().disk_cache_settings());
     auto observed_events = ExtensionWebRequests::observed_events(is_private);
-    client->async_set_web_request_interception(observed_events.before_request, observed_events.before_send_headers, observed_events.headers_received, observed_events.finished);
+    client->async_set_web_request_interception(observed_events.before_request, observed_events.before_send_headers, observed_events.headers_received, observed_events.finished, observed_events.request_body_url_patterns);
     client->async_set_proxy_configuration(request_server_options.proxy_configuration);
     if (!Application::settings().dns_settings().has<SystemDNS>())
         apply_dns_settings(*client);

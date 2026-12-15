@@ -119,7 +119,10 @@ public:
     void mouse_event_through_ui_process(Bindings::MouseEventThroughUIProcessType, double x, double y, Bindings::MouseEventThroughUIProcessOptions const&, GC::Ref<WebIDL::Promise>);
     void wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase, Bindings::WheelTicks const&, WebIDL::UnsignedShort modifiers, GC::Ref<WebIDL::Promise>);
     void send_key(HTML::HTMLElement&, Utf16String const&, WebIDL::UnsignedShort modifiers, WebIDL::UnsignedLong repeat_count);
+    String data_list_suggestions();
+    void choose_data_list_suggestion(WebIDL::UnsignedLong index);
     String select_picker_items();
+    GC::Ref<Geometry::DOMRect> last_select_picker_anchor();
     void choose_select_picker_item(Utf16String const& label);
     WebIDL::UnsignedLong select_picker_item_id(Utf16String const& label);
     WebIDL::UnsignedLongLong select_picker_request_id();
@@ -338,6 +341,7 @@ public:
     GC::Ref<WebIDL::Promise> start_extension_background_page(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_request_held_at_start();
     GC::Ref<WebIDL::Promise> no_extension_event_waits_for_request(Utf16String const& url);
+    GC::Ref<WebIDL::Promise> change_history_for_testing(Utf16String const& action, Utf16String const& json);
     GC::Ref<WebIDL::Promise> click_extension_action(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_action_state(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_background_page_loaded(Utf16String const& id);

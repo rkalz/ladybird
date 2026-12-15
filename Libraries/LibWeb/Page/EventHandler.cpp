@@ -524,9 +524,10 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
     if (m_navigable->active_document() != document)
         return EventResult::Accepted;
 
+    auto& pressed_node = dispatched_pointer_down.pointer_capture_target ? *dispatched_pointer_down.pointer_capture_target : *node;
+
     // NB: A press of a locked pointer starts no slider drag either.
     if (!pressed_on_chrome && !press_is_locked) {
-        auto& pressed_node = dispatched_pointer_down.pointer_capture_target ? *dispatched_pointer_down.pointer_capture_target : *node;
         m_mouse_pointer.start_slider_drag_for_press(pressed_node, coordinates.viewport_position, button, modifiers);
         if (m_navigable->active_document() != document)
             return EventResult::Accepted;
@@ -537,7 +538,7 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
         return EventResult::Accepted;
 
     if (!pressed_on_chrome)
-        run_mousedown_default_actions(read, *document, visual_viewport_position, screen_position, button, modifiers, click_count, press_is_locked);
+        run_mousedown_default_actions(read, *document, pressed_node, visual_viewport_position, screen_position, button, modifiers, click_count, press_is_locked);
 
     return EventResult::Handled;
 }
@@ -2428,7 +2429,8 @@ EventResult EventHandler::perform_paste_action(Clipboard::PasteMode paste_mode)
 
     // NB: The system clipboard lives in the UI process. So, retrieve its contents first — and run the rest of the paste
     //     action once the contents arrive.
-    document->page().request_clipboard_entries_for_paste(GC::create_function(document->heap(), GC::captures(GC::Ref { *document }, paste_mode), [](auto& document, auto paste_mode, Vector<Clipboard::SystemClipboardItem> system_clipboard_data) {
+    document->page().request_clipboard_entries_for_paste(GC::create_function(document->heap(), GC::captures(GC::Ref { *document }, paste_mode), [](auto& document, auto paste_mode, Optional<Vector<Clipboard::SystemClipboardItem>> maybe_system_clipboard_data) {
+        auto system_clipboard_data = maybe_system_clipboard_data.value_or({});
         for (auto& item : system_clipboard_data)
             Clipboard::apply_paste_mode(item, paste_mode);
 
@@ -2844,7 +2846,7 @@ GC::Ptr<DOM::Node> EventHandler::target_node_for_mouse_position(CSSPixelPoint po
     return node;
 }
 
-void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked)
+void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document& document, DOM::Node& pressed_node, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked)
 {
     // NB: A press that ends a middle button scroll has no default actions, whichever document gets it.
     if (m_middle_button_scroll_handler) {
@@ -2890,6 +2892,7 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
     input.point = visual_viewport_position;
     input.click_count = click_count;
     input.modifiers = modifiers;
+    input.pressed_node = &pressed_node;
     input.press_is_drag_candidate = m_mousedown_target_is_drag_candidate;
     [[maybe_unused]] auto outcome = run_mouse_selection_step(document, DOM::RustFFI::MouseSelectionStep::Press, input);
 #if defined(AK_OS_MACOS)

@@ -39,6 +39,7 @@ set(SOURCES
     ExtensionBackgroundPage.cpp
     ExtensionContentScripts.cpp
     ExtensionCookies.cpp
+    ExtensionPlaces.cpp
     ExtensionPopup.cpp
     ExtensionPorts.cpp
     ExtensionRegistry.cpp
@@ -75,6 +76,7 @@ set(SOURCES
     NotificationManager.cpp
     NowPlayingInfo.cpp
     PageBackingStores.cpp
+    PageHost.cpp
     PageTranslation.cpp
     PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp

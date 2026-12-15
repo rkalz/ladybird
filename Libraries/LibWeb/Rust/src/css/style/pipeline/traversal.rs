@@ -16,8 +16,9 @@
 
 use super::super::container_queries::{ContainerRecords, ContainerVerdict};
 use super::super::custom_property_cascade::{
-    LonghandCustomPropertyReads, PreparedCustomFunctions, value_reads_substitution_subject,
+    LonghandCustomPropertyReads, PreparedCustomFunctions, StyleQueryReferences, value_reads_substitution_subject,
 };
+use super::super::publication::pseudo_kind;
 use super::super::random_bases::RandomBaseRequest;
 use super::super::*;
 use super::bloom::AncestorFilter;
@@ -26,10 +27,10 @@ use super::compute::{GroupSeeds, RootFontInputs};
 use super::custom_properties::{DrivenWithRegisteredProperties, SubstitutingSubject, drive_with_registered_properties};
 use super::drive::DriveRecords;
 use super::matched_declarations::{
-    self, Declared, MatchedConditions, MatchedContext, MatchedDeclarationsCache, MatchedKey, OwnDeclarationLookups,
+    Declared, MatchedConditions, MatchedContext, MatchedDeclarationsCache, MatchedKey, OwnDeclarationLookups,
 };
 use super::matching::{ElementMatch, MatchCounters, Matcher};
-use super::records::{ChildImpact, RareStyleFacts, Record, Records};
+use super::records::{BoxlessPseudoReads, ChildImpact, RareStyleFacts, Record, Records};
 use super::rule_changes::all_lose_every_longhand;
 use super::rules::{ContainerGateID, RuleIndex};
 use super::sharing::SharingCache;
@@ -553,11 +554,8 @@ pub(super) enum Suspended {
 /// The pseudo-elements of an element a pass styled but for some of them, which waited.
 pub(super) struct SuspendedPseudoElements {
     node: StyleNodeID,
-    /// The matches of the element, and those whose container conditions held, which the
-    /// pseudo-elements are styled from.
     matches: Vec<ElementMatch>,
-    applied: Vec<ElementMatch>,
-    gated: bool,
+    container_reads: Option<ContainerVerdict>,
     /// The records of those that did not wait, which the element keeps where no round follows.
     records: super::records::PseudoElementRecords,
 }
@@ -928,21 +926,15 @@ impl<'a> Scratch<'a> {
                         .map(|()| super::sharing::revalidation_of(context.index, revalidation_matches))
                 });
             if let Some((record, identity)) = shared {
-                let matches = context.records.matches_of(identity).cloned();
+                let matches = context.records.insert_shared(node, record, identity);
                 if let Some(before) = &matched_before {
                     self.backing_elements_moved = Self::moves_backing_elements(
                         context,
                         node,
                         before.as_ref().map(|before| &before[..]),
-                        matches.as_deref().map(|matches| matches.iter().copied()),
+                        matches.map(|matches| matches.iter().copied()),
                     );
                 }
-                context.records.insert(node, record, identity, matches);
-                // Elements sharing a style match the same rules, their pseudo-elements' too.
-                let pseudo_element_records = context.records.pseudo_element_records(identity).into();
-                context
-                    .records
-                    .insert_pseudo_element_records(node, pseudo_element_records);
                 self.statistics.outcomes.note(&Outcome::Shared);
                 if context.traces {
                     self.statistics
@@ -1010,16 +1002,13 @@ impl<'a> Scratch<'a> {
                         );
                     }
                     let matches = context.keeps_matches.then(|| self.interned_matches());
-                    context.records.insert(node, record.clone(), node, matches);
+                    context.records.insert(node, record.clone(), matches);
                     // The document element's font is what the root-relative lengths of every
                     // element after it resolve against.
                     if is_document_element(state, node) {
                         context.note_root_font(node);
                     }
                     let pseudo_elements_element_dependent = self.compute_pseudo_elements(context, node);
-                    if let Some(reads) = self.container_reads.take() {
-                        context.records.insert_container_reads(node, std::sync::Arc::new(reads));
-                    }
                     // An element sharing this style takes its pseudo-elements' records too, so
                     // neither may compute against the element itself, nor against the containers
                     // above it.
@@ -1202,15 +1191,17 @@ impl<'a> Scratch<'a> {
                 .suspended
                 .push(Suspended::PseudoElements(SuspendedPseudoElements {
                     node,
-                    matches: self.matches.clone(),
-                    applied: match self.gated {
+                    matches: match self.gated {
                         true => self.applied.clone(),
-                        false => Vec::new(),
+                        false => self.matches.clone(),
                     },
-                    gated: self.gated,
+                    container_reads: self.container_reads.take(),
                     records: pseudo_element_records,
                 }));
             return element_dependent;
+        }
+        if let Some(reads) = self.container_reads.take() {
+            context.records.insert_container_reads(node, std::sync::Arc::new(reads));
         }
         context
             .records
@@ -1221,22 +1212,11 @@ impl<'a> Scratch<'a> {
     /// Style the pseudo-elements of an element a round before styled but for some of them, from
     /// the matches it styled them from, now that what they waited on resolved.
     fn resume_pseudo_elements(&mut self, context: &PassContext<'_>, suspended: SuspendedPseudoElements) {
-        let SuspendedPseudoElements {
-            node,
-            matches,
-            applied,
-            gated,
-            records: _,
-        } = suspended;
-        self.matches = matches;
-        self.applied = applied;
-        self.gated = gated;
-        self.container_reads = None;
+        self.matches = suspended.matches;
+        self.gated = false;
+        self.container_reads = suspended.container_reads;
         self.pseudo_element_cache_hits.clear();
-        self.compute_pseudo_elements(context, node);
-        // NB: The round before kept what the container conditions of the element's rules read,
-        //     which reading them again here repeats.
-        self.container_reads = None;
+        self.compute_pseudo_elements(context, suspended.node);
     }
 
     /// The records of the pseudo-elements of `node` that generate a box, over the record `context`
@@ -1308,9 +1288,10 @@ impl<'a> Scratch<'a> {
                 // its element once those resolved. Until then its element shares its records with
                 // no other.
                 PseudoElementOutcome::Waiting => element_dependent = true,
-                PseudoElementOutcome::Declined
-                | PseudoElementOutcome::Unstyled
-                | PseudoElementOutcome::GeneratesNoBox => {}
+                PseudoElementOutcome::GeneratesNoBox {
+                    element_dependent: dependent,
+                } => element_dependent |= dependent,
+                PseudoElementOutcome::Declined | PseudoElementOutcome::Unstyled => {}
             }
         }
         Some((pseudo_element_records, element_dependent))
@@ -1336,7 +1317,7 @@ impl<'a> Scratch<'a> {
         };
         let has_rules = matches.iter().any(|matched| matched.styles(context.index, target));
         let generating = read == PseudoElementRead::Generating;
-        let highlight = super::super::publication::pseudo_kind::is_highlight(kind);
+        let highlight = pseudo_kind::is_highlight(kind);
         // A pass styles the highlight pseudo-elements of the elements the host shows a highlight
         // of their kind in, and a read of their styles those of any other.
         if generating && highlight && !state.highlight_observers.observes_target(node, target) {
@@ -1345,7 +1326,7 @@ impl<'a> Scratch<'a> {
         // https://drafts.csswg.org/css-position-4/#backdrop
         // Only an element rendered in the top layer generates a ::backdrop box.
         if generating
-            && kind == super::super::publication::pseudo_kind::BACKDROP
+            && kind == pseudo_kind::BACKDROP
             && state.projection.adjustment_facts(node) & bridge::element_adjustment_fact::RENDERED_IN_TOP_LAYER == 0
         {
             return PseudoElementOutcome::Unstyled;
@@ -1404,7 +1385,9 @@ impl<'a> Scratch<'a> {
             return PseudoElementOutcome::Declined;
         };
         if generating && !state.pseudo_content_generates(&self.cascade.winners, kind) {
-            return PseudoElementOutcome::GeneratesNoBox;
+            return PseudoElementOutcome::GeneratesNoBox {
+                element_dependent: false,
+            };
         }
         // https://drafts.css-houdini.org/css-properties-values-api-1/#animation-behavior-of-custom-properties
         // The pseudo-element's other properties substitute the animated values of its custom
@@ -1526,7 +1509,33 @@ impl<'a> Scratch<'a> {
         if let Some(reads) = container_reads {
             self.container_reads.get_or_insert_default().add_reads(reads);
         }
-        computed.reads.reads_attributes = Self::note_substitution_reads(&mut computed, &self.cascade.custom_winners);
+        computed.reads.reads_attributes = Self::note_substitution_reads(
+            &mut computed,
+            &self.cascade.custom_winners,
+            subject.style_query_references,
+        );
+        use crate::css::property_metadata::property_id;
+        use crate::css::style_compute::keyword;
+        if generating
+            && matches!(kind, pseudo_kind::BEFORE | pseudo_kind::AFTER)
+            && matches!(
+                computed.groups.value(property_id::CONTENT).optional_data(),
+                Some(StyleValueData::Keyword {
+                    keyword: keyword::NONE | keyword::NORMAL
+                })
+            )
+        {
+            context.records.note_boxless_pseudo_reads(
+                node,
+                &computed,
+                computed.custom_property_reads != LonghandCustomPropertyReads::None
+                    || !self.cascade.custom_winners.is_empty(),
+                self.recascades_monospace_font_size(&computed),
+            );
+            return PseudoElementOutcome::GeneratesNoBox {
+                element_dependent: computed.element_dependent,
+            };
+        }
         let storable = !asked_own_style
             && !reads_container_style
             && !self.recascades_monospace_font_size(&computed)
@@ -1664,6 +1673,7 @@ impl<'a> Scratch<'a> {
         // moved. A custom property the element declares that is registered computes against the
         // element's own context, where one it only inherits arrives computed.
         if !records.pseudo_element_records(node).is_empty()
+            || records.boxless_pseudo_reads(node, BoxlessPseudoReads::CUSTOM_PROPERTIES)
             || records.composition(node).is_some()
             || records.sampled_custom_properties(node).is_some()
             || state.projection.adjustment_facts(node) & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0
@@ -1964,7 +1974,11 @@ impl<'a> Scratch<'a> {
         if let Some(reads) = container_reads {
             self.container_reads.get_or_insert_default().add_reads(reads);
         }
-        computed.reads.reads_attributes = Self::note_substitution_reads(&mut computed, &self.cascade.custom_winners);
+        computed.reads.reads_attributes = Self::note_substitution_reads(
+            &mut computed,
+            &self.cascade.custom_winners,
+            subject.style_query_references,
+        );
         let storable = !reads_container_style
             && !self.recascades_monospace_font_size(&computed)
             && Self::reads_nothing_of_the_element(&computed);
@@ -2088,8 +2102,13 @@ impl<'a> Scratch<'a> {
     fn note_substitution_reads(
         computed: &mut super::compute::ComputedElement,
         custom_winners: &[(CustomDeclaration, RetainedStyleValueData)],
+        style_query_references: StyleQueryReferences,
     ) -> bool {
         use super::super::bridge::FfiNodeRecordReads;
+        if let Some(reads) = style_query_references.into_inner() {
+            computed.reads.container_units |= reads.container_unit_mask;
+            computed.element_dependent |= reads.container_unit_mask != 0;
+        }
         let reads = custom_winners
             .iter()
             .fold(computed.substitution_reads, |reads, (_, value)| {
@@ -2124,7 +2143,7 @@ impl<'a> Scratch<'a> {
         }
         let state = context.state;
         // Elements styled by rules alone repeat; one with its own declarations mostly does not.
-        let declares_own = matched_declarations::declares_own(state, node);
+        let declares_own = state.element_declarations.has_declarations(node);
         if declares_own && !self.own_declaration_lookups.worth_looking() {
             return None;
         }
@@ -2349,6 +2368,7 @@ struct SubstitutionSubject<'c, 'p> {
     /// What the container conditions of the custom functions the element calls read of its
     /// containers.
     container_reads: std::cell::RefCell<Option<ContainerVerdict>>,
+    style_query_references: StyleQueryReferences,
     /// The groups and dependency flags a pseudo-element computed, which its style queries resolve
     /// against once it computed them, and whether a style query asked for them before.
     pseudo_element_style: std::cell::OnceCell<(crate::css::computed_values::StyleGroups, u8)>,
@@ -2362,6 +2382,7 @@ impl<'c, 'p> SubstitutionSubject<'c, 'p> {
             node,
             pseudo_kind,
             container_reads: std::cell::RefCell::new(None),
+            style_query_references: Default::default(),
             pseudo_element_style: std::cell::OnceCell::new(),
             asked_pseudo_element_style: std::cell::Cell::new(false),
         }
@@ -2416,6 +2437,7 @@ impl SubstitutingSubject for SubstitutionSubject<'_, '_> {
                 .map(|view| (view.payloads, view.dependency_flags)),
         };
         let mut inputs = state.style_query_inputs_of(view, self.node)?;
+        self.apply_container_unit_bases(&mut inputs.length);
         // A `rem` resolves against the document element's font as the pass computed it.
         if let Some(root_font) = self.context.root_font() {
             (
@@ -2424,6 +2446,10 @@ impl SubstitutingSubject for SubstitutionSubject<'_, '_> {
             ) = root_font.font_metrics();
         }
         Some(inputs)
+    }
+
+    fn style_query_references(&self) -> Option<&StyleQueryReferences> {
+        Some(&self.style_query_references)
     }
 
     /// A pseudo-element's container-relative lengths resolve against its element's query
@@ -2483,18 +2509,19 @@ fn gate_verdict(
     pseudo_kind: Option<u8>,
 ) -> ContainerVerdict {
     let gate = context.index.gate(gate);
-    if gate.in_starting_style && context.starting_style_of != Some((subject, pseudo_kind)) {
-        return ContainerVerdict::default();
-    }
+    let applies = !gate.in_starting_style || context.starting_style_of == Some((subject, pseudo_kind));
     let subject_is_pseudo_element = pseudo_kind.is_some();
     let conditions = &gate.containers[..];
+    if !applies && !conditions.iter().any(|condition| condition.contains_size_feature()) {
+        return ContainerVerdict::default();
+    }
     if conditions.is_empty() {
         return ContainerVerdict {
-            matches: true,
+            matches: applies,
             ..Default::default()
         };
     }
-    context
+    let mut verdict = context
         .state
         .container_conditions_verdict_with(
             &PassContainerRecords(context),
@@ -2502,7 +2529,9 @@ fn gate_verdict(
             subject,
             subject_is_pseudo_element,
         )
-        .unwrap_or_else(|| undecided_verdict(conditions))
+        .unwrap_or_else(|| undecided_verdict(conditions));
+    verdict.matches &= applies;
+    verdict
 }
 
 /// What a pseudo-element inherits from its originating element.
@@ -2601,7 +2630,7 @@ enum PseudoElementOutcome {
     /// No rule styles it.
     Unstyled,
     /// A `::before` or `::after` whose content generates nothing.
-    GeneratesNoBox,
+    GeneratesNoBox { element_dependent: bool },
     /// The style waits on fonts or random base values the pass requested.
     Waiting,
     /// The style needed what the pass does not do.
@@ -2970,9 +2999,16 @@ pub(super) fn settle_suspended(context: &PassContext<'_>, suspended: Vec<Suspend
                     restyling_descendants.insert(queued.node);
                 }
             }
-            Suspended::PseudoElements(suspended) => context
-                .records
-                .insert_pseudo_element_records(suspended.node, suspended.records),
+            Suspended::PseudoElements(suspended) => {
+                if let Some(reads) = suspended.container_reads {
+                    context
+                        .records
+                        .insert_container_reads(suspended.node, std::sync::Arc::new(reads));
+                }
+                context
+                    .records
+                    .insert_pseudo_element_records(suspended.node, suspended.records);
+            }
         }
     }
     restyling_descendants
@@ -3175,7 +3211,7 @@ pub(super) fn style_pseudo_element_inheriting_from(
     }
     match outcome {
         PseudoElementOutcome::Computed { record, .. } => DemandedPseudoElement::Styled(record),
-        PseudoElementOutcome::Unstyled | PseudoElementOutcome::GeneratesNoBox => DemandedPseudoElement::Unstyled,
+        PseudoElementOutcome::Unstyled | PseudoElementOutcome::GeneratesNoBox { .. } => DemandedPseudoElement::Unstyled,
         PseudoElementOutcome::Waiting | PseudoElementOutcome::Declined => DemandedPseudoElement::Declined,
     }
 }

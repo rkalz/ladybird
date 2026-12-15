@@ -19,6 +19,7 @@ use crate::bytecode::*;
 use ak::unicode_utils::{
     decode_utf16_surrogate_pair, encode_utf16_surrogate_pair, is_utf16_high_surrogate, is_utf16_low_surrogate,
 };
+use libregex_compiler::ast::{Atom, CharacterClassBody, CharacterClassRange, Pattern};
 
 /// Maximum number of steps before aborting (prevents ReDoS).
 const MATCH_LIMIT: u64 = 100_000_000;
@@ -58,8 +59,8 @@ pub trait Input: Copy {
     fn code_unit(self, pos: usize) -> u16;
 
     #[inline(always)]
-    fn find_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
-        (start..self.len()).find(|&pos| ranges.contains(u32::from(self.code_unit(pos))) != negated)
+    fn find_in_class(self, start: usize, end: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
+        (start..end).find(|&pos| ranges.contains(u32::from(self.code_unit(pos))) != negated)
     }
 
     #[inline(always)]
@@ -131,8 +132,8 @@ impl Input for &[u16] {
     }
 
     #[inline(always)]
-    fn find_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
-        ranges.find(self.get(start..)?, negated).map(|pos| start + pos)
+    fn find_in_class(self, start: usize, end: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
+        ranges.find(self.get(start..end)?, negated).map(|pos| start + pos)
     }
 
     #[inline(always)]
@@ -169,8 +170,8 @@ impl Input for &[u8] {
     }
 
     #[inline(always)]
-    fn find_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
-        ranges.find(self.get(start..)?, negated).map(|pos| start + pos)
+    fn find_in_class(self, start: usize, end: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
+        ranges.find(self.get(start..end)?, negated).map(|pos| start + pos)
     }
 
     #[inline(always)]
@@ -524,16 +525,22 @@ fn fails_required_literal_hint<I: Input>(input: I, start: usize, hints: &Pattern
     missing_required_literal(input, start, hints)
 }
 
+#[inline(always)]
 fn missing_required_literal<I: Input>(input: I, start: usize, hints: &PatternHints) -> bool {
-    let Some(literal) = hints.required_literal.as_ref() else {
-        return false;
-    };
-    let matched = if literal.ascii_case_insensitive {
-        contains_ascii_case_insensitive_u16_from(input, start, &literal.literal)
-    } else {
-        contains_u16_from(input, start, &literal.literal)
-    };
-    !matched
+    hints
+        .required_literal
+        .as_ref()
+        .is_some_and(|literal| !literal.occurs_in(input, start))
+}
+
+impl RequiredLiteralHint {
+    fn occurs_in<I: Input>(&self, input: I, start: usize) -> bool {
+        if self.ascii_case_insensitive {
+            contains_ascii_case_insensitive_u16_from(input, start, &self.literal)
+        } else {
+            contains_u16_from(input, start, &self.literal)
+        }
+    }
 }
 
 // Detect a leading input-start assertion even when it is wrapped in the
@@ -650,6 +657,19 @@ pub fn execute_into_with_scratch<I: Input>(
     out: &mut [i32],
     scratch: &mut VmScratch,
 ) -> VmResult {
+    if fails_trailing_literal_hint(input, hints) {
+        return VmResult::NoMatch;
+    }
+    if fails_required_literal_hint(input, start_pos, hints) {
+        return VmResult::NoMatch;
+    }
+
+    // Fast path for simple single-matcher patterns.
+    // NB: Simple scans never hit the step limit (no backtracking).
+    if let Some(ref scan) = hints.simple_scan {
+        return write_whole_match(find_simple_scan(program, input, start_pos, scan), out);
+    }
+
     execute_into_impl(program, input, start_pos, hints, out, scratch)
 }
 
@@ -711,11 +731,15 @@ pub(crate) fn find_all_with_scratch<I: Input>(
         };
     }
 
+    if let Some(prefixes) = &hints.alternative_prefixes {
+        return vm.find_all_from_candidates(start_pos, sink, |pos| prefixes.next_start(input, pos));
+    }
+
     if let Some(ref start_hint) = hints.start_position_hint
         && !program.unicode
     {
         return vm.find_all_from_candidates(start_pos, sink, |pos| {
-            next_literal_start_from_hint(input, pos, start_hint)
+            Ok(next_literal_start_from_hint(input, pos, start_hint))
         });
     }
 
@@ -725,11 +749,13 @@ pub(crate) fn find_all_with_scratch<I: Input>(
         && ch <= 0xFFFF
     {
         let ch16 = ch as u16;
-        return vm.find_all_from_candidates(start_pos, sink, |pos| input.next_literal_start(pos, ch16));
+        return vm.find_all_from_candidates(start_pos, sink, |pos| Ok(input.next_literal_start(pos, ch16)));
     }
 
     // General loop.
-    vm.find_all_from_candidates(start_pos, sink, |pos| next_candidate_start(program, input, hints, pos))
+    vm.find_all_from_candidates(start_pos, sink, |pos| {
+        Ok(next_candidate_start(program, input, hints, pos))
+    })
 }
 
 /// Find all matches for simple scan patterns (no VM needed).
@@ -767,6 +793,8 @@ fn find_all_greedy_code_units<I: Input, F: Fn(u16) -> bool>(
         {
             return;
         }
+        // A run that stopped short of its limit ended at a code unit we already know can't match.
+        pos += usize::from(pos < limit);
     }
 }
 
@@ -843,6 +871,7 @@ pub(crate) fn find_all_from(
     }
 }
 
+/// Keep the VM and its stack space out of the simple scans. Reuse a single VM for all starting positions.
 fn execute_into_impl<I: Input>(
     program: &Program,
     input: I,
@@ -851,20 +880,6 @@ fn execute_into_impl<I: Input>(
     out: &mut [i32],
     scratch: &mut VmScratch,
 ) -> VmResult {
-    if fails_trailing_literal_hint(input, hints) {
-        return VmResult::NoMatch;
-    }
-    if fails_required_literal_hint(input, start_pos, hints) {
-        return VmResult::NoMatch;
-    }
-
-    // Fast path for simple single-matcher patterns.
-    // NB: Simple scans never hit the step limit (no backtracking).
-    if let Some(ref scan) = hints.simple_scan {
-        return write_whole_match(find_simple_scan(program, input, start_pos, scan), out);
-    }
-
-    // Reuse a single VM across all starting positions to avoid repeated allocation.
     let mut vm = Vm::new(program, input, start_pos, scratch);
 
     // Anchored non-multiline: only try the requested start position.
@@ -876,11 +891,15 @@ fn execute_into_impl<I: Input>(
         return result;
     }
 
+    if let Some(prefixes) = &hints.alternative_prefixes {
+        return vm.first_match_from_candidates(start_pos, out, |pos| prefixes.next_start(input, pos));
+    }
+
     if let Some(ref start_hint) = hints.start_position_hint
         && !program.unicode
     {
         return vm.first_match_from_candidates(start_pos, out, |pos| {
-            next_literal_start_from_hint(input, pos, start_hint)
+            Ok(next_literal_start_from_hint(input, pos, start_hint))
         });
     }
 
@@ -890,7 +909,7 @@ fn execute_into_impl<I: Input>(
         && ch <= 0xFFFF
     {
         let ch16 = ch as u16;
-        return vm.first_match_from_candidates(start_pos, out, |pos| input.next_literal_start(pos, ch16));
+        return vm.first_match_from_candidates(start_pos, out, |pos| Ok(input.next_literal_start(pos, ch16)));
     }
 
     if let Some(ref filter) = hints.first_filter
@@ -907,7 +926,7 @@ fn execute_into_impl<I: Input>(
             predicate: F,
         ) -> VmResult {
             vm.first_match_from_candidates(start_pos, out, |pos| {
-                (pos..input.len()).find(|&pos| predicate(input.code_unit(pos)))
+                Ok((pos..input.len()).find(|&pos| predicate(input.code_unit(pos))))
             })
         }
 
@@ -950,7 +969,9 @@ fn execute_into_impl<I: Input>(
         }
     }
 
-    vm.first_match_from_candidates(start_pos, out, |pos| next_candidate_start(program, input, hints, pos))
+    vm.first_match_from_candidates(start_pos, out, |pos| {
+        Ok(next_candidate_start(program, input, hints, pos))
+    })
 }
 
 /// The first match of a simple scan from `start_pos`.
@@ -961,10 +982,12 @@ fn find_simple_scan<I: Input>(program: &Program, input: I, start_pos: usize, sca
         }
         SimpleScan::CharClass { ranges, negated } if !program.unicode => {
             // Without the u and v flags, every code unit is a character of its own.
-            input.find_in_class(start_pos, ranges, *negated).map(|pos| MatchPair {
-                start: pos,
-                end: pos + 1,
-            })
+            input
+                .find_in_class(start_pos, input.len(), ranges, *negated)
+                .map(|pos| MatchPair {
+                    start: pos,
+                    end: pos + 1,
+                })
         }
         _ => {
             let mut pos = start_pos;
@@ -1081,14 +1104,32 @@ fn find_simple_greedy_scan<I: Input>(
     min: u32,
     max: Option<u32>,
 ) -> Option<MatchPair> {
+    // Without u or v, the first code unit in the class starts the run, and the first one
+    // outside it ends the run. Limit the second search to what the quantifier can consume.
+    if !program.unicode
+        && let SimpleMatch::CharClass { ranges, negated } = matcher
+    {
+        let mut pos = start_pos;
+        while let Some(start) = input.find_in_class(pos, input.len(), ranges, *negated) {
+            let limit = max.map_or(input.len(), |max| input.len().min(start.saturating_add(max as usize)));
+            let end = input.find_in_class(start + 1, limit, ranges, !negated).unwrap_or(limit);
+            if end - start >= min as usize {
+                return Some(MatchPair { start, end });
+            }
+            // A run shorter than the minimum ended at a non-match or the end of the input.
+            pos = end + 1;
+        }
+        return None;
+    }
+
     let mut pos = start_pos;
     while pos < input.len() {
         let (cp, length) = code_point_and_len(program.unicode, input, pos);
         if match_simple_match(matcher, cp) {
-            // Found a match start. Greedily consume as many as possible.
             let match_start = pos;
-            let mut count = 0u32;
-            let mut end = pos;
+            // The first code point already matched. Simple scans only handle loops with min >= 1.
+            let mut count = 1u32;
+            let mut end = pos + length;
             while end < input.len() {
                 if let Some(m) = max
                     && count >= m
@@ -1126,6 +1167,8 @@ pub struct PatternHints {
     /// Leading alternatives that can only begin at position 0 or at one of a
     /// small set of literal code units.
     start_position_hint: Option<StartPositionHint>,
+    /// Four required ASCII characters or classes at the start of each alternative.
+    alternative_prefixes: Option<Box<AlternativePrefixes>>,
     /// Pattern starts with ^ (AssertStart) — only try at line starts (or input start).
     starts_with_anchor: bool,
     /// Whether the anchor is multiline (^ matches at line starts, not just input start).
@@ -1147,6 +1190,73 @@ pub(crate) struct RequiredLiteralHint {
 struct StartPositionHint {
     includes_input_start: bool,
     literal_code_units: Vec<u16>,
+}
+
+struct AlternativePrefixes {
+    masks: [u16; 128],
+}
+
+impl AlternativePrefixes {
+    fn from_pattern(pattern: &Pattern<'_>) -> Option<Box<Self>> {
+        let flags = pattern.flags;
+        let alternatives = pattern.disjunction.alternatives;
+        if !flags.ignore_case
+            || flags.sticky
+            || flags.unicode
+            || flags.unicode_sets
+            || !(2..=4).contains(&alternatives.len())
+        {
+            return None;
+        }
+        let mut masks = [0u16; 128];
+        for (index, alternative) in alternatives.iter().enumerate() {
+            let prefix = alternative.terms.get(..4)?;
+            for (offset, term) in prefix.iter().enumerate() {
+                if term.quantifier.is_some() {
+                    return None;
+                }
+                let bit = 1 << (4 * index + offset);
+                let mut include = |code_point: u32| {
+                    let byte = u8::try_from(code_point).ok().filter(u8::is_ascii)?;
+                    masks[usize::from(byte.to_ascii_uppercase())] |= bit;
+                    masks[usize::from(byte.to_ascii_lowercase())] |= bit;
+                    Some(())
+                };
+                match term.atom {
+                    Atom::Literal(code_point) => include(code_point)?,
+                    Atom::CharacterClass(class) if !class.negated => {
+                        let CharacterClassBody::Ranges(ranges) = class.body else {
+                            return None;
+                        };
+                        for range in ranges {
+                            let CharacterClassRange::Single(code_point) = range else {
+                                return None;
+                            };
+                            include(*code_point)?;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(Box::new(Self { masks }))
+    }
+
+    fn next_start<I: Input>(&self, input: I, start: usize) -> Result<Option<usize>, LimitExceeded> {
+        let mut matched = 0u16;
+        for pos in start..input.len() {
+            if (pos + 1) % INTERRUPT_POLL_INTERVAL as usize == 0 && is_interrupted() {
+                return Err(LimitExceeded);
+            }
+            // Masking to seven bits only adds candidates, which the VM rejects.
+            let mask = self.masks[usize::from(input.code_unit(pos) & 0x7f)];
+            matched = ((matched << 1) | 0x1111) & mask;
+            if matched & 0x8888 != 0 {
+                return Ok(Some(pos - 3));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// A simple pattern that can be scanned without the full VM.
@@ -1299,7 +1409,11 @@ fn next_literal_start_from_hint<I: Input>(input: I, start: usize, hint: &StartPo
 }
 
 /// Analyze the program to extract optimization hints.
-pub(crate) fn analyze_pattern(program: &Program, ast_required_literal: Option<RequiredLiteralHint>) -> PatternHints {
+pub(crate) fn analyze_pattern(
+    program: &Program,
+    ast_required_literal: Option<RequiredLiteralHint>,
+    vm_pattern: Option<&Pattern<'_>>,
+) -> PatternHints {
     // Pattern typically starts with Save(0), then the first real instruction.
     let skip = if matches!(program.instructions.first(), Some(Instruction::Save(0))) {
         1
@@ -1427,6 +1541,7 @@ pub(crate) fn analyze_pattern(program: &Program, ast_required_literal: Option<Re
         first_char,
         first_filter,
         start_position_hint,
+        alternative_prefixes: vm_pattern.and_then(AlternativePrefixes::from_pattern),
         starts_with_anchor,
         anchor_multiline,
         trailing_literal,
@@ -1696,10 +1811,15 @@ impl<'a, I: Input> Vm<'a, I> {
         &mut self,
         mut pos: usize,
         out: &mut [i32],
-        next_candidate: impl Fn(usize) -> Option<usize>,
+        next_candidate: impl Fn(usize) -> Result<Option<usize>, LimitExceeded>,
     ) -> VmResult {
         let mut hit_limit = false;
-        while let Some(candidate_pos) = next_candidate(pos) {
+        loop {
+            let candidate_pos = match next_candidate(pos) {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) => break,
+                Err(LimitExceeded) => return VmResult::Interrupted,
+            };
             self.reset(candidate_pos);
             match self.run() {
                 VmResult::Match => {
@@ -1725,9 +1845,9 @@ impl<'a, I: Input> Vm<'a, I> {
         &mut self,
         mut pos: usize,
         sink: &mut impl MatchSink,
-        next_candidate: impl Fn(usize) -> Option<usize>,
+        next_candidate: impl Fn(usize) -> Result<Option<usize>, LimitExceeded>,
     ) -> Result<(), LimitExceeded> {
-        while let Some(candidate_pos) = next_candidate(pos) {
+        while let Some(candidate_pos) = next_candidate(pos)? {
             self.reset(candidate_pos);
             match self.run() {
                 VmResult::Match => {
@@ -3566,6 +3686,17 @@ pub(crate) fn match_unicode_property_resolved(
 mod tests {
     use super::*;
 
+    #[test]
+    fn alternative_prefix_scan_polls_for_interrupts_even_without_candidates() {
+        let prefixes = AlternativePrefixes { masks: [0; 128] };
+        let input = vec![b'x'; INTERRUPT_POLL_INTERVAL as usize];
+        let interrupted = AtomicBool::new(true);
+        set_interrupt_flag_of_this_thread(&raw const interrupted);
+        let result = prefixes.next_start(input.as_slice(), 0);
+        set_interrupt_flag_of_this_thread(core::ptr::null());
+        assert_eq!(result, Err(LimitExceeded));
+    }
+
     #[derive(Clone, Copy)]
     struct TemplateText;
 
@@ -3591,7 +3722,7 @@ mod tests {
             Instruction::Save(1),
             Instruction::Match,
         ];
-        let hints = analyze_pattern(&program, None);
+        let hints = analyze_pattern(&program, None, None);
         assert!(!fails_required_literal_hint(TemplateText, 0, &hints));
     }
 }

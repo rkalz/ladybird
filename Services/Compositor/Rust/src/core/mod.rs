@@ -35,7 +35,7 @@ use libcompositing_rust::display_list::summary::DisplayListSummary;
 use libcompositing_rust::ipc_types::Compositing_ContextVisibility as ContextVisibility;
 use libcompositing_rust::scrolling::{CompositorContextId, KeyboardScrollState, ScrollStateSnapshot};
 use libgfx_rust::{FloatPoint, IntPoint, IntSize};
-use presenting::{GpuBackend, PendingAsyncPresent, PresentationCapabilities};
+use presenting::{PendingAsyncPresent, PresentationCapabilities};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -45,7 +45,7 @@ use std::sync::Arc;
 pub struct CompositorCore {
     host: Rc<Host>,
     raster: RasterHost,
-    gpu: GpuBackend,
+    has_gpu: bool,
     contexts: HashMap<CompositorContextId, RefCell<ContextState>>,
     presenting: HashMap<CompositorContextId, RefCell<ContextPresenting>>,
     presentations: RefCell<HashMap<PresentationId, PresentationCapabilities>>,
@@ -154,6 +154,8 @@ impl<'a> Entered<'a> {
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
+        // Once for all the surfaces that the call let go of.
+        crate::window_server::give_back_memory_of_released_surfaces();
         self.0.set(false);
     }
 }
@@ -164,7 +166,7 @@ impl CompositorCore {
         host: Rc<Host>,
         raster: RasterHost,
         scrollbars_always_shown: bool,
-        gpu: GpuBackend,
+        has_gpu: bool,
     ) -> Self {
         let worker_count = (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(1, 4);
         let client_work_queue_host = Arc::new(work_queue_host);
@@ -177,7 +179,7 @@ impl CompositorCore {
         Self {
             host,
             raster,
-            gpu,
+            has_gpu,
             contexts: HashMap::new(),
             presenting: HashMap::new(),
             presentations: RefCell::new(HashMap::new()),
@@ -253,6 +255,15 @@ impl CompositorCore {
         let _entered = Entered::new(&self.is_entered);
 
         assert!(self.context_if_present(context_id).is_some());
+        if self
+            .presenting_of(context_id)
+            .is_some_and(|presenting| presenting.borrow().worker_display_tick_request.is_requested())
+        {
+            self.context_if_present(context_id)
+                .expect("context exists")
+                .borrow()
+                .post_worker_display_tick_refused();
+        }
         self.cancel_pending_async_presents_for_context(context_id);
         self.clear_parent_context(context_id, now);
         for (&id, possible_child_context) in &self.contexts {
@@ -423,10 +434,13 @@ impl CompositorCore {
         let _entered = self.enter();
 
         let was_holding_changes = self.remote_layers.borrow().is_holding_changes();
-        let stopped = self.remote_layers.borrow_mut().unregister_presentation(presentation_id);
+        let destroyed = self.remote_layers.borrow_mut().unregister_presentation(presentation_id);
         self.update_synchronized_resize_hold_timer(was_holding_changes);
-        for context_id in stopped {
-            self.stop_showing_context_in_remote_layer(context_id, now);
+        self.host.destroy_timers(
+            |timer| matches!(timer, Timer::RemoteLayerAwaitsFrame(id) if destroyed.remote_layer_ids.contains(id)),
+        );
+        for context_id in destroyed.contexts {
+            self.context_left_remote_layer(context_id, now);
         }
 
         let bound_context_ids: Vec<CompositorContextId> = self
@@ -439,42 +453,6 @@ impl CompositorCore {
             self.unbind_presentation_inner(context_id, now);
         }
         self.presentations.borrow_mut().remove(&presentation_id);
-        self.finish_entry(now);
-    }
-
-    pub fn set_presentation_gpu_capability(
-        &self,
-        presentation_id: PresentationId,
-        supported: bool,
-        adapter_luid: u64,
-        now: MonotonicTime,
-    ) {
-        let _entered = self.enter();
-
-        {
-            let mut presentations = self.presentations.borrow_mut();
-            let Some(capabilities) = presentations.get_mut(&presentation_id) else {
-                return;
-            };
-            let gpu_presentation_adapter_luid = supported.then_some(adapter_luid);
-            if capabilities.gpu_presentation_adapter_luid == gpu_presentation_adapter_luid
-                && capabilities.cannot_present_gpu_images == !supported
-            {
-                return;
-            }
-            capabilities.gpu_presentation_adapter_luid = gpu_presentation_adapter_luid;
-            capabilities.cannot_present_gpu_images = !supported;
-        }
-        // Reallocate the backing stores of the presentation's contexts so they match the new capability.
-        let bound_context_ids: Vec<CompositorContextId> = self
-            .contexts
-            .iter()
-            .filter(|(_, context)| context.borrow().bound_presentation() == Some(presentation_id))
-            .map(|(&context_id, _)| context_id)
-            .collect();
-        for context_id in bound_context_ids {
-            self.invalidate_and_resize_backing_stores(context_id, now);
-        }
         self.finish_entry(now);
     }
 
@@ -623,10 +601,9 @@ impl CompositorCore {
         if presenting.borrow().presents_from_cpu_memory == presents_from_cpu_memory {
             return;
         }
-        let previous_gpu_sharing = self.gpu_sharing_allowed(context_id);
         presenting.borrow_mut().presents_from_cpu_memory = presents_from_cpu_memory;
         // NB: Without a GPU, the backing stores are in CPU memory either way.
-        if !self.gpu.has_gpu || self.gpu_sharing_allowed(context_id) == previous_gpu_sharing {
+        if !self.has_gpu {
             return;
         }
         // NB: Otherwise, the presentation would read every frame back from GPU memory on its main thread.
@@ -890,6 +867,9 @@ impl CompositorCore {
             Some(Timer::Context(context_id, timer)) => self.context_timer_fired(context_id, timer, now),
             Some(Timer::SynchronizedResizeHold) => self.synchronized_resize_hold_timed_out(),
             Some(Timer::ReleaseContentWindowServerLetGoOf) => self.release_content_window_server_let_go_of(),
+            Some(Timer::RemoteLayerAwaitsFrame(remote_layer_id)) => {
+                self.remote_layer_awaited_frame_too_long(remote_layer_id);
+            }
             Some(Timer::CanvasesComeToRest) => self.canvases_coming_to_rest_timer_fired(now),
             None => {}
         }

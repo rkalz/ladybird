@@ -409,6 +409,21 @@ impl InstalledExtensions {
         self.entries.as_deref().unwrap_or_default()
     }
 
+    /// The UUIDs of all the entries of the list as the file holds it now, also of disabled and removed extensions. A
+    /// list that cannot be read, or has an entry that is skipped or dropped, is an error, as the UUID of that entry is
+    /// not known.
+    pub fn uuids_of_all_entries(&self) -> Result<Vec<String>, String> {
+        let Some(directory) = &self.directory else {
+            return Ok(Vec::new());
+        };
+        let mut warnings = Vec::new();
+        let entries = Self::read(directory, &mut warnings, &mut Vec::new())?;
+        if let Some(warning) = warnings.into_iter().next() {
+            return Err(warning);
+        }
+        Ok(entries.into_iter().map(|entry| entry.uuid).collect())
+    }
+
     pub fn find(&self, id: &str) -> Option<&InstalledExtension> {
         self.entries().iter().find(|entry| entry.id == id)
     }
@@ -545,12 +560,15 @@ impl InstalledExtensions {
                 // NB: An update that has not loaded yet is still an update of the version that ran before it.
                 entry.previous_version = Some(entry.version.clone());
             }
+            // NB: An update keeps the extension disabled if the user disabled it, as other browsers do. Installing the
+            //     version that is installed again, or one that was removed, is how the user asks for it back.
+            if entry.removed || entry.version == prompt.version {
+                entry.enabled = true;
+            }
             entry.name = prompt.name.clone();
             entry.version = prompt.version.clone();
             entry.approved_hosts = Some(prompt.hosts.clone());
             entry.update_time = now;
-            // NB: The user installed the extension, so it is wanted, even if it was removed or disabled before.
-            entry.enabled = true;
             entry.removed = false;
             let path = packages.join(entry.package_file_name());
             let aside = packages.join(format!("{PENDING_PACKAGE_PREFIX}{}.previous.xpi", entry.uuid));
@@ -871,7 +889,7 @@ pub(crate) mod tests {
         assert_eq!(updated_path, path);
         assert_eq!(std::fs::read(&path).unwrap(), b"version 2");
         assert_eq!((updated.install_time, updated.update_time), (10, 20));
-        assert!(updated.enabled);
+        assert!(!updated.enabled);
         assert_eq!(updated.approved_hosts, Some(vec!["https://example.com/*".to_owned()]));
 
         let (reopened, warnings) = InstalledExtensions::open(Some(&profile.path));

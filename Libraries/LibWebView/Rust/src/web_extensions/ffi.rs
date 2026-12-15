@@ -9,8 +9,9 @@
 
 use std::ffi::c_void;
 
-use liburl_rust::url::ExcludeFragment;
+use liburl_rust::url::{ExcludeFragment, ExtensionFlavor};
 use libwebcommon_rust::fetch::data_url::process_data_url;
+use libwebcommon_rust::fetch::request_body::RequestBody;
 use serde_json::{Value, json};
 
 use crate::ffi_bytes::FfiBytes;
@@ -19,11 +20,13 @@ use crate::rust_panic::abort_on_panic;
 use super::action::{self, ActionState};
 use super::alarms::{self, ExtensionAlarms};
 use super::api;
+use super::bookmarks;
 use super::browser_settings;
 use super::content_scripts::{ContentScriptInjection, ContentScripts};
 use super::cookies::{self, CookieAccess, CookieToSet, JarCookie, JarRules, Outcome};
 use super::dns;
 use super::extension_files::FileReader;
+use super::history;
 use super::installed::InstallPrompt;
 use super::management;
 use super::manifest::{ContentScriptWorld, RunAt};
@@ -382,6 +385,43 @@ pub unsafe extern "C" fn web_extensions_registry_take_forgotten_origins(
     abort_on_panic(|| {
         for origin in registry.take_forgotten_origins() {
             report(ctx, on_origin, &origin);
+        }
+    });
+}
+
+/// Calls `on_key` with the first storage key that the origins of extensions can have, then with the first storage key
+/// after all of theirs, so that a store finds theirs in the range of its index between the two.
+///
+/// # Safety
+/// `on_key` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_storage_key_range(ctx: *mut c_void, on_key: OnString) {
+    abort_on_panic(|| {
+        let scheme = ExtensionFlavor::Firefox.scheme();
+        report(ctx, on_key, &format!("{scheme}://"));
+        // NB: '0' is the character after '/', so every key that starts with "<scheme>://" sorts before this one.
+        report(ctx, on_key, &format!("{scheme}:/0"));
+    });
+}
+
+/// # Safety
+/// `registry` must be live, and `storage_keys` must point to `count` strings that lend their bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_find_orphaned_origins(
+    registry: &mut ExtensionRegistry,
+    storage_keys: *const FfiBytes,
+    count: usize,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller passes `count` strings.
+        let storage_keys: &[FfiBytes] = unsafe { ak::slice_from_raw_parts(storage_keys, count) };
+        let storage_keys: Vec<String> = storage_keys
+            .iter()
+            // SAFETY: The caller lends the bytes.
+            .map(|storage_key| unsafe { storage_key.to_string_lossy() })
+            .collect();
+        if let Err(error) = registry.find_orphaned_origins(&storage_keys) {
+            eprintln!("Kept the site data of all extension origins at this start: {error}");
         }
     });
 }
@@ -1904,6 +1944,16 @@ pub struct FfiWebRequest {
     /// The frame that the request is for, and its parent, or -1.
     pub frame_id: i64,
     pub parent_frame_id: i64,
+    /// The body of the request, for onBeforeRequest: the names and values of a form in turn,
+    /// `request_body_form_data_count` of them; or the first bytes of the body, of `request_body_size` in all; or why
+    /// the form could not be read, or empty.
+    pub has_request_body_form_data: bool,
+    pub request_body_form_data: *const FfiBytes,
+    pub request_body_form_data_count: usize,
+    pub has_request_body_bytes: bool,
+    pub request_body_bytes: FfiBytes,
+    pub request_body_size: u64,
+    pub request_body_error: FfiBytes,
 }
 
 /// A header of a request or a response.
@@ -2047,6 +2097,22 @@ pub unsafe extern "C" fn web_extensions_registry_record_blocking_listeners(
     })
 }
 
+/// Whether webRequest.filterResponseData() of the extension may filter the response to a request to the URL.
+///
+/// # Safety
+/// `extension` must be live, and `url` must lend its bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_may_filter_response(extension: &FfiExtension, url: FfiBytes) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let url = unsafe { url.to_string_lossy() };
+        extension
+            .web_requests
+            .as_ref()
+            .is_some_and(|web_requests| web_requests.may_filter_response(&url))
+    })
+}
+
 /// Whether a blocking listener of the last session matches the event of the request to the URL, of the type.
 ///
 /// # Safety
@@ -2090,6 +2156,51 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_url_patterns(
             report(ctx, on_pattern, &pattern);
         }
     });
+}
+
+/// # Safety
+/// `extension` must be live, and `on_pattern` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_web_request_body_url_patterns(
+    extension: &FfiExtension,
+    ctx: *mut c_void,
+    on_pattern: OnString,
+) {
+    abort_on_panic(|| {
+        let Some(web_requests) = extension.web_requests.as_ref() else {
+            return;
+        };
+        for pattern in web_requests.request_body_url_patterns() {
+            report(ctx, on_pattern, &pattern);
+        }
+    });
+}
+
+/// The body of the request, as RequestServer described it, if it did so within the bounds that it keeps to.
+///
+/// # Safety
+/// The request must lend its bytes for the call.
+unsafe fn request_body_of(request: &FfiWebRequest) -> Option<RequestBody> {
+    // SAFETY: The caller lends the bytes.
+    let (form_data, bytes, error) = unsafe {
+        (
+            ak::slice_from_raw_parts(request.request_body_form_data, request.request_body_form_data_count)
+                .iter()
+                .map(|bytes| bytes.as_slice())
+                .collect::<Vec<_>>(),
+            request.request_body_bytes.as_slice(),
+            request.request_body_error.as_slice(),
+        )
+    };
+    if !request.has_request_body_form_data && !request.has_request_body_bytes && error.is_empty() {
+        return None;
+    }
+    RequestBody::from_parts(
+        request.has_request_body_form_data.then_some(form_data.as_slice()),
+        request.has_request_body_bytes.then_some(bytes),
+        request.request_body_size,
+        (!error.is_empty()).then_some(error),
+    )
 }
 
 /// As web_extensions_extension_web_navigation_recipients().
@@ -2144,6 +2255,12 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_recipients(
                 headers_of(request.response_headers, request.response_header_count),
             )
         };
+        // SAFETY: The caller lends the bytes.
+        let request_body = unsafe { request_body_of(request) }.map(|request_body| {
+            web_request::request_body_json(&request_body, &|bytes| {
+                String::from_utf16_lossy(&ak::encode_base64(bytes, ak::Base64Alphabet::Base64, false).to_utf16())
+            })
+        });
         let request = RequestInfo {
             web_request_id: request.web_request_id,
             url: &url,
@@ -2160,6 +2277,7 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_recipients(
             parent_frame_id: request.parent_frame_id,
             redirect_url: (!redirect_url.is_empty()).then_some(redirect_url.as_str()),
             error: (!error.is_empty()).then_some(error.as_str()),
+            request_body: request_body.as_ref(),
         };
         for recipient in web_requests.recipients(&event, &request) {
             let (namespace_id, local_id) = recipient.document;
@@ -2170,7 +2288,8 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_recipients(
     });
 }
 
-/// Calls `on_header` with each header that replaces those of the request, and then `on_response`. See
+/// Calls `on_header` with each header that replaces those of the request, `on_credentials` with the credentials that
+/// answer onAuthRequired, if any, and then `on_response`. See
 /// web_request::parse_blocking_response().
 ///
 /// # Safety
@@ -2188,6 +2307,7 @@ pub unsafe extern "C" fn web_extensions_extension_parse_blocking_response(
     on_header: unsafe extern "C" fn(ctx: *mut c_void, name: FfiBytes, value: FfiBytes),
     on_data_response: unsafe extern "C" fn(ctx: *mut c_void, mime_type: FfiBytes, body: FfiBytes),
     on_refused_data_redirect: unsafe extern "C" fn(ctx: *mut c_void, reason: FfiBytes, resource_type: FfiBytes),
+    on_credentials: unsafe extern "C" fn(ctx: *mut c_void, username: FfiBytes, password: FfiBytes),
     on_response: unsafe extern "C" fn(ctx: *mut c_void, cancel: bool, redirect_url: FfiBytes, has_headers: bool),
 ) {
     abort_on_panic(|| {
@@ -2252,6 +2372,16 @@ pub unsafe extern "C" fn web_extensions_extension_parse_blocking_response(
                     ctx,
                     FfiBytes::from_slice(reason.as_bytes()),
                     FfiBytes::from_slice(known_type.as_bytes()),
+                );
+            }
+        }
+        if let Some(credentials) = &response.credentials {
+            // SAFETY: The caller passes a callback for `ctx`.
+            unsafe {
+                on_credentials(
+                    ctx,
+                    FfiBytes::from_slice(credentials.username.as_bytes()),
+                    FfiBytes::from_slice(credentials.password.as_bytes()),
                 );
             }
         }
@@ -2757,6 +2887,7 @@ pub enum FfiTabsActionKind {
     OpenWindow,
     ChangeWindow,
     RemoveWindow,
+    Search,
 }
 
 /// A move of a tab that the UI does, see tabs::TabMove.
@@ -2788,8 +2919,11 @@ pub struct FfiTabsAction {
     /// The tabs that Remove closes, or that an Error names as ones that the Hub does not know.
     pub tab_ids: *const u64,
     pub tab_id_count: usize,
-    /// The JSON of a Result, the message of an Error, or the JSON of the message that DeliverMessage sends.
+    /// The JSON of a Result, the message of an Error, the JSON of the message that DeliverMessage sends, or the text
+    /// that Search searches for.
     pub string: FfiBytes,
+    /// The name of the search engine that Search uses, or empty for the default one.
+    pub search_engine: FfiBytes,
     /// The scripts or the style sheets of ExecuteScript, InsertCss and RemoveCss, and the frames that they go into,
     /// see tabs::Injection.
     pub files: *const FfiInjectionFile,
@@ -2988,6 +3122,7 @@ pub unsafe extern "C" fn web_extensions_extension_handle_tabs_request(
             tab_ids: std::ptr::null(),
             tab_id_count: 0,
             string: FfiBytes::from_slice(&[]),
+            search_engine: FfiBytes::from_slice(&[]),
             files: std::ptr::null(),
             file_count: 0,
             frame_ids: std::ptr::null(),
@@ -3103,6 +3238,12 @@ pub unsafe extern "C" fn web_extensions_extension_handle_tabs_request(
                     action.pinned = i8::from(*pinned);
                     action.window_key = *key;
                 }
+            }
+            Ok(tabs::Action::Search { text, engine, tab_id }) => {
+                action.kind = FfiTabsActionKind::Search;
+                action.string = FfiBytes::from_slice(text.as_bytes());
+                action.search_engine = FfiBytes::from_slice(engine.as_deref().unwrap_or_default().as_bytes());
+                action.tab_id = tab_id.unwrap_or(0);
             }
             Ok(tabs::Action::Ui(request)) => match request {
                 tabs::UiRequest::MoveTabs(_) => {
@@ -3605,4 +3746,188 @@ mod tests {
     fn text_of_extensions_reaches_the_terminal_without_control_characters() {
         assert_eq!(super::terminal_text("bad\u{1b}[2Jname\nnext"), "bad[2Jname next");
     }
+}
+
+/// Whether the manifest of the extension grants it the API permission with the name.
+///
+/// # Safety
+/// `extension` must be live, and the name must lend its bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_has_api_permission(extension: &FfiExtension, name: FfiBytes) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let name = unsafe { name.to_string_lossy() };
+        extension.extension.manifest.permissions.has(&name)
+    })
+}
+
+fn arguments_of(arguments_json: &str) -> Result<Vec<Value>, String> {
+    match serde_json::from_str::<Value>(arguments_json) {
+        Ok(Value::Array(arguments)) => Ok(arguments),
+        _ => Err("The arguments are not an array".to_owned()),
+    }
+}
+
+/// What history.search() asks the UI for, see history::Search.
+type OnHistorySearch =
+    unsafe extern "C" fn(ctx: *mut c_void, text: FfiBytes, start_time: i64, end_time: i64, max_results: u32);
+
+/// Reads a call of history.search() with the arguments, a JSON array, at the time `now`, in milliseconds since the
+/// epoch. Calls `on_search` with what to ask the UI for, or `on_error` with the error of the call.
+///
+/// # Safety
+/// `extension` must be live, the arguments must lend their bytes for the call, and the callbacks must be safe to call
+/// with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_history_search(
+    extension: &FfiExtension,
+    arguments_json: FfiBytes,
+    now: i64,
+    ctx: *mut c_void,
+    on_search: OnHistorySearch,
+    on_error: OnString,
+) {
+    abort_on_panic(|| {
+        if !extension.extension.manifest.permissions.has("history") {
+            report(ctx, on_error, "The extension does not have the history permission");
+            return;
+        }
+        // SAFETY: The caller lends the bytes.
+        let arguments_json = unsafe { arguments_json.to_string_lossy() };
+        match arguments_of(&arguments_json).and_then(|arguments| history::search(&arguments, now)) {
+            // SAFETY: The caller passes a callback that is safe to call with `ctx`, and the text outlives the call.
+            Ok(search) => unsafe {
+                on_search(
+                    ctx,
+                    FfiBytes::from_slice(search.text.as_bytes()),
+                    search.start_time,
+                    search.end_time,
+                    search.max_results,
+                );
+            },
+            Err(error) => report(ctx, on_error, &error),
+        }
+    });
+}
+
+/// Calls `on_result` with the result of history.search(), see history::search_result().
+///
+/// # Safety
+/// The pages must lend their bytes for the call, and `on_result` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_history_search_result(
+    pages_json: FfiBytes,
+    max_results: u32,
+    ctx: *mut c_void,
+    on_result: OnString,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let pages_json = unsafe { pages_json.to_string_lossy() };
+        report(ctx, on_result, &history::search_result(&pages_json, max_results));
+    });
+}
+
+/// Calls `on_event` with the arguments of history.onVisited, see history::visited_event(), if there are any.
+///
+/// # Safety
+/// The page must lend its bytes for the call, and `on_event` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_history_visited_event(
+    page_json: FfiBytes,
+    ctx: *mut c_void,
+    on_event: OnString,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let page_json = unsafe { page_json.to_string_lossy() };
+        if let Some(arguments) = history::visited_event(&page_json) {
+            report(ctx, on_event, &arguments);
+        }
+    });
+}
+
+/// Calls `on_event` with the arguments of history.onVisitRemoved, see history::visit_removed_event(), for the URLs,
+/// a JSON array of strings.
+///
+/// # Safety
+/// The URLs must lend their bytes for the call, and `on_event` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_history_visit_removed_event(
+    all_history: bool,
+    urls_json: FfiBytes,
+    ctx: *mut c_void,
+    on_event: OnString,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let urls_json = unsafe { urls_json.to_string_lossy() };
+        let urls: Vec<String> = serde_json::from_str(&urls_json).unwrap_or_default();
+        report(ctx, on_event, &history::visit_removed_event(all_history, &urls));
+    });
+}
+
+/// Checks a call of the function of the bookmarks API with the arguments, a JSON array, before the Hub asks the UI for
+/// the bookmarks. Calls `on_error` with the error of the call, if it has one.
+///
+/// # Safety
+/// `extension` must be live, the strings must lend their bytes for the call, and `on_error` must be safe to call with
+/// `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_bookmarks_check(
+    extension: &FfiExtension,
+    function: FfiBytes,
+    arguments_json: FfiBytes,
+    ctx: *mut c_void,
+    on_error: OnString,
+) {
+    abort_on_panic(|| {
+        if !extension.extension.manifest.permissions.has("bookmarks") {
+            report(ctx, on_error, "The extension does not have the bookmarks permission");
+            return;
+        }
+        // SAFETY: The caller lends the bytes.
+        let (function, arguments_json) = unsafe { (function.to_string_lossy(), arguments_json.to_string_lossy()) };
+        if let Err(error) = arguments_of(&arguments_json).and_then(|arguments| bookmarks::check(&function, &arguments))
+        {
+            report(ctx, on_error, &error);
+        }
+    });
+}
+
+/// Runs a call of the function of the bookmarks API with the arguments, a JSON array, on the bookmarks that the UI
+/// gave, see bookmarks::handle(). Calls `on_answer` with the JSON of the result, or with the error of the call.
+///
+/// # Safety
+/// The strings must lend their bytes for the call, and `on_answer` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_bookmarks_result(
+    function: FfiBytes,
+    arguments_json: FfiBytes,
+    items_json: FfiBytes,
+    ctx: *mut c_void,
+    on_answer: unsafe extern "C" fn(ctx: *mut c_void, is_error: bool, string: FfiBytes),
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let (function, arguments_json) = unsafe { (function.to_string_lossy(), arguments_json.to_string_lossy()) };
+        // NB: The bookmarks are bounded before they are read.
+        if items_json.length > bookmarks::MAX_TREE_JSON_LENGTH {
+            let message = "The bookmarks cannot be read";
+            // SAFETY: The caller passes a callback that is safe to call with `ctx`.
+            unsafe { on_answer(ctx, true, FfiBytes::from_slice(message.as_bytes())) };
+            return;
+        }
+        // SAFETY: The caller lends the bytes.
+        let items_json = unsafe { items_json.to_string_lossy() };
+        let answer = arguments_of(&arguments_json)
+            .and_then(|arguments| bookmarks::handle(&function, &arguments, &items_json))
+            .map(|result| result.to_string());
+        let (is_error, string) = match &answer {
+            Ok(json) => (false, json),
+            Err(error) => (true, error),
+        };
+        // SAFETY: The caller passes a callback that is safe to call with `ctx`, and the string outlives the call.
+        unsafe { on_answer(ctx, is_error, FfiBytes::from_slice(string.as_bytes())) };
+    });
 }

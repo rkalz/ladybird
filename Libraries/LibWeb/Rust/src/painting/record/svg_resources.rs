@@ -5,6 +5,7 @@
  */
 
 use crate::css::css_pixels::CssPixelRect;
+use crate::layout::fragment_tree::SvgMarkerPlacement;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::commands::ContextRef;
@@ -40,6 +41,13 @@ pub(crate) struct SvgResourceWalk {
 
 fn affine_of_matrix(matrix: libgfx_rust::FloatMatrix4x4) -> AffineTransform {
     matrix.extract_2d_affine()
+}
+
+// Both spaces record in user units scaled by the device pixel ratio. That scale cancels out of the linear part.
+fn scale_affine_for_device_pixels(mut transform: AffineTransform, device_scale: f32) -> AffineTransform {
+    transform.values[4] *= device_scale;
+    transform.values[5] *= device_scale;
+    transform
 }
 
 fn transformed_rect_clip(transform: AffineTransform, rect: FloatRect, clip: &ClipData) -> PendingInlineClip {
@@ -201,8 +209,8 @@ impl<O: Observer> PaintRecorder<'_, O> {
             AffineTransform::identity()
         };
         let device_scale = self.inputs.device_pixels_per_css_pixel as f32;
-        content_units_transform_in_recorded_space.values[4] *= device_scale;
-        content_units_transform_in_recorded_space.values[5] *= device_scale;
+        content_units_transform_in_recorded_space =
+            scale_affine_for_device_pixels(content_units_transform_in_recorded_space, device_scale);
         let mut target_to_enclosing_space = target_to_enclosing_space;
         if crate::painting::style_queries::is_clipped_as_css_box(self.source, target) {
             // A CSS box records in absolute layout pixels.
@@ -301,6 +309,37 @@ impl<O: Observer> PaintRecorder<'_, O> {
         );
     }
 
+    // https://svgwg.org/svg2-draft/painting.html#RenderingMarkers
+    pub(crate) fn paint_svg_markers(&mut self, placements: &[SvgMarkerPlacement]) {
+        let device_scale = self.inputs.device_pixels_per_css_pixel as f32;
+        for placement in placements {
+            let marker = placement.marker;
+
+            // https://drafts.csswg.org/css-transforms-1/#transform-function-lists
+            // NB: With markerUnits="strokeWidth", a zero stroke-width makes the placement transform non-invertible.
+            if crate::painting::paintable_geometry::svg_marker_viewport(self.source, marker).is_empty()
+                || placement.viewport_to_host.determinant() == 0.0
+            {
+                continue;
+            }
+
+            let mut viewport_to_recorded_space =
+                scale_affine_for_device_pixels(placement.viewport_to_host, device_scale);
+            if let Some(enclosing) = self.recorder.ambient_inline_transform() {
+                viewport_to_recorded_space = multiply_affine(enclosing, viewport_to_recorded_space);
+            }
+
+            let consumer_clip = self
+                .svg_resource_walk
+                .map_or_else(crate::painting::display_list::placement::extent_limit_rect, |walk| {
+                    walk.consumer_clip_rect
+                });
+
+            // The placement supplies the root transform. Paint the marker as ordinary SVG content.
+            self.walk_svg_resource(marker, viewport_to_recorded_space, false, false, consumer_clip);
+        }
+    }
+
     pub(crate) fn walk_svg_resource(
         &mut self,
         root: NodeSlotId,
@@ -372,6 +411,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
     ) {
         let walk = self
             .svg_resource_walk
+            .as_mut()
             .expect("resource content paints inside a resource walk");
         let (facts, svg_filter_bounds) = BoxFacts::gather_for_resource_content(
             self.source,
@@ -382,6 +422,20 @@ impl<O: Observer> PaintRecorder<'_, O> {
         if facts.is_hidden_by_empty_svg_mask_or_clip() {
             return;
         }
+        let is_resource_root = self
+            .source
+            .node_kind_if_live(svg_box)
+            .is_some_and(crate::layout::node_facts::kind_is_svg_resource_box);
+        if is_resource_root && let Some(clip) = facts.overflow_clip {
+            // NB: The walk bounds effect groups in the recording's space, outside any enclosing filter groups.
+            //     The transformed clip below still clips descendants to the exact shape of the viewport.
+            let transform = self
+                .recorder
+                .accumulated_inline_transform()
+                .expect("the resource walk installed its root transform");
+            walk.consumer_clip_rect = transform.map_rect(clip.rect);
+        }
+        let walk = *walk;
         self.recorder.set_accumulated_visual_context(walk.enclosing_context);
 
         let mut to_enclosing_space = parent_to_enclosing_space;
@@ -393,11 +447,10 @@ impl<O: Observer> PaintRecorder<'_, O> {
         }
 
         let clip_path_depth = self.recorder.ambient_inline_clip_depth();
+        // FIXME: Support clip-path on markers. Use the content bounds and viewBox transform for basic shapes,
+        //        and build and lay out the referenced <clipPath> for url(...).
         if let Some((path, _, winding_rule)) = &facts.clip_path
-            && !self
-                .source
-                .node_kind_if_live(svg_box)
-                .is_some_and(crate::layout::node_facts::kind_is_svg_resource_box)
+            && !is_resource_root
         {
             self.recorder
                 .push_ambient_inline_clips(&[PendingInlineClip::intersecting_path(
@@ -431,12 +484,10 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 svg_box,
             )
         {
-            let mut content_units_transform =
+            let content_units_transform =
                 crate::painting::svg_masking::object_bounding_box_content_units_transform(self.source, svg_box);
             let device_scale = self.inputs.device_pixels_per_css_pixel as f32;
-            content_units_transform.values[4] *= device_scale;
-            content_units_transform.values[5] *= device_scale;
-            if let Some(inverse) = content_units_transform.inverse() {
+            if let Some(inverse) = scale_affine_for_device_pixels(content_units_transform, device_scale).inverse() {
                 masks_to_enclosing_space = multiply_affine(masks_to_enclosing_space, inverse);
             }
         }

@@ -23,6 +23,7 @@
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/WebExtensions/ContentScripts.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/Forward.h>
 
@@ -150,6 +151,15 @@ struct ExtensionFrame {
     bool error_occurred { false };
 };
 
+// The body of a request, for onBeforeRequest, as RequestServer read it: the names and values of a form in turn, or the
+// first bytes of the body, of size in all, or why the form could not be read.
+struct ExtensionWebRequestBody {
+    Optional<Vector<ByteString>> form_data;
+    Optional<ByteBuffer> bytes;
+    u64 size { 0 };
+    Optional<ByteString> error;
+};
+
 // A request that the webRequest listeners of extensions may see.
 struct ExtensionWebRequest {
     u64 id { 0 };
@@ -179,6 +189,8 @@ struct ExtensionWebRequest {
     bool is_of_background_page { false };
     // The child process that made the request, as the Hub knows it from the connection, if any.
     Optional<u64> child_id_of_requester {};
+    // The body of the request, for onBeforeRequest, if a listener asked for it.
+    Optional<ExtensionWebRequestBody> request_body {};
 };
 
 // What a blocking webRequest listener asked for.
@@ -194,6 +206,10 @@ struct ExtensionBlockingResponse {
     // The headers that replace those of the request, for onBeforeSendHeaders, or of the response, for
     // onHeadersReceived.
     Optional<Vector<HTTP::Header>> headers;
+    // The user name and the password that answer onAuthRequired. They are secrets: never logged, nor sent to a process
+    // of pages.
+    Optional<ByteString> username;
+    Optional<ByteString> password;
 };
 
 // A tab, as the Hub describes it to the tabs API of extensions.
@@ -256,10 +272,14 @@ struct ExtensionTabsAction {
         OpenWindow,
         ChangeWindow,
         RemoveWindow,
+        Search,
     };
     Kind kind { Kind::Error };
-    // The JSON of a Result, the message of an Error, or the JSON of the message of DeliverMessage.
+    // The JSON of a Result, the message of an Error, the JSON of the message of DeliverMessage, or the text that Search
+    // searches for.
     String string;
+    // The search engine that Search uses, if not the default one.
+    Optional<String> search_engine;
     u64 tab_id { 0 };
     Optional<URL::URL> url;
     Optional<bool> active;
@@ -394,6 +414,21 @@ public:
     ExtensionCookiesAnswer handle_cookies_request(StringView function_name, StringView arguments_json, StringView cookies_json, ReadonlySpan<u64> tab_ids) const;
     ExtensionAPIAnswer cookies_set_result(StringView cookie_json, StringView stored_cookie_json) const;
     bool has_cookie_access() const;
+
+    bool has_api_permission(StringView name) const;
+    // What a call of history.search() with the arguments asks the UI for, see ExtensionPlaces.h, or the error of the call.
+    ErrorOr<ExtensionHistorySearch, String> history_search(StringView arguments_json) const;
+    // The result of history.search(), from the JSON array of the pages that the UI found.
+    static String history_search_result(StringView pages_json, u32 max_results);
+    // The arguments of history.onVisited for the page, as JSON, if it is one that the event tells of.
+    static Optional<String> history_visited_event(StringView page_json);
+    // The arguments of history.onVisitRemoved for the URLs, a JSON array, or for all history.
+    static String history_visit_removed_event(bool all_history, StringView urls_json);
+    // The error of a call of the function of the bookmarks API with the arguments, if it has one before the bookmarks
+    // are read.
+    Optional<String> bookmarks_check(StringView function_name, StringView arguments_json) const;
+    // The answer to the call, on the bookmarks that the UI gave, as the JSON of its items.
+    static ExtensionAPIAnswer bookmarks_result(StringView function_name, StringView arguments_json, StringView items_json);
     // The JSON of the arguments of cookies.onChanged for a change of the cookie, if the extension sees it.
     // The arguments of the onChange event of the setting, "namespace.name", if the extension may read it.
     Optional<String> setting_change_event(StringView setting) const;
@@ -411,6 +446,11 @@ public:
     // The match patterns of the URLs whose requests a webRequest listener of a page of the extension may see, or of
     // more URLs.
     Vector<String> web_request_url_patterns() const;
+    // The match patterns of the URLs of the requests whose body an onBeforeRequest listener of a page of the extension
+    // reads, or of more URLs.
+    Vector<String> web_request_body_url_patterns() const;
+    // Whether webRequest.filterResponseData() of the extension may filter the response to a request to the URL.
+    bool may_filter_response(URL::URL const&) const;
     // Whether a blocking webRequest listener that the background page had in its last session matches the event of the
     // request to the URL, which then waits until that page added its listeners again. See
     // ExtensionRegistry::prime_web_request_listeners().

@@ -112,9 +112,9 @@ impl Range {
     }
 }
 
-struct Ranges<'a> {
+struct Ranges<'a, 'd> {
     graph: &'a Graph<'a>,
-    dominators: &'a Dominators<'a>,
+    dominators: &'a Dominators<'d>,
     /// The block of each phi.
     phi_blocks: &'a ZoneMap<'a, NodeId, BlockId>,
     /// The ranges of entering counters that checks added where they enter
@@ -123,7 +123,7 @@ struct Ranges<'a> {
     known: ZoneMap<'a, NodeId, Option<Range>>,
 }
 
-impl Ranges<'_> {
+impl Ranges<'_, '_> {
     fn of(&mut self, value: NodeId) -> Option<Range> {
         if let Some(range) = self.assumed.get(&value) {
             return Some(*range);
@@ -526,7 +526,7 @@ fn entering_counters<'w>(
     entering
 }
 
-pub fn run(graph: &mut Graph, work: &Zone) {
+pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
     let mut phi_blocks = ZoneMap::new_in(work);
     let mut checks = ZoneVec::new_in(work);
     let mut shifts = ZoneVec::new_in(work);
@@ -581,7 +581,7 @@ pub fn run(graph: &mut Graph, work: &Zone) {
     if checks.is_empty() && shifts.is_empty() && arithmetic.is_empty() {
         return;
     }
-    let dominators = &Dominators::of(graph, work);
+    dominators.ensure_numbered(graph);
     let entering = entering_counters(graph, dominators, &phi_blocks, work);
     let mut ranges = Ranges {
         graph,

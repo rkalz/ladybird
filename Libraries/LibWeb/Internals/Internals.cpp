@@ -951,8 +951,34 @@ static void for_each_select_picker_option(Vector<HTML::SelectItem> const& items,
                 for (auto const& option : group.items)
                     callback(option);
             },
+            [](HTML::DataListSuggestion const&) { },
             [](HTML::SelectItemSeparator const&) { });
     }
+}
+
+String Internals::data_list_suggestions()
+{
+    StringBuilder builder;
+    for (auto const& item : page().select_dropdown_items()) {
+        if (!item.has<HTML::DataListSuggestion>())
+            continue;
+        auto const& suggestion = item.get<HTML::DataListSuggestion>();
+        if (!builder.is_empty())
+            builder.append(", "sv);
+        if (suggestion.highlighted)
+            builder.append('*');
+        builder.append(suggestion.value);
+        if (!suggestion.label.is_empty())
+            builder.appendff(" ({})", suggestion.label);
+    }
+    return builder.to_string_without_validation();
+}
+
+void Internals::choose_data_list_suggestion(WebIDL::UnsignedLong index)
+{
+    auto const& items = page().select_dropdown_items();
+    if (index < items.size() && items[index].has<HTML::DataListSuggestion>())
+        page().select_dropdown_closed(page().select_dropdown_request_id(), items[index].get<HTML::DataListSuggestion>().id);
 }
 
 String Internals::select_picker_items()
@@ -967,6 +993,12 @@ String Internals::select_picker_items()
         builder.append(option.label);
     });
     return builder.to_string_without_validation();
+}
+
+GC::Ref<Geometry::DOMRect> Internals::last_select_picker_anchor()
+{
+    auto rect = page().last_select_dropdown_rect();
+    return Geometry::DOMRect::create(rect.x().to_double(), rect.y().to_double(), rect.width().to_double(), rect.height().to_double());
 }
 
 void Internals::choose_select_picker_item(Utf16String const& label)
@@ -2924,6 +2956,18 @@ GC::Ref<WebIDL::Promise> Internals::no_extension_event_waits_for_request(Utf16St
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
         page().client().page_did_request_extension_change_for_testing("wait-no-event"_string, url.to_utf8(), on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::change_history_for_testing(Utf16String const& action, Utf16String const& json)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        auto action_string = action.to_utf8();
+        if (!action_string.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv)) {
+            on_answer->function()("Unknown action"_string);
+            return;
+        }
+        page().client().page_did_request_extension_change_for_testing(action_string, json.to_utf8(), on_answer);
     });
 }
 

@@ -229,7 +229,7 @@ pub(crate) fn hyphen_inline_size_after(
     prepared: &PreparedInlineContent,
     item: &Item,
 ) -> CssPixels {
-    if item.type_ != ItemType::Text || item.length_in_node == 0 {
+    if !prepared.has_soft_hyphen || item.type_ != ItemType::Text || item.length_in_node == 0 {
         return CssPixels::default();
     }
     let text_content = context.pass.text_content(item.node);
@@ -596,6 +596,10 @@ impl Item {
         self.atomic_mut().box_cells = Some(box_cells);
     }
 
+    fn from_prepared_text(index: usize, item: &PreparedItem) -> Self {
+        Self::from_text(index, item, CssPixels::nearest_value_for_f32(item.shape().width()))
+    }
+
     fn from_text(item_index: usize, prepared_item: &PreparedItem, inline_size: CssPixels) -> Self {
         debug_assert_eq!(prepared_item.type_(), ItemType::Text);
         let mut item = Self::new(ItemType::Text, prepared_item.node(), item_index);
@@ -610,10 +614,15 @@ impl Item {
             }
         } else {
             let shape = prepared_item.shape();
-            line_box_fragment::TrailingWhitespace {
-                length_in_code_units: shape.trailing_whitespace_length_in_code_units(),
-                inline_size: CssPixels::nearest_value_for_f32(shape.trailing_whitespace_advance()),
-                ascii_inline_size: CssPixels::nearest_value_for_f32(shape.trailing_ascii_whitespace_advance()),
+            let length_in_code_units = shape.trailing_whitespace_length_in_code_units();
+            if length_in_code_units == 0 {
+                line_box_fragment::TrailingWhitespace::default()
+            } else {
+                line_box_fragment::TrailingWhitespace {
+                    length_in_code_units,
+                    inline_size: CssPixels::nearest_value_for_f32(shape.trailing_whitespace_advance()),
+                    ascii_inline_size: CssPixels::nearest_value_for_f32(shape.trailing_ascii_whitespace_advance()),
+                }
             }
         };
         item.is_collapsible_whitespace = prepared_item.has(PreparedItem::COLLAPSIBLE_WHITESPACE);
@@ -623,6 +632,15 @@ impl Item {
 
     pub(crate) fn border_box_inline_size(&self) -> CssPixels {
         self.border_start + self.padding_start + self.inline_size + self.padding_end + self.border_end
+    }
+
+    /// The extent of this item on its own, including its box edges.
+    pub(super) fn inline_extent(&self) -> CssPixels {
+        if self.carries_inline_box_edges() {
+            inline_extent([self])
+        } else {
+            self.inline_size
+        }
     }
 
     /// Whether the item carries the edges of any inline box it starts or ends.
@@ -650,19 +668,20 @@ impl Item {
         prepared: &PreparedInlineContent,
     ) -> bool {
         assert_eq!(self.type_, ItemType::Text);
-        if self.is_collapsible_whitespace {
+        if self.is_collapsible_whitespace || self.length_in_node == 0 {
             return true;
         }
         // A split item owns its glyphs and can be all whitespace even if the whole item wasn't.
-        // The chunker includes vertical tabs, so only use its answer to rule out whitespace.
-        if self.owned_glyph_run.is_none()
-            && self.length_in_node != 0
-            && !self
+        if self.owned_glyph_run.is_none() {
+            return self
                 .prepared_item(prepared)
-                .has(PreparedItem::TRAILING_WHITESPACE_IS_WHOLE_ITEM)
-        {
-            return false;
+                .has(PreparedItem::PRESERVED_ASCII_WHITESPACE);
         }
+        self.text_is_ascii_whitespace(context)
+    }
+
+    #[cold]
+    fn text_is_ascii_whitespace(&self, context: &inline_formatting_context::InlineFormattingContext<'_>) -> bool {
         let text = &context.pass.text_content(self.node).text;
         text[self.offset_in_node..self.offset_in_node + self.length_in_node]
             .iter()
@@ -671,20 +690,15 @@ impl Item {
 
     pub(crate) fn ends_in_ascii_space(&self, context: &inline_formatting_context::InlineFormattingContext<'_>) -> bool {
         assert_eq!(self.type_, ItemType::Text);
+        // A shape counts every ASCII space in its trailing whitespace. An item split off from it
+        // can end earlier, so check the text of such an item.
+        if self.owned_glyph_run.is_none() && self.trailing_whitespace.length_in_code_units == 0 {
+            return false;
+        }
         let text = &context.pass.text_content(self.node).text;
         text[self.offset_in_node..self.offset_in_node + self.length_in_node]
             .last()
             .is_some_and(|unit| is_ascii_space(*unit))
-    }
-
-    fn allows_overflow_break(
-        &self,
-        context: &inline_formatting_context::InlineFormattingContext<'_>,
-        prepared: &PreparedInlineContent,
-    ) -> bool {
-        self.type_ == ItemType::Text
-            && !self.is_whitespace(context, prepared)
-            && context.overflow_break_applies(self.node)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -931,7 +945,7 @@ impl Item {
             } else {
                 CssPixels::default()
             };
-            if inline_extent([&fragment]) + following > available {
+            if fragment.inline_extent() + following > available {
                 return chosen.unwrap_or(fragment);
             }
             chosen = Some(fragment);
@@ -1502,6 +1516,26 @@ impl PreparedInlineContent {
         if !context.atomic_items_are_right_to_left {
             context.bidi_paragraphs = self.bidi_paragraphs();
         }
+        // OPTIMIZATION: With only text and no inline boxes or tabs, every item takes its prepared width.
+        //               We can skip looking for atomic inlines and tracking box edges for each item.
+        if self.box_events.is_empty()
+            && self.tab_stops.is_empty()
+            && self.items.iter().all(|item| item.type_() == ItemType::Text)
+        {
+            let items = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| Item::from_prepared_text(index, item))
+                .collect::<Vec<_>>();
+            return InlineLevelIterator {
+                entered_box_model_nodes: Vec::new(),
+                empty_inline_boxes: Default::default(),
+                items: ItemQueue::Owned(items.into_iter()),
+                items_kept_for_looking_ahead: 0,
+                prepared: self,
+            };
+        }
         let atomic_fork_candidates = if atomic_sizing != AtomicInlineSizing::Contributions {
             context.atomic_inline_fork_candidates(&self.items)
         } else {
@@ -1676,7 +1710,7 @@ impl<'pass> InlineContentPreparer<'pass> {
                 if style.direction() == direction::RTL || style.unicode_bidi() != unicode_bidi::NORMAL {
                     return false;
                 }
-            } else if self.pass.text_content(node).may_require_bidi_processing {
+            } else if self.pass.text_content(node).features.may_require_bidi_processing {
                 return false;
             }
 
@@ -1805,7 +1839,7 @@ impl<'pass> InlineContentPreparer<'pass> {
         self.walks_within_item = false;
     }
 
-    fn enter_text_node(&self, text_node: Node, facts: NodeFacts<'pass>) -> TextNodeContext<'pass> {
+    fn enter_text_node(&mut self, text_node: Node, facts: NodeFacts<'pass>) -> TextNodeContext<'pass> {
         let style = self.style(self.pass.parent(text_node));
         let should_wrap_lines = style.text_wrap_mode() == text_wrap_mode::WRAP;
         let should_respect_linebreaks = bidi::preserves_newlines(style.white_space_collapse());
@@ -1833,9 +1867,13 @@ impl<'pass> InlineContentPreparer<'pass> {
         } else {
             0
         };
+        let content = self.pass.text_content(text_node);
+        // Where no text node in the paragraph holds a soft hyphen, line breaking
+        // needn't look up the text again to check for one at the end of each word.
+        self.buffers.has_soft_hyphen |= content.features.has_soft_hyphen;
         TextNodeContext {
             chunks,
-            text: &self.pass.text_content(text_node).text,
+            text: &content.text,
             next_chunk_index: 0,
             space_shape: None,
             independent_chunks_until,
@@ -2018,6 +2056,7 @@ impl<'pass> InlineContentPreparer<'pass> {
             shaped_start += tab_count;
             shaped_length -= tab_count;
             tab_stop = Some(PreparedTabStop {
+                item_index: u32::try_from(self.buffers.items.len()).expect("prepared item indices fit in 32 bits"),
                 tab_count: u32::try_from(tab_count).expect("tab counts fit in 32 bits"),
                 tab_inline_size,
                 zero_advance: text_font.glyph_width(b'0' as u32),
@@ -2101,9 +2140,12 @@ impl<'pass> InlineContentPreparer<'pass> {
             || (text_context.is_generated_for_pseudo_element && chunk.length == 0);
         if chunk.is_all_whitespace {
             flags |= PreparedItem::TRAILING_WHITESPACE_IS_WHOLE_ITEM;
-        }
-        if text_context.should_collapse_whitespace && chunk.is_all_whitespace && !generated_empty {
-            flags |= PreparedItem::COLLAPSIBLE_WHITESPACE;
+            if text_context.should_collapse_whitespace && !generated_empty {
+                flags |= PreparedItem::COLLAPSIBLE_WHITESPACE;
+            } else if !full_text[chunk.start()..chunk.start() + chunk.length()].contains(&0x0b) {
+                // The chunker's is_ascii_space() includes vertical tabs, unlike u8::is_ascii_whitespace().
+                flags |= PreparedItem::PRESERVED_ASCII_WHITESPACE;
+            }
         }
         let mut can_break_before = self.previous_chunk_can_break_after;
         // NB: Look for a soft wrap opportunity between the texts of two text nodes, which the chunker of either text
@@ -2198,9 +2240,6 @@ impl<'pass> InlineContentPreparer<'pass> {
         if let Some(tab_stop) = tab_stop {
             flags |= PreparedItem::TAB_STOP;
             self.buffers.tab_stops.push(tab_stop);
-            self.buffers
-                .tab_stop_items
-                .push(u32::try_from(self.buffers.items.len()).expect("prepared item indices fit in 32 bits"));
         }
         let font_index = self.buffers.index_of_font(font);
         self.buffers.note_language(text_node, text_context.language);
@@ -2369,8 +2408,7 @@ impl<'context> RunItemResolver<'_, 'context> {
             {
                 self.in_flow_item_count += 1;
                 self.inline_boxes_ending_with_item.clear();
-                let width = CssPixels::nearest_value_for_f32(prepared_item.shape().width());
-                items.push(Item::from_text(index, prepared_item, width));
+                items.push(Item::from_prepared_text(index, prepared_item));
                 continue;
             }
             if !self.pending_inline_edges.is_empty()
@@ -3024,12 +3062,12 @@ impl ItemQueue {
         }
     }
 
-    fn next(&mut self) -> Option<Item> {
+    fn take_next(&mut self) -> Item {
         match self {
-            Self::Owned(items) => items.next(),
+            Self::Owned(items) => items.next().expect("the queue still holds an item"),
             Self::Shared { items, next } => {
-                let item = items.get(*next).cloned();
-                *next += usize::from(item.is_some());
+                let item = items[*next].clone();
+                *next += 1;
                 item
             }
         }
@@ -3107,32 +3145,25 @@ impl InlineLevelIterator {
             return iterator;
         }
         let items = iterator.items.into_vec();
-        let shared_items: std::rc::Rc<[Item]> = items.as_slice().into();
+        // A run that laid out atomic inlines still needs its own queue. Otherwise
+        // give the items to the cache and use the shared queue from the first run.
+        let (shared_items, items) = if items.iter().any(|item| item.type_ == ItemType::Element) {
+            (std::rc::Rc::from(items.as_slice()), ItemQueue::Owned(items.into_iter()))
+        } else {
+            let shared: std::rc::Rc<[Item]> = items.into();
+            (shared.clone(), ItemQueue::Shared { items: shared, next: 0 })
+        };
         cache.items_by_block_container.borrow_mut().insert(
             containing_block,
             SharedInlineItems {
                 inline_basis,
-                items: shared_items.clone(),
+                items: shared_items,
                 entered_box_model_nodes: iterator.entered_box_model_nodes.as_slice().into(),
                 empty_inline_boxes: iterator.empty_inline_boxes.clone(),
                 prepared: iterator.prepared.clone(),
             },
         );
-        let laid_out_atomic_inlines = items.iter().any(|item| item.type_ == ItemType::Element);
-        Self {
-            entered_box_model_nodes: iterator.entered_box_model_nodes,
-            empty_inline_boxes: iterator.empty_inline_boxes,
-            items: if laid_out_atomic_inlines {
-                ItemQueue::Owned(items.into_iter())
-            } else {
-                ItemQueue::Shared {
-                    items: shared_items,
-                    next: 0,
-                }
-            },
-            items_kept_for_looking_ahead: 0,
-            prepared: iterator.prepared,
-        }
+        Self { items, ..iterator }
     }
 
     pub(crate) fn for_intrinsic_inline_size(
@@ -3150,11 +3181,16 @@ impl InlineLevelIterator {
             .resolve_items_for_run(context, atomic_sizing)
     }
 
-    pub(crate) fn next(&mut self) -> Option<Item> {
-        if self.items.as_slice().len() <= self.items_kept_for_looking_ahead {
-            return None;
-        }
-        self.items.next()
+    /// The next index among the original `item_count` items, unless all that remains
+    /// is for lookahead.
+    pub(super) fn next_item_index(&self, item_count: usize) -> Option<usize> {
+        let left = self.items.as_slice().len();
+        (left > self.items_kept_for_looking_ahead).then(|| item_count - left)
+    }
+
+    pub(super) fn take_next_item(&mut self) -> Item {
+        debug_assert!(self.items.as_slice().len() > self.items_kept_for_looking_ahead);
+        self.items.take_next()
     }
 
     pub(crate) fn entered_inline_boxes(&self) -> &[Node] {
@@ -3284,7 +3320,7 @@ impl InlineLevelIterator {
             None,
         );
         let content = match items.get(start) {
-            Some(item) if matches!(item.type_, ItemType::Element | ItemType::Ruby) => inline_extent([item]),
+            Some(item) if matches!(item.type_, ItemType::Element | ItemType::Ruby) => item.inline_extent(),
             Some(item) if item.type_ == ItemType::Text => {
                 sequence_inline_size(context, &self.prepared, &items[start..], true).unwrap_or_default()
             }
@@ -3321,31 +3357,47 @@ impl InlineLevelIterator {
             })
     }
 
-    pub(crate) fn unbreakable_run_inline_size(
+    pub(crate) fn unbreakable_text_run_inline_size(
         &self,
         context: &inline_formatting_context::InlineFormattingContext<'_>,
         item: &Item,
+        style: StyleValues,
         stop_at_overflow_breakable_text: bool,
     ) -> CssPixels {
         // A word with no internal break is the whole run if the next item wraps or is wrapping white space. Overflow
         // breaking stays on the segment-measuring path. The extent includes every inline edge, and the hyphen that a
         // soft hyphen at the item's end draws if the line breaks there.
-        if item.type_ == ItemType::Text
-            && item.trailing_whitespace.length_in_code_units == 0
+        debug_assert_eq!(item.type_, ItemType::Text);
+        if item.trailing_whitespace.length_in_code_units == 0
             && !item.has_soft_wraps(&self.prepared)
             && !item.is_whitespace(context, &self.prepared)
-            && (!stop_at_overflow_breakable_text || !context.overflow_break_applies(item.node))
+            && (!stop_at_overflow_breakable_text || !context.overflow_break_applies_to_style(style))
         {
             if let Some(next) = self.items().first()
                 && !next.can_break_before
             {
                 // Wrapping white space ends the sequence without a hyphen. It can still
                 // contribute to the extent under break-spaces or when it carries box edges.
-                if next.type_ == ItemType::Text
-                    && next.is_whitespace(context, &self.prepared)
-                    && next.text_style(context).text_wrap_mode() == text_wrap_mode::WRAP
-                {
-                    return sequence_inline_extent(context, &self.prepared, std::iter::once(item), Some(next));
+                if next.type_ == ItemType::Text && next.is_whitespace(context, &self.prepared) {
+                    let space_style = if next.node == item.node {
+                        style
+                    } else {
+                        next.text_style(context)
+                    };
+                    if space_style.text_wrap_mode() != text_wrap_mode::WRAP {
+                        return self.unbreakable_run_inline_size(context, item, stop_at_overflow_breakable_text);
+                    }
+                    // The word has no trailing whitespace, so only the following space
+                    // can hang. There's no need to find the last non-space in the run.
+                    let Some((space, hanging)) = whitespace_at_end_of_sequence(next, || space_style) else {
+                        return item.inline_extent();
+                    };
+                    if !item.carries_inline_box_edges() && !space.carries_inline_box_edges() {
+                        // With negative spacing the end of the word can be farther along than
+                        // the end of the space. A hanging space without edges was omitted above.
+                        return item.inline_size.max(item.inline_size + space.inline_size);
+                    }
+                    return inline_extent_without_removed_whitespace([(item, CssPixels::default()), (space, hanging)]);
                 }
             } else {
                 let hyphen = hyphen_ending_sequence(
@@ -3356,9 +3408,18 @@ impl InlineLevelIterator {
                     Some(item),
                     starts_line_content(self.items().iter()),
                 );
-                return inline_extent([item]) + hyphen;
+                return item.inline_extent() + hyphen;
             }
         }
+        self.unbreakable_run_inline_size(context, item, stop_at_overflow_breakable_text)
+    }
+
+    pub(crate) fn unbreakable_run_inline_size(
+        &self,
+        context: &inline_formatting_context::InlineFormattingContext<'_>,
+        item: &Item,
+        stop_at_overflow_breakable_text: bool,
+    ) -> CssPixels {
         let items = std::iter::once(item).chain(self.items());
         let (length, end) = sequence_length(
             context,
@@ -3427,7 +3488,7 @@ impl InlineLevelIterator {
             CssPixels::default()
         };
         sequence_inline_extent(context, &self.prepared, items.take(length).chain(prefix.as_ref()), None) + hyphen
-            - inline_extent([item])
+            - item.inline_extent()
     }
 
     /// The advance still needed to finish the grapheme when shaping splits it across items.
@@ -3479,11 +3540,18 @@ impl InlineLevelIterator {
     pub(crate) fn next_non_whitespace_text_allows_overflow_break(
         &self,
         context: &inline_formatting_context::InlineFormattingContext<'_>,
+        node: Node,
+        style: StyleValues,
     ) -> bool {
-        self.items
-            .as_slice()
-            .first()
-            .is_some_and(|item| item.allows_overflow_break(context, &self.prepared))
+        self.items().first().is_some_and(|item| {
+            item.type_ == ItemType::Text
+                && !item.is_whitespace(context, &self.prepared)
+                && if item.node == node {
+                    context.overflow_break_applies_to_style(style)
+                } else {
+                    context.overflow_break_applies(item.node)
+                }
+        })
     }
 
     pub(crate) fn fragmented_inlines_in_pre_order(
@@ -3517,6 +3585,20 @@ pub(crate) fn whitespace_and_sequence_inline_size(
         return None;
     }
     let (length, end) = sequence_length(context, prepared, items, false, false);
+    // A word between spaces usually has no trailing white space of its own. If the
+    // following space hangs without any edges, only the first space and the word
+    // contribute to the extent. There is no hyphen at a break before white space.
+    if length == 1
+        && end == SequenceEnd::Whitespace
+        && items[0].trailing_whitespace.length_in_code_units == 0
+        && !whitespace.collapses_into_preceding_space(prepared)
+        && !items[0].collapses_into_preceding_space(prepared)
+        && whitespace_at_end_of_sequence(&items[1], || items[1].text_style(context)).is_none()
+    {
+        let size = inline_extent([whitespace, &items[0]]);
+        return (size > whitespace.inline_extent()).then_some(size);
+    }
+
     let prefix =
         (end == SequenceEnd::SoftWrapInText).then(|| first_breakable_segment(context, prepared, &items[length], end));
     if length == 0 && prefix.is_none() {
@@ -3539,7 +3621,7 @@ pub(crate) fn whitespace_and_sequence_inline_size(
         last_line_content(items[..length].iter()),
         starts_line_content(items[length..].iter()),
     );
-    (size > inline_extent([whitespace])).then_some(size + hyphen)
+    (size > whitespace.inline_extent()).then_some(size + hyphen)
 }
 
 pub(crate) fn sequence_inline_size(
@@ -3727,6 +3809,19 @@ fn first_breakable_segment(
     cluster
 }
 
+/// The white space to measure after the sequence, and how much of its advance hangs.
+fn whitespace_at_end_of_sequence<'item, 'style>(
+    item: &'item Item,
+    style: impl FnOnce() -> StyleValues<'style>,
+) -> Option<(&'item Item, CssPixels)> {
+    // NB: Under white-space-collapse: break-spaces, white space takes up its room even at a line's end. White space that
+    //     collapses is never under break-spaces, so only preserved white space needs its style. And white space that
+    //     hangs and carries no box edges adds nothing, so it's left out of the measurement altogether.
+    let hangs = item.is_collapsible_whitespace || style().white_space_collapse() != white_space_collapse::BREAK_SPACES;
+    (!hangs || item.carries_inline_box_edges())
+        .then(|| (item, if hangs { item.inline_size } else { CssPixels::default() }))
+}
+
 /// The inline extent of `items`, without the white space that collapses or hangs at their end. `whitespace_after` is the
 /// white space that ends the sequence, if any: The line breaks after it, so the edges of the inline boxes it starts or
 /// ends are on the line too, while the white space itself collapses or hangs there.
@@ -3754,15 +3849,8 @@ fn sequence_inline_extent<'item>(
             last_content = Some((index, whitespace.inline_size));
         }
     }
-    // NB: Under white-space-collapse: break-spaces, white space takes up its room even at a line's end. White space that
-    //     collapses is never under break-spaces, so only preserved white space needs its style. And white space that
-    //     hangs and carries no box edges adds nothing, so it's left out of the measurement altogether.
-    let whitespace_after = whitespace_after.and_then(|item| {
-        let hangs = item.is_collapsible_whitespace
-            || item.text_style(context).white_space_collapse() != white_space_collapse::BREAK_SPACES;
-        (!hangs || item.carries_inline_box_edges())
-            .then(|| (item, if hangs { item.inline_size } else { CssPixels::default() }))
-    });
+    let whitespace_after =
+        whitespace_after.and_then(|item| whitespace_at_end_of_sequence(item, || item.text_style(context)));
     inline_extent_without_removed_whitespace(
         items
             .enumerate()

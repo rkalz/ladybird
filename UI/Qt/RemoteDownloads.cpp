@@ -28,6 +28,7 @@ static RemoteDownloads::Download download_from(Hub::DownloadState const& state)
         .total_size = state.total_size,
         .error = state.error,
         .can_resume = state.can_resume,
+        .can_retry = state.can_retry,
         .connection_count = state.connection_count,
         .bytes_per_second = state.bytes_per_second,
         .is_waiting_to_retry = state.is_waiting_to_retry,
@@ -118,6 +119,11 @@ void RemoteDownloads::resume_download(u64 id)
     HubConnection::the().async_resume_download(id);
 }
 
+void RemoteDownloads::retry_download(u64 id)
+{
+    HubConnection::the().async_retry_download(id);
+}
+
 void RemoteDownloads::open_path(ByteString const& path, StringView error_message)
 {
     if (auto path_string = String::from_byte_string(path); !path_string.is_error())
@@ -141,6 +147,11 @@ void RemoteDownloads::show_in_folder(u64 id)
     if (!download.has_value() || download->status != WebView::FileDownloader::DownloadStatus::Completed)
         return;
     open_path(download->destination.dirname(), "Unable to show downloaded file: path cannot be represented by this frontend"sv);
+}
+
+void RemoteDownloads::remove_inactive_download(u64 id)
+{
+    HubConnection::the().async_remove_inactive_download(id);
 }
 
 void RemoteDownloads::prune_inactive_downloads(WebView::IsPrivate is_private)

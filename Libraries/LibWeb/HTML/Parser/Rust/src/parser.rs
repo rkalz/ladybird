@@ -4366,7 +4366,12 @@ impl TreeBuilder {
     fn appropriate_place_for_inserting_node(&self, override_target: Option<usize>) -> AdjustedInsertionLocation {
         // 1. Let targetParent be overrideTarget if it is not null; otherwise the current node.
         let target = override_target.unwrap_or_else(|| self.current_node_handle());
-        let Some(target_node) = self.stack_of_open_elements.iter().find(|node| node.handle == target) else {
+        // OPTIMIZATION: Without an override the target is already at the top of the stack.
+        let target_node = match override_target {
+            None => self.stack_of_open_elements.last(),
+            Some(_) => self.stack_of_open_elements.iter().find(|node| node.handle == target),
+        };
+        let Some(target_node) = target_node else {
             return AdjustedInsertionLocation {
                 parent: target,
                 offset: if target == 0 { 0 } else { APPEND_CHILD_OFFSET },
@@ -4463,12 +4468,16 @@ impl TreeBuilder {
         //           return (patchInsertionTarget, targetParent's insertion end marker).
         // FIXME: 8. Return (patchInsertionTarget, null).
         // NB: Templates currently always use their template contents; content-patching insertion targets are not stored.
-        if let Some(node) = self
-            .stack_of_open_elements
-            .iter()
-            .find(|node: &&StackNode| node.handle == adjusted_insertion_location.parent)
-            && let Some(template_content) = node.template_content
-        {
+        let parent = adjusted_insertion_location.parent;
+        let template_content = if parent == target {
+            target_node.template_content
+        } else {
+            self.stack_of_open_elements
+                .iter()
+                .find(|node| node.handle == parent)
+                .and_then(|node| node.template_content)
+        };
+        if let Some(template_content) = template_content {
             adjusted_insertion_location.parent = template_content;
             adjusted_insertion_location.offset = APPEND_CHILD_OFFSET;
         }
@@ -5296,7 +5305,7 @@ fn adjusted_foreign_tag_name(tag_name: &HtmlName, namespace_: RustFfiHtmlNamespa
     // If the adjusted current node is an element in the SVG namespace, and the token's tag name is one of the ones in
     // the first column of the following table, change the tag name to the name given in the corresponding cell in the
     // second column.
-    let adjustments = [
+    static ADJUSTMENTS: &[(&str, &str)] = &[
         ("altglyph", "altGlyph"),
         ("altglyphdef", "altGlyphDef"),
         ("altglyphitem", "altGlyphItem"),
@@ -5335,7 +5344,7 @@ fn adjusted_foreign_tag_name(tag_name: &HtmlName, namespace_: RustFfiHtmlNamespa
         ("radialgradient", "radialGradient"),
         ("textpath", "textPath"),
     ];
-    adjustments
+    ADJUSTMENTS
         .iter()
         .find_map(|(name, adjusted_name)| tag_name.equals(name).then(|| HtmlName::from_utf8(adjusted_name)))
         .unwrap_or_else(|| tag_name.clone())
@@ -5356,7 +5365,7 @@ fn adjusted_foreign_attribute_name(
     let adjusted_name = if namespace_ == RustFfiHtmlNamespace::MathMl && attribute_name.equals("definitionurl") {
         HtmlName::from_utf8("definitionURL")
     } else if namespace_ == RustFfiHtmlNamespace::Svg {
-        let adjustments = [
+        static ADJUSTMENTS: &[(&str, &str)] = &[
             ("attributename", "attributeName"),
             ("attributetype", "attributeType"),
             ("basefrequency", "baseFrequency"),
@@ -5416,7 +5425,7 @@ fn adjusted_foreign_attribute_name(
             ("ychannelselector", "yChannelSelector"),
             ("zoomandpan", "zoomAndPan"),
         ];
-        adjustments
+        ADJUSTMENTS
             .iter()
             .find_map(|(name, adjusted_name)| attribute_name.equals(name).then(|| HtmlName::from_utf8(adjusted_name)))
             .unwrap_or_else(|| attribute_name.clone())

@@ -123,6 +123,12 @@ NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession
     };
 }
 
+void NetworkLoader::requester_did_close()
+{
+    m_requester_closed = true;
+    ExtensionWebRequests::requester_did_close(m_resource_requester_id);
+}
+
 bool NetworkLoader::content_blocking_applies_to(Web::Fetch::Engine::NetworkLoadRequest const& request) const
 {
     auto const& top_level_creation_url = request.top_level_creation_url();
@@ -197,7 +203,7 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load_over_the_
         headers_for_testing->set({ HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv });
         headers = headers_for_testing;
     }
-    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id());
+    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id(), request.allows_http_authentication());
     if (!protocol_request) {
         on_complete(false, {}, "Failed to start network request"sv, {});
         return nullptr;
@@ -280,6 +286,15 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
     if (!access.has_value()) {
         Core::deferred_invoke([on_complete = move(on_complete)] {
             on_complete(false, {}, "The extension has no such file"sv, {});
+        });
+        return;
+    }
+
+    // NB: A fetch that was stopped before this load started has closed its requester already, and nothing would retire
+    //     the event of the load. A load that waits for no listener has no event, so it goes on.
+    if (access != ExtensionResourceAccess::All && m_requester_closed) {
+        Core::deferred_invoke([on_complete = move(on_complete)] {
+            on_complete(false, {}, "The load was stopped"sv, {});
         });
         return;
     }
@@ -418,7 +433,7 @@ NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web
     fetch_params->set_has_response_body_transfer_lease(response_body == FetchController::ResponseBody::LeftInRequestServer);
     fetch_params->set_caller_processes_manual_redirects(manual_redirects == FetchController::ManualRedirects::Processed);
     auto controller = adopt_ref(*new FetchController(session, fetch_params, move(algorithms)));
-    controller->m_resource_requester_id = network_loader->resource_requester_id();
+    controller->m_network_loader = network_loader;
 
     // 9. If request's body is a byte sequence, then set request's body to request's body as a body.
     if (auto* buffer = request->body().get_pointer<ByteBuffer>())
@@ -498,8 +513,8 @@ FetchController::FetchController(BrowsingSession& session, NonnullRefPtr<Web::Fe
 
 FetchController::~FetchController()
 {
-    if (m_resource_requester_id.has_value())
-        ExtensionWebRequests::requester_did_close(*m_resource_requester_id);
+    if (m_network_loader)
+        m_network_loader->requester_did_close();
 }
 
 JsonValue FetchController::webdriver_bidi_network_response(Web::Fetch::Infrastructure::Response const& response)
@@ -698,8 +713,8 @@ void FetchController::cancel()
     m_cancelled = true;
     m_pending_redirect.clear();
     // NB: The wait of a navigation for the blocking listeners of extensions ends with it.
-    if (m_resource_requester_id.has_value())
-        ExtensionWebRequests::requester_did_close(*m_resource_requester_id);
+    if (m_network_loader)
+        m_network_loader->requester_did_close();
     m_fetch_params->control_block().set_state(Web::Fetch::Infrastructure::FetchControlBlock::State::Stopped);
     if (auto session = m_session.strong_ref())
         fetch_executor(*session).post(Web::Fetch::Engine::Command::Stop { m_fetch_id });

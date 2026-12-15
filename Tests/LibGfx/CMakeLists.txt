@@ -15,8 +15,13 @@ set(TEST_SOURCES
 
 list(APPEND TEST_SOURCES TestBitmapSequence.cpp TestShareableBitmap.cpp)
 
+if (HAS_VULKAN)
+    list(APPEND TEST_SOURCES TestVulkanContext.cpp)
+    target_link_libraries(TestLibGfx PRIVATE Vulkan::Vulkan)
+endif()
+
 if (USE_VULKAN_DMABUF_IMAGES)
-    list(APPEND TEST_SOURCES TestLinuxDmaBufFormat.cpp)
+    list(APPEND TEST_SOURCES TestDrmRenderNode.cpp TestLinuxDmaBufFormat.cpp)
 endif()
 
 # Imports images through IOSurfaces, and drives Metal, which only macOS has.

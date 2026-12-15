@@ -5029,16 +5029,13 @@ fn parse_white_space_shorthand(context: &ParseContext, values: &[ComponentValue]
     )))
 }
 
-fn parse_overflow_clip_margin_shorthand(
-    context: &ParseContext,
-    property: u16,
-    values: &[ComponentValue],
-) -> ParseOutcome {
+fn parse_common_value_shorthand(context: &ParseContext, property: u16, values: &[ComponentValue]) -> ParseOutcome {
     if !matches!(
         property,
         property_id::OVERFLOW_CLIP_MARGIN
             | property_id::OVERFLOW_CLIP_MARGIN_BLOCK
             | property_id::OVERFLOW_CLIP_MARGIN_INLINE
+            | property_id::MARKER
     ) {
         return ParseOutcome::NotHandled;
     }
@@ -6468,7 +6465,7 @@ fn parse_css_value_after_substitution_scan(
         if property_id == property_id::WHITE_SPACE {
             return parse_white_space_shorthand(context, values);
         }
-        let outcome = parse_overflow_clip_margin_shorthand(context, property_id, values);
+        let outcome = parse_common_value_shorthand(context, property_id, values);
         if !matches!(outcome, ParseOutcome::NotHandled) {
             return outcome;
         }

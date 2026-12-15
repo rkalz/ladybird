@@ -11,7 +11,9 @@
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
-#include <LibCore/EventLoopClock.h>
+#include <LibCore/EventLoopTimer.h>
+#include <LibCore/EventReceiver.h>
+#include <LibCore/TimeoutSet.h>
 #include <LibCore/Timer.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
@@ -268,38 +270,73 @@ TEST_CASE(zero_interval_repeating_timer)
     EXPECT_EQ(count, 5);
 }
 
-TEST_CASE(repeating_timer_keeps_cadence)
+namespace {
+
+class TimerOwner final : public Core::EventReceiver {
+    C_OBJECT(TimerOwner);
+};
+
+// A repeating timer in a TimeoutSet of its own, fired at chosen times rather than by an event loop.
+struct ManuallyFiredRepeatingTimer {
+    explicit ManuallyFiredRepeatingTimer(i64 interval_ms)
+    {
+        timer.owner = owner;
+        timer.interval = AK::Duration::from_milliseconds(interval_ms);
+        timer.should_reload = true;
+        timer.reload(start);
+        timeouts.schedule_absolute(&timer);
+    }
+
+    MonotonicTime at(i64 milliseconds) const { return start + AK::Duration::from_milliseconds(milliseconds); }
+    i64 next_deadline() const { return (timer.fire_time() - start).to_milliseconds(); }
+
+    Core::EventLoop loop;
+    NonnullRefPtr<TimerOwner> owner { TimerOwner::construct() };
+    MonotonicTime start { MonotonicTime::now() };
+    Core::EventLoopTimer timer;
+    Core::TimeoutSet timeouts;
+};
+
+}
+
+// A repeating timer that fires late stays on its original schedule, unless a whole interval has already passed.
+TEST_CASE(repeating_timer_reschedules_from_its_previous_deadline)
 {
-    Core::ControlledEventLoopClock clock { AK::Duration::from_milliseconds(3) };
+    ManuallyFiredRepeatingTimer repeating_timer { 10 };
+
+    EXPECT_EQ(repeating_timer.timeouts.fire_expired(repeating_timer.at(13)), 1uz);
+    EXPECT_EQ(repeating_timer.next_deadline(), 20);
+
+    EXPECT_EQ(repeating_timer.timeouts.fire_expired(repeating_timer.at(32)), 1uz);
+    EXPECT_EQ(repeating_timer.next_deadline(), 42);
+}
+
+TEST_CASE(zero_interval_repeating_timer_reschedules_for_the_next_pump)
+{
+    ManuallyFiredRepeatingTimer repeating_timer { 0 };
+
+    EXPECT_EQ(repeating_timer.timeouts.fire_expired(repeating_timer.at(0)), 1uz);
+    EXPECT(!repeating_timer.timeouts.next_timer_expiration().has_value());
+
+    repeating_timer.timeouts.absolutize_relative_timeouts(repeating_timer.at(1));
+    EXPECT_EQ(repeating_timer.next_deadline(), 1);
+    EXPECT(repeating_timer.timeouts.next_timer_expiration() == repeating_timer.at(1));
+}
+
+TEST_CASE(repeating_timer_does_not_fire_early)
+{
     Core::EventLoop loop;
     int count = 0;
-    auto start = Core::EventLoopClock::now();
+    auto start = MonotonicTime::now();
     auto timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [&] {
         if (++count == 20)
             loop.quit(0);
     });
     timer->start();
     loop.exec();
+    auto elapsed_ms = (MonotonicTime::now() - start).to_milliseconds();
     EXPECT_EQ(count, 20);
-    EXPECT_EQ(Core::EventLoopClock::now() - start, AK::Duration::from_milliseconds(20 * 10 + 3));
-}
-
-TEST_CASE(repeating_timer_that_falls_behind_skips_its_missed_ticks)
-{
-    Core::ControlledEventLoopClock clock;
-    Core::EventLoop loop;
-    auto start = Core::EventLoopClock::now();
-    Vector<i64> tick_times;
-    auto timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [&] {
-        tick_times.append((Core::EventLoopClock::now() - start).to_milliseconds());
-        if (tick_times.size() == 1)
-            clock.advance(AK::Duration::from_milliseconds(20));
-        if (tick_times.size() == 3)
-            loop.quit(0);
-    });
-    timer->start();
-    loop.exec();
-    EXPECT_EQ(tick_times, (Vector<i64> { 10, 30, 40 }));
+    EXPECT(elapsed_ms >= 190);
 }
 
 TEST_CASE(equal_deadlines_fire_in_registration_order)

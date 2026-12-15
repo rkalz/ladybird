@@ -132,7 +132,10 @@ interface Internals {
     [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {}, optional unsigned short modifiers = 0);
     undefined sendKey(HTMLElement target, DOMString keyName, optional unsigned short modifiers = 0, optional unsigned long repeatCount = 1);
     // The labels of the items the open select picker shows, joined by " | ", with a "*" before the selected ones.
+    DOMString dataListSuggestions();
+    undefined chooseDataListSuggestion(unsigned long index);
     DOMString selectPickerItems();
+    DOMRect lastSelectPickerAnchor();
     // Closes the open select picker by choosing its item with the given label, as the user would.
     undefined chooseSelectPickerItem(DOMString label);
     // The ID the open select picker gives its item with the given label, or 0 if it shows no such item.
@@ -444,6 +447,10 @@ interface Internals {
     // Resolves with the empty string once a request waits for the background page of an extension that starts.
     Promise<DOMString> extensionRequestHeldAtStart();
     Promise<DOMString> noExtensionEventWaitsForRequest(USVString url);
+    // Plays the part of the UI for the history and bookmarks that extensions read: "history-visit" with the JSON {url,
+    // title, time} records a visit of the page, "history-remove" with the JSON {url} removes the page, "bookmarks-set"
+    // with a JSON array of items sets the bookmarks. Resolves with the empty string, or with why it could not.
+    Promise<DOMString> changeHistoryForTesting(DOMString action, DOMString json);
     // How many speculative connections, lookups and prefetches this process made so far.
     unsigned long long speculativeRequestCount();
     // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
