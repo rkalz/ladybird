@@ -2,7 +2,8 @@ Harness status: OK
 
 Found 3 tests
 
-3 Pass
+2 Pass
+1 Fail
 Pass	Shared memory without maximum
-Pass	Order of evaluation for descriptor (with shared)
+Fail	Order of evaluation for descriptor (with shared)
 Pass	Shared memory

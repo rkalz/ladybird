@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        try {
+            // 1. Unshared Memory64 construction and grow()
+            const mem = new WebAssembly.Memory({ initial: 1n, maximum: 4n, address: "i64" });
+            println(`initial byteLength: ${mem.buffer.byteLength}`);
+            const prev = mem.grow(2n);
+            println(`grow(2n) returned: ${typeof prev} ${prev}`);
+            println(`after grow byteLength: ${mem.buffer.byteLength}`);
+
+            // 2. Type errors on mismatched AddressValue types
+            const checks = [
+                ["i64 with number initial", () => new WebAssembly.Memory({ initial: 1, address: "i64" })],
+                ["i64 with number maximum", () => new WebAssembly.Memory({ initial: 1n, maximum: 2, address: "i64" })],
+                ["i64 grow with number", () => mem.grow(1)],
+                ["i32 with bigint initial", () => new WebAssembly.Memory({ initial: 1n })],
+                ["i32 grow with bigint", () => new WebAssembly.Memory({ initial: 1 }).grow(1n)],
+            ];
+            for (const [label, fn] of checks) {
+                let threw = false;
+                try {
+                    fn();
+                } catch (e) {
+                    threw = e instanceof TypeError;
+                }
+                println(`${label}: ${threw}`);
+            }
+
+            // 3. Shared Memory64 with 16 GiB maximum (262144n pages) + Worker sharing
+            const sharedMem = new WebAssembly.Memory({
+                initial: 2n,
+                maximum: 262144n,
+                shared: true,
+                address: "i64",
+            });
+            println(`shared buffer constructor: ${sharedMem.buffer.constructor.name}`);
+            const sharedPrev = sharedMem.grow(1n);
+            println(`shared grow(1n): ${typeof sharedPrev} ${sharedPrev}, pages=${sharedMem.buffer.byteLength / 65536}`);
+
+            const view = new Int32Array(sharedMem.buffer);
+            Atomics.store(view, 0, 42);
+            const resizableBuf = sharedMem.toResizableBuffer();
+            println(`shared toResizableBuffer byteLength=${resizableBuf.byteLength}, maxByteLength=${resizableBuf.maxByteLength}`);
+            println(`shared resizable value=${Atomics.load(new Int32Array(resizableBuf), 0)}`);
+        } catch (e) {
+            println(`ERROR: ${e.name}: ${e.message}`);
+        }
+        done();
+    });
+</script>

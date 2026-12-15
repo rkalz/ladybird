@@ -50,20 +50,20 @@ pub(crate) struct Table {
 impl Wrappable for Table {}
 
 // https://webassembly.github.io/spec/js-api/#addressvaluetou64
-fn address_value_to_u64(vm: &Vm, value: Value, address64: bool) -> WebIdlResult<u64> {
+pub(crate) fn address_value_to_u64(vm: &Vm, value: Value, address64: bool) -> WebIdlResult<u64> {
     if address64 {
         let n = value.to_bigint(vm)?;
 
         return n
             .to_u64_if_exact()
-            .ok_or_else(|| Exception::type_error("The table address value is out of range"));
+            .ok_or_else(|| Exception::type_error("The address value is out of range"));
     }
 
     Ok(u64::from(to_unsigned_long_enforcing_range(vm, value)?))
 }
 
 // https://webassembly.github.io/spec/js-api/#u64toaddressvalue
-fn u64_to_address_value(vm: &Vm, value: u64, address64: bool) -> Value {
+pub(crate) fn u64_to_address_value(vm: &Vm, value: u64, address64: bool) -> Value {
     if address64 {
         return Value::from_bigint(BigInt::create_from_u64(vm, value));
     }

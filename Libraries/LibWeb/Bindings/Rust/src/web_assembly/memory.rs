@@ -26,20 +26,31 @@ use libjs_rust::api::{
 };
 use libwasm_engine::runtime::MemoryAddress;
 use libwasm_engine::runtime::memory::{MemoryInstance, SharedMemory};
-use libwasm_engine::types::{AddressType, Limits, MemoryType};
+use libwasm_engine::types::{AddressType as CoreAddressType, Limits, MemoryType};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_if_abi};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::world::BrandedCallContext;
-use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue, with_call_context};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::web_assembly::table::{AddressType, address_value_to_u64, u64_to_address_value};
 use crate::web_assembly::{Agent, EntityRef, PAGE_SIZE, host_object, set_host_object};
+
+const MEMORY32_MAX_PAGES: u64 = 1 << 16;
+const MEMORY64_MAX_PAGES: u64 = 1 << 18;
+
+fn max_pages_for_address_type(address_type: CoreAddressType) -> u64 {
+    match address_type {
+        CoreAddressType::I32 => MEMORY32_MAX_PAGES,
+        CoreAddressType::I64 => MEMORY64_MAX_PAGES,
+    }
+}
 
 /// https://webassembly.github.io/spec/js-api/#dictdef-memorydescriptor
 pub(crate) struct MemoryDescriptor {
-    pub(crate) initial: u32,
-    pub(crate) maximum: Option<u32>,
+    pub(crate) initial: StoredValue,
+    pub(crate) maximum: Option<StoredValue>,
     pub(crate) shared: bool,
+    pub(crate) address: Option<AddressType>,
 }
 
 #[derive(Trace)]
@@ -61,46 +72,59 @@ fn detach_key(vm: &Vm) -> Value {
 impl Memory {
     // https://webassembly.github.io/spec/js-api/#dom-memory-memory
     pub(crate) fn construct(cx: &BrandedCallContext<'_>, descriptor: MemoryDescriptor) -> WebIdlResult<Ref<Self>> {
+        let vm = cx.vm();
+
         // https://webassembly.github.io/threads/js-api/index.html#dom-memory-memory
-        // 1. Let initial be descriptor["initial"].
-        let initial = descriptor.initial;
+        // 1. If descriptor["address"] exists, let addrtype be descriptor["address"]; otherwise, let addrtype be "i32".
+        let address64 = descriptor.address == Some(AddressType::I64);
 
-        // 2. If descriptor["maximum"] exists, let maximum be descriptor["maximum"]; otherwise, let maximum be empty.
-        let maximum = descriptor.maximum;
+        // 2. Let initial be ? AddressValueToU64(descriptor["initial"], addrtype).
+        let initial = address_value_to_u64(vm, descriptor.initial.raw(), address64)?;
 
-        // 3. If maximum is not empty and maximum < initial, throw a RangeError exception.
+        // 3. If descriptor["maximum"] exists, let maximum be ? AddressValueToU64(descriptor["maximum"], addrtype);
+        //    otherwise, let maximum be empty.
+        let maximum = descriptor
+            .maximum
+            .map(|maximum| address_value_to_u64(vm, maximum.raw(), address64))
+            .transpose()?;
+
+        // 4. If maximum is not empty and maximum < initial, throw a RangeError exception.
         if maximum.is_some_and(|maximum| maximum < initial) {
             return Err(Exception::range_error("Initial is larger than maximum."));
         }
 
-        // 4. Let share be shared if descriptor["shared"] is true and unshared otherwise.
+        // 5. Let share be shared if descriptor["shared"] is true and unshared otherwise.
         let share = descriptor.shared;
 
-        // 5. If share is shared and maximum is empty, throw a TypeError exception.
+        // 6. If share is shared and maximum is empty, throw a TypeError exception.
         if share && maximum.is_none() {
             return Err(Exception::type_error("Maximum has to be specified for shared memory."));
         }
 
-        // 6. Let memtype be ({ min initial, max maximum }, share).
+        // 7. Let memtype be ({ min initial, max maximum }, addrtype, share).
         let memtype = MemoryType {
             limits: Limits {
-                min: u64::from(initial),
-                max: maximum.map(u64::from),
-                address_type: AddressType::I32,
+                min: initial,
+                max: maximum,
+                address_type: if address64 {
+                    CoreAddressType::I64
+                } else {
+                    CoreAddressType::I32
+                },
                 shared: share,
             },
         };
 
-        // 7. Let store be the surrounding agent's associated store.
-        // 8. Let (store, memaddr) be mem_alloc(store, memtype). If allocation fails, throw a RangeError exception.
-        // 9. Set the surrounding agent's associated store to store.
-        let memory = Agent::the(cx.vm())
+        // 8. Let store be the surrounding agent's associated store.
+        // 9. Let (store, memaddr) be mem_alloc(store, memtype). If allocation fails, throw a RangeError exception.
+        // 10. Set the surrounding agent's associated store to store.
+        let memory = Agent::the(vm)
             .store()
             .allocate_memory(memtype)
             .ok_or_else(|| Exception::range_error("Wasm Memory allocation failed"))?;
 
-        // 10. Initialize this from memaddr.
-        Ok(Self::initialize(cx.vm(), memory))
+        // 11. Initialize this from memaddr.
+        Ok(Self::initialize(vm, memory))
     }
 
     // https://webassembly.github.io/spec/js-api/#initialize-a-memory-object
@@ -188,11 +212,11 @@ impl Memory {
         realm: Gc<Realm>,
         max_size: u64,
     ) -> WebIdlResult<Gc<ArrayBuffer>> {
-        // 3. If maxsize > (65536 x 65536),
-        if max_size > 65536 * PAGE_SIZE {
+        let address_type = Agent::the(vm).store().memory(this.address()).ty.limits.address_type;
+        if max_size > max_pages_for_address_type(address_type) * PAGE_SIZE {
             // 1. Throw a RangeError exception.
             return Err(Exception::range_error(
-                "Maximum memory length exceeds 65536 * 65536 bytes",
+                "Maximum memory length exceeds the implementation limit",
             ));
         }
 
@@ -278,13 +302,23 @@ impl Memory {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-memory-grow
-    pub(crate) fn grow(this: &Ref<Self>, cx: &BrandedCallContext<'_>, delta: u32) -> WebIdlResult<u32> {
+    pub(crate) fn grow<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        delta: world::Value<'w>,
+    ) -> WebIdlResult<world::Value<'w>> {
+        let vm = cx.vm();
+        let address64 =
+            Agent::the(vm).store().memory(this.address()).ty.limits.address_type == CoreAddressType::I64;
+        let delta = address_value_to_u64(vm, delta.raw(), address64)?;
+
         // 1. Let memaddr be this.[[Memory]].
-        Self::grow_the_memory_buffer(*this, cx.vm(), u64::from(delta))
+        let previous_size = Self::grow_the_memory_buffer(*this, vm, delta)?;
+        Ok(u64_to_address_value(vm, previous_size, address64).to_world_value(cx))
     }
 
     // https://webassembly.github.io/spec/js-api/#grow-the-memory-buffer
-    fn grow_the_memory_buffer(this: Ref<Self>, vm: &Vm, delta: u64) -> WebIdlResult<u32> {
+    fn grow_the_memory_buffer(this: Ref<Self>, vm: &Vm, delta: u64) -> WebIdlResult<u64> {
         // 1. Let store be the surrounding agent's associated store.
         // 5. Set the surrounding agent's associated store to store.
         let previous_size = Agent::the(vm)
@@ -297,7 +331,7 @@ impl Memory {
 
         refresh_the_memory_buffer(vm, this);
 
-        Ok(previous_size as u32)
+        Ok(previous_size)
     }
 
     // https://webassembly.github.io/threads/js-api/index.html#dom-memory-tofixedlengthbuffer
@@ -365,13 +399,13 @@ impl Memory {
         // 3. Let memaddr be this.[[Memory]].
         // 4. Let store be the surrounding agent's associated store.
         // 5. Let memtype be mem_type(store, memaddr).
-        let maximum = Agent::the(vm).store().memory(this.address()).ty.limits.max;
+        let limits = Agent::the(vm).store().memory(this.address()).ty.limits;
 
         // 6. If memtype has a max,
         //        1. Let maxsize be the max value in memtype.
         // 7. Otherwise,
-        //        1. Let maxsize be 65536 x 65536.
-        let max_size = max_size_of_memory_buffer(maximum);
+        //        1. Let maxsize be the implementation limit for the address type.
+        let max_size = max_size_of_memory_buffer(limits);
 
         // 8. Let resizableBuffer be the result of creating a resizable memory buffer from memaddr and maxsize.
         let resizable_buffer = Self::create_a_resizable_memory_buffer(*this, vm, realm, max_size)?;
@@ -591,9 +625,12 @@ pub(crate) fn host_grow_shared_array_buffer(
     Ok(HandledByHost::Handled)
 }
 
-/// The maxsize of a memory buffer: that of a memory type with the maximum, or 65536 × 65536 without one.
-fn max_size_of_memory_buffer(maximum: Option<u64>) -> u64 {
-    maximum.unwrap_or(65536).saturating_mul(PAGE_SIZE)
+/// The maxsize of a memory buffer: that of a memory type with the maximum, or the implementation limit without one.
+fn max_size_of_memory_buffer(limits: Limits) -> u64 {
+    limits
+        .max
+        .unwrap_or_else(|| max_pages_for_address_type(limits.address_type))
+        .saturating_mul(PAGE_SIZE)
 }
 
 /// The shared memory that the SharedArrayBuffer is a buffer of, if it is one of a memory. That is so for the
@@ -620,12 +657,12 @@ pub(crate) fn buffer_of_shared_memory(
     fixed_byte_length: Option<usize>,
 ) -> Option<Gc<ArrayBuffer>> {
     let shared = SharedMemory::with_id(id)?;
-    let maximum = shared.ty().limits.max;
+    let limits = shared.ty().limits;
     // NB: The Memory object owns the storage of the buffer, and is how the agent grows the memory of a growable one.
     let memory = Memory::sharing(vm, shared);
     let Some(byte_length) = fixed_byte_length else {
-        let max_size = max_size_of_memory_buffer(maximum);
-        if max_size > 65536 * PAGE_SIZE {
+        let max_size = max_size_of_memory_buffer(limits);
+        if max_size > max_pages_for_address_type(limits.address_type) * PAGE_SIZE {
             return None;
         }
         // NB: The buffer is the [[BufferObject]] of the Memory object, as a resizable memory buffer is, so that the
@@ -703,7 +740,7 @@ impl Serializable for Memory {
                 Utf16String::from_utf8("WebAssembly.Memory is out of reach"),
             ));
         };
-        let max_size = max_size_of_memory_buffer(shared.ty().limits.max);
+        let max_size = max_size_of_memory_buffer(shared.ty().limits);
         let memory = Self::sharing(cx.vm(), shared);
         if !has_fixed_length_buffer {
             let buffer = Self::create_a_resizable_memory_buffer(memory, cx.vm(), cx.realm(), max_size)?;

@@ -1,0 +1,12 @@
+initial byteLength: 65536
+grow(2n) returned: bigint 1
+after grow byteLength: 196608
+i64 with number initial: true
+i64 with number maximum: true
+i64 grow with number: true
+i32 with bigint initial: true
+i32 grow with bigint: true
+shared buffer constructor: SharedArrayBuffer
+shared grow(1n): bigint 2, pages=3
+shared toResizableBuffer byteLength=196608, maxByteLength=17179869184
+shared resizable value=42
