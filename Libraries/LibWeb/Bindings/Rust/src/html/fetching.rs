@@ -34,9 +34,14 @@ use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
 use crate::domurl::url::parse_url;
+use crate::fetch::fetching::{
+    BodyIntent, FetchAlgorithms, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, UseParallelQueue, fetch,
+};
+use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::mime::legacy_extract_an_encoding;
 use crate::fetch::infrastructure::http::requests::{CppRequest, Destination, InitiatorType, ParserMetadata};
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
+use crate::fetch::infrastructure::http::responses::BodyBytes;
 use crate::fetch::request::{ReferrerPolicy, RequestCredentials, RequestMode, RequestPriority};
 use crate::fetch::response::is_ok_status;
 use crate::html::cors_setting_attribute::CORSSettingAttribute;
@@ -64,25 +69,20 @@ unsafe extern "C" {
     /// Runs the steps, an HTML::OnFetchScriptComplete, given the HTML::Script, or null.
     fn web_html_run_on_fetch_script_complete(on_complete: *mut c_void, script: *mut c_void);
 
-    /// Runs the perform the fetch hook, if it is not null, with the request and whether it is for a top level module, and
-    /// otherwise fetches the request, on a parallel queue if its caller pauses the event loop. Either runs
-    /// web_html_process_response_consume_body() with the cell.
-    fn web_html_fetch_script(
-        settings_object: *mut c_void,
-        request: *mut c_void,
+    /// Whether the scripts of the document of the settings object fail when their fetch is stopped.
+    fn web_html_settings_object_fails_stopped_script_fetches(settings_object: *mut c_void) -> bool;
+
+    /// Runs an HTML::PerformTheFetchHook. The last cell is that of a ProcessResponseConsumeBodySteps.
+    fn web_html_run_perform_fetch(
         perform_fetch: *mut c_void,
+        request: *mut c_void,
         is_top_level: bool,
-        pauses: bool,
         process_response_consume_body: *mut c_void,
     );
 
     /// Spins the event loop of the settings object, or else pauses it, until
     /// web_html_classic_worker_imported_script_has_response() is true for the cell.
-    fn web_html_wait_for_classic_worker_imported_script(
-        settings_object: *mut c_void,
-        spin: bool,
-        process_response_consume_body: *mut c_void,
-    );
+    fn web_html_wait_for_classic_worker_imported_script(settings_object: *mut c_void, spin: bool, fetch: *mut c_void);
 
     /// A potential-CORS request, which the caller gets a reference to.
     fn web_html_create_potential_cors_request(
@@ -240,68 +240,45 @@ impl Modulepreload {
     }
 }
 
-/// processResponseConsumeBody of the script fetching algorithms.
-#[derive(Trace)]
-enum ProcessResponseConsumeBody {
-    Classic(ClassicScriptFetch),
-    ClassicWorker(ClassicWorkerScriptFetch),
-    ClassicWorkerImported(ClassicWorkerImportedScriptFetch),
-    SingleModule(SingleModuleScriptFetch),
-}
-
-static PROCESS_RESPONSE_CONSUME_BODY_CLASS: EmbedderClass<ProcessResponseConsumeBody> =
-    EmbedderClass::new("HTMLScriptProcessResponseConsumeBody");
-
-impl EmbedderValue for ProcessResponseConsumeBody {
-    const CLASS: &'static EmbedderClass<Self> = &PROCESS_RESPONSE_CONSUME_BODY_CLASS;
-}
-
-/// Runs processResponseConsumeBody given the response and the body bytes, or null or failure if `has_body_bytes` is
-/// false.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_process_response_consume_body(
-    process_response_consume_body: NonNull<c_void>,
-    response: &LentCppCell<cpp_class::ResponseView>,
-    has_body_bytes: bool,
-    body_bytes: ak::Span<'_, u8>,
-) {
-    let vm = response.vm();
-    let response = CppResponseView::from_lent(response);
-    let body_bytes = has_body_bytes.then(|| body_bytes.as_slice());
-    // SAFETY: LibWeb passes the cell that fetch_script() gave it, which the fetch keeps alive.
-    let steps =
-        unsafe { Gc::from_non_null(process_response_consume_body.cast::<EmbedderCell<ProcessResponseConsumeBody>>()) };
-    match &**steps {
-        ProcessResponseConsumeBody::Classic(fetch) => fetch.process_response(vm, &response, body_bytes),
-        ProcessResponseConsumeBody::ClassicWorker(fetch) => fetch.process_response(vm, &response, body_bytes),
-        ProcessResponseConsumeBody::ClassicWorkerImported(fetch) => {
-            fetch.process_response(vm, response, body_bytes);
-        }
-        ProcessResponseConsumeBody::SingleModule(fetch) => fetch.process_response(vm, &response, body_bytes),
-    }
-}
-
 /// Runs performFetch, if given, with the request, isTopLevel and processResponseConsumeBody, and otherwise fetches the
 /// request with processResponseConsumeBody.
-fn fetch_script(
+fn perform_fetch_or_fetch(
     settings_object: &CppEnvironmentSettingsObject,
     request: &CppRequest,
     perform_fetch: Option<&CppCell>,
     is_top_level: bool,
-    pauses: bool,
-    process_response_consume_body: Gc<EmbedderCell<ProcessResponseConsumeBody>>,
-) {
-    // SAFETY: The settings object, the request, the hook and the cell are live.
-    unsafe {
-        web_html_fetch_script(
-            settings_object.as_ptr(),
-            request.as_ptr(),
-            perform_fetch.map_or(core::ptr::null_mut(), CppCell::as_ptr),
-            is_top_level,
-            pauses,
-            process_response_consume_body.as_ptr().cast(),
-        );
+    process_response_consume_body: ProcessResponseConsumeBodySteps,
+    body_intent: BodyIntent,
+    use_parallel_queue: UseParallelQueue,
+) -> Option<CppFetchController> {
+    if let Some(perform_fetch) = perform_fetch {
+        // SAFETY: The hook, the request and the cell are live.
+        unsafe {
+            web_html_run_perform_fetch(
+                perform_fetch.as_ptr(),
+                request.as_ptr(),
+                is_top_level,
+                process_response_consume_body.as_ptr(),
+            );
+        }
+        return None;
     }
+    let algorithms = FetchAlgorithms {
+        body_intent,
+        process_response_consume_body: Some(process_response_consume_body),
+    };
+    Some(fetch(settings_object, request, &algorithms, use_parallel_queue))
+}
+
+// AD-HOC: A document's abort stops the fetches of its scripts, and a stopped fetch never completes, so the end of its
+//         parser waits for ever for a deferred script whose fetch was stopped after the parser reached it. For a
+//         document whose script-inserted scripts wait for that end, such a script completes with no result, so that
+//         the end fires its error event, runs the fetched scripts after it in order and finishes, as other browsers do.
+//         The completion is a task of its own, so that no script runs inside the abort, and it does nothing for a
+//         document that the abort was part of leaving, as by a navigation or as it is destroyed.
+fn stopped_script_fetches_fail(settings_object: &CppEnvironmentSettingsObject) -> bool {
+    // SAFETY: The settings object is live.
+    unsafe { web_html_settings_object_fails_stopped_script_fetches(settings_object.as_ptr()) }
 }
 
 /// The partition and the URL without its fragment that a script compiled from the response is stored under, if it is.
@@ -449,7 +426,7 @@ fn set_up_the_classic_script_request(request: &CppRequest, options: &ScriptFetch
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#set-up-the-module-script-request
-fn set_up_the_module_script_request(request: &CppRequest, options: &ScriptFetchOptions) {
+pub(crate) fn set_up_the_module_script_request(request: &CppRequest, options: &ScriptFetchOptions) {
     // Set request's cryptographic nonce metadata to options's cryptographic nonce, its integrity metadata to options's
     // integrity metadata, its parser metadata to options's parser metadata, its credentials mode to options's credentials
     // mode, its referrer policy to options's referrer policy, its render-blocking to options's render-blocking, and its
@@ -461,19 +438,6 @@ fn set_up_the_module_script_request(request: &CppRequest, options: &ScriptFetchO
     request.set_referrer_policy(options.referrer_policy as u8);
     request.set_render_blocking(options.render_blocking);
     request.set_priority(options.fetch_priority as u8);
-}
-
-/// Sets up the module script request, which C++ hands over a reference to.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#set-up-the-module-script-request
-///
-/// # Safety
-///
-/// `request` must be a request that the caller hands over a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_set_up_the_module_script_request(request: *mut c_void, options: ScriptFetchOptions) {
-    // SAFETY: Guaranteed by the caller.
-    let request = unsafe { CppRequest::adopt(request) };
-    set_up_the_module_script_request(&request, &options);
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#get-the-descendant-script-fetch-options
@@ -822,21 +786,41 @@ fn fetch_a_classic_script(
     // 5. Fetch request with the following processResponseConsumeBody steps given response response and null, failure,
     //    or a byte sequence bodyBytes:
     // NB: ClassicScriptFetch::process_response() runs these steps.
-    let steps = PROCESS_RESPONSE_CONSUME_BODY_CLASS.allocate(vm, |_| {
-        ProcessResponseConsumeBody::Classic(ClassicScriptFetch {
+    let process_response_consume_body = ProcessResponseConsumeBodySteps::new(
+        vm,
+        ClassicScriptFetch {
             request: request.clone(),
             settings_object: settings_object.clone(),
             options,
             character_encoding,
             on_complete,
-        })
-    });
-    fetch_script(settings_object, &request, None, false, false, steps);
+        },
+    );
+    let algorithms = FetchAlgorithms {
+        body_intent: BodyIntent::ConsumeForCallback,
+        process_response_consume_body: Some(process_response_consume_body),
+    };
+    let controller = fetch(settings_object, &request, &algorithms, UseParallelQueue::No);
+    process_response_consume_body.process_stop_if_stopped_first(vm, &controller);
 }
 
-impl ClassicScriptFetch {
+impl ProcessResponseConsumeBody for ClassicScriptFetch {
+    fn process_stop(&self, vm: &Vm, steps: ProcessResponseConsumeBodySteps) {
+        queue_a_global_task(
+            vm,
+            self.settings_object.global_object(),
+            TaskSource::Networking,
+            (self.settings_object.clone(), self.on_complete.clone(), steps),
+            |vm, (settings_object, on_complete, steps)| {
+                if stopped_script_fetches_fail(&settings_object) && steps.complete_stopped() {
+                    OnFetchScriptComplete::Cpp(on_complete).run(vm, None);
+                }
+            },
+        );
+    }
+
     /// Step 5 of https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
-    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: Option<&[u8]>) {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // NB: Whether response was CORS-cross-origin must be determined before unwrapping it, since the internal
         //     response of an opaque filtered response is never CORS-cross-origin itself.
         let response_was_cors_cross_origin = response.is_cors_cross_origin();
@@ -847,7 +831,7 @@ impl ClassicScriptFetch {
         // 2. If either of the following conditions are met:
         // - bodyBytes is null or failure; or
         // - response's status is not an ok status,
-        let Some(body_bytes) = body_bytes.filter(|_| is_ok_status(response.status())) else {
+        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(response.status())) else {
             // then run onComplete given null, and abort these steps.
             OnFetchScriptComplete::Cpp(self.on_complete.clone()).run(vm, None);
             return;
@@ -958,25 +942,27 @@ fn fetch_a_classic_worker_script(
     // 2. If performFetch was given, run performFetch with request, true, and with processResponseConsumeBody as defined
     //    below.
     //    Otherwise, fetch request with processResponseConsumeBody set to processResponseConsumeBody as defined below.
-    let process_response_consume_body = PROCESS_RESPONSE_CONSUME_BODY_CLASS.allocate(vm, |_| {
-        ProcessResponseConsumeBody::ClassicWorker(ClassicWorkerScriptFetch {
+    let process_response_consume_body = ProcessResponseConsumeBodySteps::new(
+        vm,
+        ClassicWorkerScriptFetch {
             settings_object: settings_object.clone(),
             on_complete,
-        })
-    });
-    fetch_script(
+        },
+    );
+    perform_fetch_or_fetch(
         settings_object,
         &request,
         perform_fetch,
         true,
-        false,
         process_response_consume_body,
+        BodyIntent::ConsumeForCallback,
+        UseParallelQueue::No,
     );
 }
 
-impl ClassicWorkerScriptFetch {
+impl ProcessResponseConsumeBody for ClassicWorkerScriptFetch {
     /// processResponseConsumeBody of https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-script
-    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: Option<&[u8]>) {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         let on_complete = OnFetchScriptComplete::Cpp(self.on_complete.clone());
 
         // 1. Set response to response's unsafe response.
@@ -985,7 +971,7 @@ impl ClassicWorkerScriptFetch {
         // 2. If either of the following conditions are met:
         // - bodyBytes is null or failure; or
         // - response's status is not an ok status,
-        let Some(body_bytes) = body_bytes.filter(|_| is_ok_status(response.status())) else {
+        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(response.status())) else {
             // then run onComplete given null, and abort these steps.
             on_complete.run(vm, None);
             return;
@@ -1076,6 +1062,13 @@ struct ClassicWorkerImportedScriptFetch {
     body_bytes: RefCell<Option<Vec<u8>>>,
 }
 
+static CLASSIC_WORKER_IMPORTED_SCRIPT_FETCH_CLASS: EmbedderClass<ClassicWorkerImportedScriptFetch> =
+    EmbedderClass::new("HTMLClassicWorkerImportedScriptFetch");
+
+impl EmbedderValue for ClassicWorkerImportedScriptFetch {
+    const CLASS: &'static EmbedderClass<Self> = &CLASSIC_WORKER_IMPORTED_SCRIPT_FETCH_CLASS;
+}
+
 /// Returns the script, or none if the algorithm throws a "NetworkError" DOMException.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
 fn fetch_a_classic_worker_imported_script(
@@ -1086,15 +1079,10 @@ fn fetch_a_classic_worker_imported_script(
 ) -> Option<CppCell> {
     // 1. Let response be null.
     // 2. Let bodyBytes be null.
-    let process_response_consume_body = PROCESS_RESPONSE_CONSUME_BODY_CLASS.allocate(vm, |_| {
-        ProcessResponseConsumeBody::ClassicWorkerImported(ClassicWorkerImportedScriptFetch {
-            response: GcRefCell::new(None),
-            body_bytes: RefCell::new(None),
-        })
+    let fetch = CLASSIC_WORKER_IMPORTED_SCRIPT_FETCH_CLASS.allocate(vm, |_| ClassicWorkerImportedScriptFetch {
+        response: GcRefCell::new(None),
+        body_bytes: RefCell::new(None),
     });
-    let ProcessResponseConsumeBody::ClassicWorkerImported(fetch) = &**process_response_consume_body else {
-        unreachable!("the steps are those of this algorithm");
-    };
 
     // 3. Let request be a new request whose URL is url, client is settingsObject, destination is "script", initiator type
     //    is "other", parser metadata is "not-parser-inserted", and whose use-URL-credentials flag is set.
@@ -1110,13 +1098,14 @@ fn fetch_a_classic_worker_imported_script(
     //    below.
     //    Otherwise, fetch request with processResponseConsumeBody set to processResponseConsumeBody as defined below.
     // AD-HOC: The fetch runs on a parallel queue, since the event loop it would otherwise queue tasks on is paused below.
-    fetch_script(
+    perform_fetch_or_fetch(
         settings_object,
         &request,
         perform_fetch,
         true,
-        true,
-        process_response_consume_body,
+        ProcessResponseConsumeBodySteps::new(vm, fetch),
+        BodyIntent::SyncAccumulate,
+        UseParallelQueue::Yes,
     );
 
     // 5. Pause until response is not null.
@@ -1127,7 +1116,7 @@ fn fetch_a_classic_worker_imported_script(
         web_html_wait_for_classic_worker_imported_script(
             settings_object.as_ptr(),
             perform_fetch.is_some(),
-            process_response_consume_body.as_ptr().cast(),
+            fetch.as_ptr().cast(),
         );
     }
     let body_bytes = fetch.body_bytes.take();
@@ -1179,30 +1168,24 @@ fn fetch_a_classic_worker_imported_script(
     ))
 }
 
-impl ClassicWorkerImportedScriptFetch {
+impl ProcessResponseConsumeBody for Gc<EmbedderCell<ClassicWorkerImportedScriptFetch>> {
     /// processResponseConsumeBody of
     /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
-    fn process_response(&self, vm: &Vm, response: CppResponseView, body_bytes: Option<&[u8]>) {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // 1. Set bodyBytes to bb.
-        *self.body_bytes.borrow_mut() = body_bytes.map(<[u8]>::to_vec);
+        *self.body_bytes.borrow_mut() = body_bytes.byte_sequence().map(<[u8]>::to_vec);
 
         // 2. Set response to res.
-        *self.response.borrow_mut(vm) = Some(response);
+        *self.response.borrow_mut(vm) = Some(response.clone());
     }
 }
 
 /// Whether the response of the classic worker-imported script that the cell is for is not null.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_classic_worker_imported_script_has_response(
-    process_response_consume_body: NonNull<c_void>,
-) -> bool {
+pub extern "C" fn web_html_classic_worker_imported_script_has_response(fetch: NonNull<c_void>) -> bool {
     // SAFETY: LibWeb passes the cell that fetch_a_classic_worker_imported_script() gave it, which is live.
-    let steps =
-        unsafe { Gc::from_non_null(process_response_consume_body.cast::<EmbedderCell<ProcessResponseConsumeBody>>()) };
-    matches!(
-        &**steps,
-        ProcessResponseConsumeBody::ClassicWorkerImported(fetch) if fetch.response.borrow().is_some()
-    )
+    let fetch = unsafe { Gc::from_non_null(fetch.cast::<EmbedderCell<ClassicWorkerImportedScriptFetch>>()) };
+    fetch.response.borrow().is_some()
 }
 
 /// Fetches a classic worker-imported script, for C++, which passes a perform the fetch hook or null. Returns null if the
@@ -1438,33 +1421,56 @@ fn fetch_a_single_module_script(
     //     In both cases, let processResponseConsumeBody given response response and null, failure, or a byte sequence
     //     bodyBytes be the following algorithm:
     // NB: SingleModuleScriptFetch::process_response() runs the algorithm.
-    let process_response_consume_body = PROCESS_RESPONSE_CONSUME_BODY_CLASS.allocate(vm, |_| {
-        ProcessResponseConsumeBody::SingleModule(SingleModuleScriptFetch {
+    let process_response_consume_body = ProcessResponseConsumeBodySteps::new(
+        vm,
+        SingleModuleScriptFetch {
             request: request.clone(),
             module_map_realm,
             location,
             settings_object: settings_object.clone(),
             options,
             world_realm,
-        })
-    });
-    fetch_script(
+        },
+    );
+    if let Some(controller) = perform_fetch_or_fetch(
         settings_object,
         &request,
         perform_fetch,
         is_top_level,
-        false,
         process_response_consume_body,
-    );
+        BodyIntent::ConsumeForCallback,
+        UseParallelQueue::No,
+    ) {
+        process_response_consume_body.process_stop_if_stopped_first(vm, &controller);
+    }
 }
 
-impl SingleModuleScriptFetch {
+impl ProcessResponseConsumeBody for SingleModuleScriptFetch {
+    fn process_stop(&self, vm: &Vm, steps: ProcessResponseConsumeBodySteps) {
+        queue_a_global_task(
+            vm,
+            self.settings_object.global_object(),
+            TaskSource::Networking,
+            (
+                self.settings_object.clone(),
+                self.module_map_realm,
+                self.location.clone(),
+                steps,
+            ),
+            |vm, (settings_object, module_map_realm, location, steps)| {
+                if stopped_script_fetches_fail(&settings_object) && steps.complete_stopped() {
+                    complete_fetch(vm, module_map_realm, &location, None);
+                }
+            },
+        );
+    }
+
     /// Step 13 of https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: Option<&[u8]>) {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // 1. If any of the following are true:
         //    - bodyBytes is null or failure; or
         //    - response's status is not an ok status,
-        let Some(body_bytes) = body_bytes.filter(|_| is_ok_status(response.status())) else {
+        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(response.status())) else {
             // then:
             // 1. Let callbacks be moduleMap[(url, moduleType)].
             // 2. Remove moduleMap[(url, moduleType)].

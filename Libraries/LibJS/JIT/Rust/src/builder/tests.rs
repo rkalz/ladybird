@@ -53,7 +53,7 @@ pub(crate) fn build_with_layout(program: &Program, layout: FrameLayout, never_ra
         .map(|index| program.offsets[*index])
         .collect::<Vec<_>>();
     let mut graph =
-        build_graph_with_feedback(&snapshot, &|pc| !never_ran_pcs.contains(&pc), crate::test_zone()).unwrap();
+        build_graph_with_feedback(&snapshot, Some(&|pc| !never_ran_pcs.contains(&pc)), crate::test_zone()).unwrap();
     crate::passes::optimize(
         &mut graph,
         &layout,
@@ -1217,22 +1217,29 @@ pub(crate) mod property_access {
     }
 
     #[test]
-    fn native_getters_read_wrappers_directly_only_through_validated_entries() {
+    fn native_getters_inline_a_guarded_field_and_keep_a_fallback_after_an_exit() {
         use crate::snapshot::AccessorFunctionSnapshot;
-        use crate::snapshot::DirectGetterFields;
+        use crate::snapshot::DirectGetter;
         use crate::snapshot::NativeCallTarget;
         let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
-        let entry = |shape: u64, validated: bool| {
+        let entry = |shape: u64, direct: bool| {
             let target = NativeCallTarget {
                 function: CellId::from_address(0x9000),
                 realm: CellId::from_address(inlining::REALM),
                 entry: core::num::NonZeroU64::new(0xb000),
-                direct_getter: validated.then_some(DirectGetterFields {
-                    wrapper_implementation: 8,
-                    implementation_value: 16,
-                    implementation_value_is_compressed: false,
-                    main_world_wrapper: 24,
-                    weak_impl_value: 32,
+                direct_getter: direct.then(|| {
+                    &*crate::test_zone().alloc(DirectGetter {
+                        wrapper_implementation: 8,
+                        class: crate::snapshot::DirectGetterClass {
+                            host: 0x1234,
+                            ..Default::default()
+                        },
+                        field: crate::snapshot::DirectGetterField::new(16, crate::snapshot::FieldKind::Pointer),
+                        wrappers: crate::snapshot::WrapperOffsets {
+                            main_world_wrapper: 24,
+                            weak_impl_value: 32,
+                        },
+                    })
                 }),
             };
             let mut entry = own(PropertyCacheEntryType::GetOwnProperty, shape, 1);
@@ -1246,14 +1253,24 @@ pub(crate) mod property_access {
             });
             entry
         };
-        let text = dump_with_caches(&program, vec![cache(vec![entry(0x100, true)])], Vec::new());
+        let dump_entries = |direct, exits: &[(u32, ExitKind)]| {
+            let mut snapshot = snapshot_for(&program, test_layout());
+            let entries = vec![entry(0x100, direct), entry(0x200, direct)];
+            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(entries)]);
+            snapshot.executables[0].exit_sites = snapshot.add(exits);
+            snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
+            dump(&optimized_graph(&snapshot), &test_layout())
+        };
+        let text = dump_entries(true, &[]);
+        assert!(text.contains("CheckAccessorFunction +1 Getter 0x9000"), "{text}");
+        assert!(text.contains("LoadDirectGetter +16"), "{text}");
+        assert!(!text.contains("CallNativeAccessor"), "{text}");
+        let text = dump_entries(true, &[(0, ExitKind::SlowPath)]);
         assert!(text.contains("CallNativeAccessor @0 Getter 0x9000 direct"), "{text}");
-        // The interpreter validates only the first entry of a cache.
-        for entries in [vec![entry(0x100, false)], vec![entry(0x100, true), entry(0x200, false)]] {
-            let text = dump_with_caches(&program, vec![cache(entries)], Vec::new());
-            assert!(text.contains("CallNativeAccessor @0 Getter 0x9000"), "{text}");
-            assert!(!text.contains("0x9000 direct"), "{text}");
-        }
+        let text = dump_entries(false, &[]);
+        assert!(text.contains("CallNativeAccessor @0 Getter 0x9000"), "{text}");
+        assert!(!text.contains("LoadDirectGetter"), "{text}");
+        assert!(!text.contains("0x9000 direct"), "{text}");
 
         // GetLength sites that saw arrays do not speculate on the getter of the other receivers.
         let get_length = assemble(|_| {
@@ -1267,22 +1284,25 @@ pub(crate) mod property_access {
                 Instruction::Return { value: r(5) },
             ]
         });
-        for (feedback, calls_getter) in [
+        for (feedback, reads_getter) in [
             (None, true),
             (Some(crate::snapshot::keyed_feedback_bits::MAGICAL_LENGTH), false),
         ] {
             let mut snapshot = snapshot_for(&get_length, test_layout());
-            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(vec![entry(0x100, true)])]);
+            let entry = entry(0x100, true);
+            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(vec![entry])]);
             let keyed = feedback.map(|bits| crate::snapshot::KeyedFeedbackSnapshot { bits });
             snapshot.executables[0].feedback.keyed = snapshot.add(keyed.as_slice());
             snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
             let text = dump(&optimized_graph(&snapshot), &test_layout());
-            assert_eq!(text.contains("CallNativeAccessor"), calls_getter, "{text}");
+            assert_eq!(text.contains("LoadDirectGetter"), reads_getter, "{text}");
+            assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
 
-        // Entries that validated the getter differently still share its cached value.
-        let cached = |shape: u64, validated: bool| {
-            let mut entry = entry(shape, validated);
+        // A cached value takes precedence over the field read.
+        let mut snapshot = snapshot_for(&program, test_layout());
+        let cached = |shape: u64| {
+            let mut entry = entry(shape, true);
             entry.entry_type = PropertyCacheEntryType::GetPropertyInPrototypeChain;
             entry.prototype = Some(CellId::from_address(0x7000));
             entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
@@ -1291,11 +1311,10 @@ pub(crate) mod property_access {
             }
             entry
         };
-        let text = dump_with_caches(
-            &program,
-            vec![cache(vec![cached(0x100, true), cached(0x200, false)])],
-            Vec::new(),
-        );
+        let cache = cache(vec![cached(0x100), cached(0x200)]);
+        snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache]);
+        snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("LoadNamed +2"), "{text}");
     }
 
@@ -2186,7 +2205,6 @@ pub(crate) mod inlining {
                     Instruction::GetInitializedBinding {
                         value_feedback: 0,
                         dst: r(5),
-                        identifier: crate::bytecode::IdentifierTableIndex(0),
                         cache: crate::bytecode::EnvironmentCoordinate { hops: 1, index: 2 },
                     },
                     Instruction::GetGlobal {
@@ -2202,7 +2220,6 @@ pub(crate) mod inlining {
                         rhs: r(6),
                     },
                     Instruction::SetLexicalBinding {
-                        identifier: crate::bytecode::IdentifierTableIndex(0),
                         src: dst,
                         cache: crate::bytecode::EnvironmentCoordinate { hops: 1, index: 2 },
                     },
@@ -2230,7 +2247,7 @@ pub(crate) mod inlining {
             [[B3]] <- [[B2]], [[B7]]:
               [[V15]] = Phi ([[V9]], [[V12]])
               EnsureFrameInitialized
-              [[V16]] = CallSlowPath Add @18 ([[V6]], [[V15]]) [[[FS1]]]
+              [[V16]] = CallSlowPath Add @16 ([[V6]], [[V15]]) [[[FS1]]]
               BranchBindingMutable 2 ([[V5]]) -> [[B4]], [[B8]]
             [[B4]] <- [[B3]]:
               [[V20]] = LoadEnvironmentBinding 2 ([[V5]])
@@ -2242,19 +2259,19 @@ pub(crate) mod inlining {
               [[V29]] = EmptyToUndefined ([[V16]])
               Return ([[V29]])
             [[B7]] <- [[B1]] cold:
-              [[V12]] = CallSlowPath GetGlobal @10 [[[FS0]]]
+              [[V12]] = CallSlowPath GetGlobal @8 [[[FS0]]]
               Jump [[B3]]
             [[B8]] <- [[B3]] cold:
               Jump [[B10]]
             [[B9]] <- [[B4]] cold:
               Jump [[B10]]
             [[B10]] <- [[B8]], [[B9]] cold:
-              CallSlowPath SetLexicalBinding @24 ([[V16]]) [[[FS2]]]
+              CallSlowPath SetLexicalBinding @22 ([[V16]]) [[[FS2]]]
               Jump [[B6]]
             frame states:
-              [[FS0]]: pc 10 at {r5=[[V6]]}
-              [[FS1]]: pc 18 after -> r7 {} frame [r7]
-              [[FS2]]: pc 24 at {r7=[[V16]]}
+              [[FS0]]: pc 8 at {r5=[[V6]]}
+              [[FS1]]: pc 16 after -> r7 {} frame [r7]
+              [[FS2]]: pc 22 at {r7=[[V16]]}
             ",
         );
         // Inlined callees have constant ones: those of their function.
@@ -2277,7 +2294,7 @@ pub(crate) mod inlining {
             [[B4]] <- [[B3]], [[B9]]:
               [[V20]] = Phi ([[V14]], [[V17]])
               PublishFrame
-              [[V21]] = CallSlowPath Add @e1:18 ([[V11]], [[V20]]) [[[FS3]]]
+              [[V21]] = CallSlowPath Add @e1:16 ([[V11]], [[V20]]) [[[FS3]]]
               BranchBindingMutable 2 ([[V10]]) -> [[B5]], [[B10]]
             [[B5]] <- [[B4]]:
               [[V25]] = LoadEnvironmentBinding 2 ([[V10]])
@@ -2292,21 +2309,21 @@ pub(crate) mod inlining {
               Return ([[V34]])
             [[B9]] <- [[B2]] cold:
               PublishFrame
-              [[V17]] = CallSlowPath GetGlobal @e1:10 [[[FS2]]]
+              [[V17]] = CallSlowPath GetGlobal @e1:8 [[[FS2]]]
               Jump [[B4]]
             [[B10]] <- [[B4]] cold:
               Jump [[B12]]
             [[B11]] <- [[B5]] cold:
               Jump [[B12]]
             [[B12]] <- [[B10]], [[B11]] cold:
-              CallSlowPath SetLexicalBinding @e1:24 ([[V21]]) [[[FS4]]]
+              CallSlowPath SetLexicalBinding @e1:22 ([[V21]]) [[[FS4]]]
               Jump [[B7]]
             frame states:
               [[FS0]]: pc 1 at {} frame [a0]
               [[FS1]]: pc 1 after -> r5 {}
-              [[FS2]]: e1 pc 10 at {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r5=[[V11]]} in [[FS1]]
-              [[FS3]]: e1 pc 18 after -> r7 {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r7=#empty} in [[FS1]]
-              [[FS4]]: e1 pc 24 at {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r7=[[V21]]} in [[FS1]]
+              [[FS2]]: e1 pc 8 at {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r5=[[V11]]} in [[FS1]]
+              [[FS3]]: e1 pc 16 after -> r7 {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r7=#empty} in [[FS1]]
+              [[FS4]]: e1 pc 22 at {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r7=[[V21]]} in [[FS1]]
             ",
         );
     }
@@ -3059,7 +3076,6 @@ fn captured_object_bindings_are_guarded_before_becoming_constants() {
             Instruction::GetInitializedBinding {
                 value_feedback: 0,
                 dst: r(5),
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 cache: coordinate,
             },
             Instruction::Return { value: r(5) },
@@ -3103,7 +3119,6 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
             Instruction::GetInitializedBinding {
                 value_feedback: 0,
                 dst: r(5),
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 cache: coordinate,
             },
             Instruction::GetByValue {

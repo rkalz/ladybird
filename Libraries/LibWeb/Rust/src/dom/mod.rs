@@ -17,8 +17,11 @@ pub mod child_index;
 pub mod clone;
 pub mod collection;
 pub mod cssom_view;
+pub mod direct_getters;
 pub mod dispatch;
 pub mod document;
+#[cfg(not(test))]
+pub mod document_loading;
 pub mod editability;
 pub mod element;
 pub mod element_core;

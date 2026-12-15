@@ -136,6 +136,8 @@ public:
     // files applies.
     ErrorOr<NonnullRefPtr<Extension>, String> load_again(StringView id);
 
+    // The origins of the extension UUIDs that were forgotten since the last call, whose site data is to be deleted.
+    Vector<String> take_forgotten_origins();
     // The warnings about the list of installed extensions, given once. See installed.rs.
     Vector<String> take_installed_warnings();
     // Gives the IDs of the installed extensions that load at the start. The browser that owns the profile first deletes
@@ -154,6 +156,13 @@ public:
     ErrorOr<Vector<ExtensionPermissionGroup>, String> installed_permissions(StringView id) const;
     ErrorOr<InstalledExtensionChange, String> set_installed_enabled(StringView id, bool enabled);
     ErrorOr<InstalledExtensionChange, String> remove_installed(StringView id);
+
+    // Runs management.getAll() or management.get() for the extension. See management.rs.
+    struct ManagementAnswer {
+        Optional<String> error;
+        String result_json;
+    };
+    ManagementAnswer management_request(Extension const&, StringView function_name, StringView arguments_json) const;
 
     Vector<NonnullRefPtr<Extension>> const& extensions() const { return m_extensions; }
     RefPtr<Extension> find_by_id(StringView id) const;

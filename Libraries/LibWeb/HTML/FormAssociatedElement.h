@@ -15,10 +15,10 @@
 #include <LibGC/Weak.h>
 #include <LibWeb/Bindings/ElementInternals.h>
 #include <LibWeb/Bindings/HTMLFormElement.h>
-#include <LibWeb/DOM/InputEventsTarget.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/TextAffinity.h>
 #include <LibWeb/XHR/FormDataEntry.h>
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -54,7 +54,6 @@ public:
 
     // NB: These call the virtual functions of the same names that HTMLElement declares.
     Utf16String form_value() const;
-    Optional<Utf16String> optional_value() const;
     void clear_algorithm();
     bool is_mutable() const;
 
@@ -124,9 +123,10 @@ enum class SelectionSource : u8 {
 // NB: libweb_rust keeps the selection of a text control and runs the APIs of the selection, see
 //     Rust/src/html/text_control.rs. C++ keeps the user interface of the selection: its cursor movement, its rendering
 //     and its events.
-class WEB_API FormAssociatedTextControlElement
-    : public InputEventsTarget {
+class WEB_API FormAssociatedTextControlElement {
 public:
+    virtual ~FormAssociatedTextControlElement() = default;
+
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
     Utf16String relevant_value() const;
     Optional<Utf16String> selected_text_for_stringifier() const;
@@ -156,29 +156,6 @@ public:
     GC::Ptr<DOM::Text const> form_associated_element_to_text_node() const { return m_text_node; }
 
     virtual GC::Ptr<DOM::Element> text_control_scroll_container() = 0;
-
-    virtual void handle_insert(Utf16FlyString const& input_type, Utf16View) override;
-    virtual GC::Ptr<DOM::StaticRange> deletion_target_range(Utf16FlyString const& input_type) override;
-    virtual void handle_delete(Utf16FlyString const& input_type, DispatchInputEvent = DispatchInputEvent::Yes) override;
-    virtual GC::Ptr<DOM::Node> mouse_selection_scope() override;
-    virtual void select_all() override;
-    virtual void set_selection_anchor(GC::Ref<DOM::Node>, size_t offset, TextAffinity = TextAffinity::Downstream) override;
-    virtual void set_selection_focus(GC::Ref<DOM::Node>, size_t offset, TextAffinity = TextAffinity::Downstream) override;
-    virtual void move_cursor_to_start(CollapseSelection) override;
-    virtual void move_cursor_to_end(CollapseSelection) override;
-    virtual void move_cursor_to_start_of_current_line(CollapseSelection) override;
-    virtual void move_cursor_to_end_of_current_line(CollapseSelection) override;
-    virtual void move_cursor_to_start_of_paragraph(CollapseSelection) override;
-    virtual void move_cursor_to_end_of_paragraph(CollapseSelection) override;
-    virtual void move_cursor_to_physical_line_boundary(bool left, CollapseSelection) override;
-    virtual void move_cursor_to_previous_page(CollapseSelection collapse) override { move_cursor_by_page(false, collapse); }
-    virtual void move_cursor_to_next_page(CollapseSelection collapse) override { move_cursor_by_page(true, collapse); }
-    virtual void increment_cursor_position_offset(CollapseSelection) override;
-    virtual void decrement_cursor_position_offset(CollapseSelection) override;
-    virtual void increment_cursor_position_to_next_word(CollapseSelection) override;
-    virtual void decrement_cursor_position_to_previous_word(CollapseSelection) override;
-    virtual void increment_cursor_position_to_next_line(CollapseSelection) override;
-    virtual void decrement_cursor_position_to_previous_line(CollapseSelection) override;
 
     GC::Ptr<DOM::Position> cursor_position() const;
 
@@ -223,17 +200,8 @@ protected:
     GC::Ptr<DOM::Text> m_text_node;
 
 private:
-    virtual GC::Ref<GC::Cell> as_cell() override;
-
     TextAffinity selection_end_affinity() const { return static_cast<TextAffinity>(m_text_control_core.selection_end_affinity); }
-    Optional<CSSPixels> line_move_inline_coordinate() const;
-    void set_line_move_inline_coordinate(Optional<CSSPixels>);
-
-    void collapse_selection_to_offset(size_t, TextAffinity = TextAffinity::Downstream);
-    void move_selection_end_to(size_t offset, TextAffinity, CollapseSelection);
-    void move_cursor(DOM::RustFFI::TextControlCaretMovement, CollapseSelection);
-    void move_cursor_by_page(bool forward, CollapseSelection);
-    void move_cursor_on_lines(Layout::RustFFI::FfiTextCaretMovement, CollapseSelection, CSSPixels page_distance = 0);
+    void move_cursor_by_page(bool forward, bool collapse);
     void scroll_cursor_into_view();
     void reveal_cursor_after_edit();
     void selection_was_changed(SelectionSource);

@@ -71,6 +71,7 @@
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Editing/Internal/Algorithms.h>
+#include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/FileAPI/FileList.h>
 #include <LibWeb/HTML/CommandEvent.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
@@ -143,6 +144,7 @@
 #include <LibWeb/Translation/DocumentTranslator.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/UIEvents/EventNames.h>
+#include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/UIEvents/UIEvent.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
@@ -252,9 +254,11 @@ size_t Node::RareData::external_memory_size() const
 
 OwnPtr<Node::RareData> Node::create_rare_data() const
 {
-    // NB: libweb_rust reads the registered observer list where the rare data keeps it.
+    // NB: libweb_rust reads these fields directly from the node's rare data.
     static_assert(offsetof(RareData, registered_observer_list) == RustFFI::RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET);
     static_assert(offsetof(RareData, rust_extras) == RustFFI::RARE_DATA_EXTRAS_OFFSET);
+    static_assert(offsetof(RareData, child_nodes) == RustFFI::RARE_DATA_CHILD_NODES_OFFSET);
+    static_assert(offsetof(RareData, children) == RustFFI::RARE_DATA_CHILDREN_OFFSET);
     return make<RareData>();
 }
 
@@ -437,7 +441,7 @@ GC::Ptr<HTML::LocalNavigable> Node::navigable() const
     return document().navigable();
 }
 
-CSS::StyleScope& Node::style_scope()
+CSS::StyleScope Node::style_scope() const
 {
     auto& root = this->root();
     if (auto* shadow_root = as_if<ShadowRoot>(root)) {
@@ -694,6 +698,14 @@ static void detach_remaining_layout_nodes(Document& document, ForEachNode const&
     Layout::RustFFI::render_state_detach_remaining_rows_for_removal(arena->host(), style_nodes.span());
 }
 
+// The layout detach and style departure walks only use nodes with a style identity, elements whose
+// children are waiting to arrive, and shadow roots. Keep each subtree root as well since removing it
+// can change the parent's emptiness or the document's hovered element.
+static bool descendant_needs_removal_report(Node const& node)
+{
+    return node.style_node_id().value() || node.child_style_arrivals_wait() || node.is_shadow_root();
+}
+
 void Node::report_removal_to_style_engine()
 {
     // OPTIMIZATION: Layout goes first, while the removed nodes still have the StyleNodeIDs the style engine retires,
@@ -701,7 +713,8 @@ void Node::report_removal_to_style_engine()
     //               hears of the last of them changes the subtree.
     GC::RootVector<GC::Ref<Node>, 64> nodes;
     for_each_shadow_including_inclusive_descendant([&](Node& node) {
-        nodes.append(node);
+        if (&node == this || descendant_needs_removal_report(node))
+            nodes.append(node);
         return TraversalDecision::Continue;
     });
     detach_remaining_layout_nodes(document(), [&](auto const& visit) {
@@ -746,9 +759,9 @@ static bool removal_of_all_children_can_be_reported_at_once(Node& parent)
 // OPTIMIZATION: The removal of all children of `parent` reports what each child's removal reports, see
 //               Node::update_layout_tree_for_removal() and Node::report_removal_to_style_engine(), for a run of them
 //               at once, from the first child on: the parent is marked for a layout tree update once, one walk gathers
-//               the nodes of every child's subtree, layout detaches them in one go, and the style engine hears of the
-//               children leaving one after another in tree order, while each is still linked to the parent and to its
-//               siblings. Nothing the steps between the removals of two children do reads what is reported here, see
+//               the nodes to report in every child's subtree, layout detaches them in one go, and the style engine
+//               hears of the children leaving one after another in tree order, while each is still linked to the parent
+//               and its siblings. The steps between removals read none of this, see
 //               removal_of_all_children_can_be_reported_at_once(). The removing steps of a navigable container can run
 //               script, which could read the children after it, so the run ends with the first child whose subtree
 //               holds one. Returns how many children the run has.
@@ -763,7 +776,8 @@ static size_t report_removal_of_children(Node& parent)
             a_child_contributes_to_layout_tree = node_contributes_to_layout_tree(*child);
         bool holds_a_navigable_container = false;
         child->for_each_shadow_including_inclusive_descendant([&](Node& node) {
-            nodes.append(node);
+            if (&node == child || descendant_needs_removal_report(node))
+                nodes.append(node);
             if (node.is_navigable_container())
                 holds_a_navigable_container = true;
             return TraversalDecision::Continue;
@@ -2767,10 +2781,8 @@ public:
         if (auto* element = as_if<Element>(*slottable)) {
             SlottableMixin::set_assigned_slot(*element, new_slot_element);
             CSS::record_element_assigned_slot_changed(*element, static_cast<Element*>(old_slot));
-            HTML::HTMLElement::update_inertness_after_assigned_slot_change(*element, old_slot, new_slot);
         } else {
             SlottableMixin::set_assigned_slot(*slottable, new_slot_element);
-            HTML::HTMLElement::update_inertness_after_assigned_slot_change(*slottable, old_slot, new_slot);
         }
 
         // The roles in the slottable's subtree can take their context from the elements around its slot, so they go
@@ -3419,7 +3431,7 @@ public:
         return as<HTML::HTMLInputElement>(*input).before_stepping_by_user_interaction(Utf16String::adopt_raw(value));
     }
 
-    static bool form_step(Node* target, RustFFI::FormStep step, Node* other, bool flag)
+    static bool form_step(Node* target, RustFFI::FormStep step, Node* other)
     {
         switch (step) {
         case RustFFI::FormStep::FireSubmitEvent: {
@@ -3429,23 +3441,8 @@ public:
         }
         case RustFFI::FormStep::ShowValidationMessage:
             return as<HTML::HTMLElement>(*target).show_validation_message();
-        case RustFFI::FormStep::SetUserValidity:
-            // NB: Only input, select and textarea elements have a user validity flag, and libweb_rust keeps that of a
-            //     select element.
-            //     See https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
-            if (auto* input = as_if<HTML::HTMLInputElement>(*target))
-                input->set_user_validity(flag);
-            else if (auto* text_area = as_if<HTML::HTMLTextAreaElement>(*target))
-                text_area->set_user_validity(flag);
-            return false;
         case RustFFI::FormStep::IsSandboxedForms:
             return has_flag(as<Document>(*target).active_sandboxing_flag_set(), HTML::SandboxingFlagSet::SandboxedForms);
-        case RustFFI::FormStep::HasActivationBehavior:
-            return target->has_activation_behavior();
-        case RustFFI::FormStep::Checkedness:
-            return as<HTML::HTMLInputElement>(*target).checked();
-        case RustFFI::FormStep::HasLtrDirectionality:
-            return as<Element>(*target).directionality() == Element::Directionality::Ltr;
         case RustFFI::FormStep::IsCompletelyLoaded:
             return as<Document>(*target).is_completely_loaded();
         }
@@ -3459,12 +3456,6 @@ public:
             return as<Document>(*target).encoding_or_default().into_raw();
         case RustFFI::FormString::DocumentUrl:
             return as<Document>(*target).url_string_for_bindings().into_raw();
-        case RustFFI::FormString::OptionalValue:
-            if (auto value = as<HTML::HTMLElement>(*target).optional_value(); value.has_value())
-                return move(*value).into_raw();
-            return 0;
-        case RustFFI::FormString::Value:
-            return as<HTML::FormAssociatedElement>(*target).form_value().into_raw();
         }
         VERIFY_NOT_REACHED();
     }
@@ -3904,9 +3895,6 @@ public:
     {
         auto& element = as<HTML::HTMLElement>(*dialog);
         switch (step) {
-        case RustFFI::DialogStep::BlockingChanged:
-            HTML::HTMLElement::update_inertness_after_modal_blocking_change(element);
-            return;
         case RustFFI::DialogStep::QueueCloseEventTask:
             element.queue_an_element_task(HTML::Task::Source::UserInteraction, GC::create_function(GC::Heap::the(), GC::captures(element), [](auto& self) {
                 auto close_event = Event::create(HTML::EventNames::close, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)));
@@ -4146,6 +4134,9 @@ public:
         case RustFFI::SelectStep::ClosePicker:
             element.document().page().close_select_dropdown_of(element);
             return false;
+        case RustFFI::SelectStep::RebuildBox:
+            element.set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::StyleChange);
+            return false;
         case RustFFI::SelectStep::ListenForListBoxMousedown: {
             auto mousedown_callback = WebIDL::create_native_callback(HTML::relevant_settings_object(element), GC::create_function(GC::Heap::the(), GC::captures(element), [](HTML::HTMLSelectElement& self, Event* event) {
                 if (!event)
@@ -4321,9 +4312,10 @@ public:
 
         // NB: If a click was fired after a drag selection was made on the label element, do not propagate the click
         //     event to the input element. This allows the user to e.g. copy the label's text.
-        if (event->type() == HTML::EventNames::click) {
+        if (event->type() == HTML::EventNames::click && mouse_event.detail() == 1) {
+            auto navigable = document.navigable();
             auto selection = document.get_selection();
-            if (mouse_event.detail() == 1 && selection && !selection->is_collapsed())
+            if (navigable && navigable->event_handler().is_handling_mouse_selection() && selection && !selection->is_collapsed())
                 return false;
         }
 
@@ -4409,6 +4401,9 @@ void web_html_invoke_custom_element_attribute_changed_callback(Node* element, vo
 void web_html_invoke_custom_element_form_associated_callback(Node* element, void* callback, Node* form);
 void web_html_invoke_custom_element_form_disabled_callback(Node* element, void* callback, bool is_disabled);
 }
+
+// Defined in Bindings/Rust/src/html/speculative_html_parser.rs.
+extern "C" void web_html_issue_speculative_fetch(Node* document, RustFFI::SpeculativeFetch const*);
 
 static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Dom>,
@@ -4541,6 +4536,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .fullscreen_step = RustDOMHooks::fullscreen_step,
         .fullscreen_node = RustDOMHooks::fullscreen_node,
         .dialog_step = RustDOMHooks::dialog_step,
+        .inertness_step = HTML::HTMLElement::rust_inertness_step,
         .top_layer_step = RustDOMHooks::top_layer_step,
         .details_step = RustDOMHooks::details_step,
         .marquee_step = RustDOMHooks::marquee_step,
@@ -4563,6 +4559,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .create_image_client_set = web_rust_css_image_resources_create_client_set,
         .drop_image_client_set = web_rust_css_image_resources_drop_client_set,
         .link_step = HTML::HTMLLinkElement::rust_link_step,
+        .issue_speculative_fetch = web_html_issue_speculative_fetch,
         .rendered_text_box = HTML::HTMLElement::rust_rendered_text_box,
         .aria_step = HTML::HTMLElement::rust_aria_step,
         .offset_parent_step = HTML::HTMLElement::rust_offset_parent_step,
@@ -4601,8 +4598,8 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .key_input = {
         .state = Web::EventHandler::key_input_state,
         .editing_services = Editing::editing_services,
-        .input_events_target_edit = Web::EventHandler::input_events_target_edit,
-        .input_events_target_move = Web::EventHandler::input_events_target_move,
+        .input_type_name = UIEvents::InputTypes::input_type_name,
+        .replace_word_after_typing = Editing::replace_word_after_typing,
         .event_handler_step = Web::EventHandler::key_input_step,
         .content_navigable_event_handler = Web::EventHandler::content_navigable_event_handler,
         .hosted_focused_navigable_event_handler = Web::EventHandler::hosted_focused_navigable_event_handler,

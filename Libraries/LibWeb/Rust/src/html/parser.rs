@@ -22,14 +22,13 @@ use core::ptr::NonNull;
 
 use ak::Utf16StringUnits;
 use ak::Utf16View;
+#[cfg(not(test))]
+use encoding_rs::Encoding;
 use libgc_api::Trace;
 use libgc_api::Visitor;
-use libgc_api::capi;
 use libgc_api::capi::CellTypeInfo;
 use libgc_api::capi::GCVisitor;
-use libgc_api::cell::Allocator;
 use libgc_api::cell::RustCell;
-use libgc_api::cell::allocate_with;
 use libgc_api::cell::type_info_of;
 use libweb_html_tokenizer::RustFfiTokenizerHandle;
 use libweb_html_tokenizer::code_units::CodeUnits;
@@ -82,6 +81,10 @@ use crate::dom::strings::units_equal_ascii;
 use crate::dom::trace::WrappableMember;
 use crate::encoding_detection::extract_character_encoding_from_meta_element;
 use crate::encoding_detection::standardized_encoding;
+#[cfg(not(test))]
+use crate::encoding_sniffing::EncodingConfidence as SniffedEncodingConfidence;
+#[cfg(not(test))]
+use crate::encoding_sniffing::sniff_encoding_of_document;
 use crate::html::custom_element_reactions::pop_element_queue_and_invoke_reactions;
 use crate::html::custom_element_reactions::push_element_queue;
 use crate::html::custom_element_registry::look_up_a_custom_element_definition;
@@ -115,6 +118,8 @@ use crate::html::template::template_contents;
 use crate::html::the_end;
 #[cfg(not(test))]
 use crate::incremental_document_parser::IncrementalDocumentParser;
+use crate::main_thread_cell::CellHeader;
+use crate::main_thread_cell::MainThreadAllocator;
 use crate::namespace;
 use crate::stage::MainThread;
 
@@ -151,8 +156,10 @@ unsafe extern "C" {
     /// Runs rust_html_parser_run_resume_check() for the parser from a deferred invocation.
     #[expect(improper_ctypes, reason = "C++ holds the parser opaque, by pointer")]
     fn web_html_parser_defer_resume_check(parser: &HtmlParser);
-    /// Sets `*out_encoding` to the name of the encoding the document has.
+    /// Sets `*out_encoding` to the name of the encoding the document has, if it has one, or else to nothing.
     fn web_html_parser_document_encoding(document: &NodeCell, out_encoding: &mut ak::Span<'static, u8>);
+    #[cfg(not(test))]
+    fn web_html_parser_set_document_encoding(document: &NodeCell, encoding_name: ak::Span<'_, u8>);
     /// Records `source`, the raw word of a live string, as the source of `document`.
     fn web_html_parser_set_document_source(document: &NodeCell, source: usize);
 
@@ -641,8 +648,7 @@ fn text_node_data(text: Utf16View<'_>, is_ascii: bool) -> ak::Utf16String {
     match text {
         // SAFETY: Tree construction marks text ASCII only when each of its code units is.
         Utf16View::Latin1(units) if is_ascii => unsafe { ak::Utf16String::from_ascii_unchecked(units) },
-        Utf16View::Latin1(units) => ak::Utf16String::from_latin1(units),
-        Utf16View::Utf16(units) => ak::Utf16String::from_utf16(units),
+        _ => text.into(),
     }
 }
 
@@ -1138,37 +1144,10 @@ static DOCUMENT_TREE_HOST: TreeHost = TreeHost {
     set_script_text_from_parser,
 };
 
-/// The header of a cell, which LibGC keeps.
-#[repr(C)]
-struct CellHeader(UnsafeCell<[u64; 2]>);
-
-/// The allocator of parsers, which LibGC traces on the main thread only, as they keep their state in `Cell`s.
-struct ParserAllocator(OnceCell<Allocator>);
-
-// SAFETY: Only the main thread creates parsers, and so reaches the allocator.
-unsafe impl Sync for ParserAllocator {}
-
-static PARSER_ALLOCATOR: ParserAllocator = ParserAllocator(OnceCell::new());
-
 static PARSER_TYPE_INFO: CellTypeInfo = type_info_of::<HtmlParser>(None);
 
-impl ParserAllocator {
-    fn get(&self, _main_thread: &MainThread<'_>) -> &Allocator {
-        self.0.get_or_init(|| {
-            // SAFETY: The allocator lives for the rest of the process, as the heaps it allocates from may, and the
-            //         address of the type info, which lives as long, is unique to the type.
-            unsafe {
-                let allocator = Allocator::new(
-                    &PARSER_TYPE_INFO,
-                    HtmlParser::NAME,
-                    core::ptr::from_ref(&PARSER_TYPE_INFO).cast(),
-                );
-                capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw());
-                allocator
-            }
-        })
-    }
-}
+// SAFETY: The type info is that of parsers.
+static PARSER_ALLOCATOR: MainThreadAllocator<HtmlParser> = unsafe { MainThreadAllocator::new(&PARSER_TYPE_INFO) };
 
 /// What a parser parses.
 /// NB: Laid out as C++'s HtmlParserKind.
@@ -1236,8 +1215,7 @@ pub struct HtmlParser {
     encoding_confidence: Cell<EncodingConfidence>,
     /// Whether "the end" runs for the parser once it stops parsing.
     run_the_end_when_parsing_stops: Cell<bool>,
-    /// The incremental document parser that feeds the parser the response body of its document, if one does, which
-    /// the parser keeps alive through its C++ cell.
+    /// The incremental document parser that feeds the parser the response body of its document, if one does.
     #[cfg(not(test))]
     owner: Cell<Option<NonNull<IncrementalDocumentParser>>>,
     /// Whether the owner has heard that the parser has finished with its input.
@@ -1284,11 +1262,9 @@ unsafe impl Trace for HtmlParser {
         });
 
         #[cfg(not(test))]
-        if let Some(owner) = self.owner()
-            && let Some(host) = NonNull::new(owner.host())
-        {
-            // SAFETY: The host is a live cell, which this keeps alive.
-            unsafe { visitor.visit_foreign_cell(host) };
+        if let Some(owner) = self.owner.get() {
+            // SAFETY: The owner is a live cell, which this keeps alive.
+            unsafe { visitor.visit_foreign_cell(owner.cast()) };
         }
     }
 }
@@ -1322,10 +1298,7 @@ pub(crate) unsafe fn utf16_view_from_ffi<'a>(view: RustFfiHtmlUtf16View) -> Utf1
 /// The view must name as many live code units as its length says.
 unsafe fn string_from_ffi(view: RustFfiHtmlUtf16View) -> ak::Utf16String {
     // SAFETY: Guaranteed by the caller.
-    match unsafe { utf16_view_from_ffi(view) } {
-        Utf16View::Latin1(units) => ak::Utf16String::from_latin1(units),
-        Utf16View::Utf16(units) => ak::Utf16String::from_utf16(units),
-    }
+    unsafe { utf16_view_from_ffi(view) }.into()
 }
 
 fn code_units(units: Utf16StringUnits<'_>) -> impl Iterator<Item = u16> + '_ {
@@ -1359,8 +1332,7 @@ impl HtmlParser {
             tokenizer.set_input_stream_closed(false);
         }
         let parser = HtmlParser {
-            // NB: A live cell of GC::CellKind::Other whose identity was never hashed.
-            cell_header: CellHeader(UnsafeCell::new([0; 2])),
+            cell_header: CellHeader::new(),
             document,
             source,
             tokenizer: UnsafeCell::new(RustFfiTokenizerHandle { tokenizer }),
@@ -1385,15 +1357,7 @@ impl HtmlParser {
             #[cfg(not(test))]
             notified_owner_of_parsing_complete: Cell::new(false),
         };
-        // SAFETY: The heap of the document is that of the main thread, whose token the caller holds, and the allocator
-        //         is one of parsers.
-        let parser = unsafe {
-            allocate_with(
-                document.document_core().heap(),
-                PARSER_ALLOCATOR.get(main_thread),
-                |_| parser,
-            )
-        };
+        let parser = PARSER_ALLOCATOR.allocate(main_thread, document, parser);
         if kind != HtmlParserKind::Fragment {
             document.document_core().associate_parser(parser);
         }
@@ -1425,6 +1389,14 @@ impl HtmlParser {
     /// The parser's Document.
     pub(crate) fn document(&self) -> NodeRef {
         self.document
+    }
+
+    pub(crate) fn switch_the_tokenizer_to_the_plaintext_state(&self) {
+        self.with_tokenizer(|tokenizer| tokenizer.switch_to(State::PLAINTEXT));
+    }
+
+    pub(crate) fn set_allow_declarative_shadow_roots(&self, allow: bool) {
+        self.allow_declarative_shadow_roots.set(allow);
     }
 
     /// NB: For a fragment parser, this must come after begin_fragment(), which resets tree construction.
@@ -1596,7 +1568,7 @@ impl HtmlParser {
 
     #[cfg(not(test))]
     fn owner(&self) -> Option<&IncrementalDocumentParser> {
-        // SAFETY: The parser visits the host of its owner, which destroys the owner only as it is finalized.
+        // SAFETY: The parser keeps its owner alive.
         self.owner.get().map(|owner| unsafe { owner.as_ref() })
     }
 
@@ -1699,6 +1671,13 @@ impl HtmlParser {
         if !self.parser_pause_flag.get() {
             self.invoke_post_parse_action();
         }
+    }
+
+    /// Records the input the parser was created with as the source of its document, and runs the parser on it, then the
+    /// post-parse action unless the parser paused.
+    pub(crate) fn run_and_record_source(&self) {
+        set_document_source(self.document(), &self.source);
+        self.run_until_completion(false);
     }
 
     fn invoke_post_parse_action(&self) {
@@ -2063,11 +2042,7 @@ impl HtmlParser {
     fn change_the_encoding(&self, mut new_encoding: &'static str) {
         assert_eq!(self.encoding_confidence.get(), EncodingConfidence::Tentative);
 
-        let mut current_encoding = ak::Span::default();
-        // SAFETY: The parser's document is live.
-        unsafe { web_html_parser_document_encoding(self.document().cell(), &mut current_encoding) };
-        let current_encoding =
-            standardized_encoding(current_encoding.as_slice()).expect("the document has an encoding");
+        let current_encoding = document_encoding(self.document()).expect("the document has an encoding");
 
         // 1. If the encoding that is already being used to interpret the input stream is UTF-16BE/LE, then set the
         //    confidence to certain and return. The new encoding is ignored; if it was anything but the same encoding,
@@ -2165,7 +2140,7 @@ impl HtmlParser {
     }
 }
 
-/// Creates a parser of `document`, as `kind` says, whose input stream holds `input`, and associates it with the document.
+/// Creates a parser of `document` whose input stream holds `input`, and associates it with the document.
 ///
 /// # Safety
 ///
@@ -2173,7 +2148,6 @@ impl HtmlParser {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_parser_create(
     document: &NodeCell,
-    kind: HtmlParserKind,
     scripting_mode: ParserScriptingMode,
     input: usize,
     encoding_confidence: EncodingConfidence,
@@ -2187,7 +2161,7 @@ pub unsafe extern "C" fn rust_html_parser_create(
     HtmlParser::create(
         &mut main_thread,
         document,
-        kind,
+        HtmlParserKind::WithInput,
         scripting_mode,
         input_stream,
         input,
@@ -2212,12 +2186,109 @@ pub extern "C" fn rust_html_active_parser(document: &NodeCell) -> Option<NonNull
     active_parser(document)
 }
 
-/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
-pub(crate) fn create_script_created_parser(main_thread: &mut MainThread<'_>, document: NodeRef) -> NonNull<HtmlParser> {
-    let scripting_mode = match hooks::scripting_is_disabled(main_thread, document) {
+/// The name of the encoding that `document` has, if it has one.
+pub(crate) fn document_encoding(document: NodeRef) -> Option<&'static str> {
+    let mut encoding = ak::Span::default();
+    // SAFETY: The document is live.
+    unsafe { web_html_parser_document_encoding(document.cell(), &mut encoding) };
+    standardized_encoding(encoding.as_slice())
+}
+
+#[cfg(not(test))]
+pub(crate) fn set_document_encoding(document: NodeRef, encoding: &str) {
+    // SAFETY: The document is live, and C++ copies the name.
+    unsafe { web_html_parser_set_document_encoding(document.cell(), ak::Span::new(encoding.as_bytes())) };
+}
+
+pub(crate) fn set_document_source(document: NodeRef, source: &ak::Utf16String) {
+    // SAFETY: The document and the string are live.
+    unsafe { web_html_parser_set_document_source(document.cell(), source.raw_identity()) };
+}
+
+fn scripting_mode_for(main_thread: &mut MainThread<'_>, document: NodeRef) -> ParserScriptingMode {
+    match hooks::scripting_is_disabled(main_thread, document) {
         true => ParserScriptingMode::Disabled,
         false => ParserScriptingMode::Normal,
+    }
+}
+
+/// Creates a parser of `document` whose input stream is open, and empty, and associates it with the document.
+#[cfg(not(test))]
+pub(crate) fn create_parser_with_open_input_stream(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    encoding_confidence: EncodingConfidence,
+) -> NonNull<HtmlParser> {
+    let scripting_mode = scripting_mode_for(main_thread, document);
+    HtmlParser::create(
+        main_thread,
+        document,
+        HtmlParserKind::WithOpenInputStream,
+        scripting_mode,
+        CodeUnits::default(),
+        ak::Utf16String::default(),
+        encoding_confidence,
+    )
+}
+
+/// Creates a parser of `document` whose input is `input`, the bytes of a resource, and associates it with the document.
+#[cfg(not(test))]
+pub(crate) fn create_parser_with_uncertain_encoding(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    input: &[u8],
+    transport_layer_charset: Option<&str>,
+) -> NonNull<HtmlParser> {
+    let (encoding, confidence) = if let Some(encoding) = document_encoding(document) {
+        (encoding, EncodingConfidence::Certain)
+    } else {
+        let sniffed = sniff_encoding_of_document(
+            main_thread,
+            document,
+            input,
+            transport_layer_charset.map(str::as_bytes),
+            None,
+        );
+        let confidence = match sniffed.confidence {
+            SniffedEncodingConfidence::Certain => EncodingConfidence::Certain,
+            SniffedEncodingConfidence::Tentative => EncodingConfidence::Tentative,
+        };
+        (sniffed.encoding, confidence)
     };
+
+    let decoder = Encoding::for_label(encoding.as_bytes()).expect("the encoding is one of the Encoding Standard");
+    let (decoded, _, _) = decoder.decode(input);
+    let source = ak::Utf16String::from_utf8(&decoded);
+    let scripting_mode = scripting_mode_for(main_thread, document);
+    let parser = HtmlParser::create(
+        main_thread,
+        document,
+        HtmlParserKind::WithInput,
+        scripting_mode,
+        CodeUnits::from(Utf16View::from(source.as_units())),
+        source,
+        confidence,
+    );
+    set_document_encoding(document, encoding);
+    parser
+}
+
+/// Creates a parser as create_parser_with_uncertain_encoding() does, for a resource whose transport layer specifies no
+/// character encoding.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_parser_create_with_uncertain_encoding(
+    document: &NodeCell,
+    input: ak::Span<'_, u8>,
+) -> NonNull<HtmlParser> {
+    // SAFETY: The document is live, and this is called on the main thread.
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    create_parser_with_uncertain_encoding(&mut main_thread, document, input.as_slice(), None)
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
+pub(crate) fn create_script_created_parser(main_thread: &mut MainThread<'_>, document: NodeRef) -> NonNull<HtmlParser> {
+    let scripting_mode = scripting_mode_for(main_thread, document);
     let parser = HtmlParser::create(
         main_thread,
         document,
@@ -2575,9 +2646,7 @@ pub extern "C" fn rust_html_parser_run(parser: &HtmlParser) {
 /// post-parse action unless the parser paused.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_parser_run_and_record_source(parser: &HtmlParser) {
-    // SAFETY: The parser's document is live, and the string for the call.
-    unsafe { web_html_parser_set_document_source(parser.document().cell(), parser.source.raw_identity()) };
-    parser.run_until_completion(false);
+    parser.run_and_record_source();
 }
 
 /// Checks whether the parser can resume after a parser-blocking script once the script is ready, if the parser is
@@ -2620,39 +2689,7 @@ pub extern "C" fn rust_html_parser_flag(parser: &HtmlParser, flag: HtmlParserFla
     }
 }
 
-/// Lets the insertion point of the parser be just before the next input character.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_update_insertion_point(parser: &HtmlParser) {
-    parser.update_insertion_point();
-}
-
-/// Inserts `input` into the input stream of the parser just before the insertion point.
-///
-/// # Safety
-///
-/// `input` must name as many live code units as its length says.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parser_insert_input_at_insertion_point(
-    parser: &HtmlParser,
-    input: RustFfiHtmlUtf16View,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let input = unsafe { utf16_view_from_ffi(input) };
-    parser.insert_input_at_insertion_point(input);
-}
-
-/// Inserts an explicit "EOF" character at the end of the input stream of the parser.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_insert_eof(parser: &HtmlParser) {
-    parser.insert_eof();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_switch_the_tokenizer_to_the_plaintext_state(parser: &HtmlParser) {
-    parser.with_tokenizer(|tokenizer| tokenizer.switch_to(State::PLAINTEXT));
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_parser_set_allow_declarative_shadow_roots(parser: &HtmlParser, allow: bool) {
-    parser.allow_declarative_shadow_roots.set(allow);
+    parser.set_allow_declarative_shadow_roots(allow);
 }

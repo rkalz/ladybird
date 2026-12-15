@@ -41,12 +41,9 @@ namespace Web::DOM::RustFFI {
 
 struct InputData;
 struct KeyInputState;
-struct TargetRange;
 enum class ClipboardAction : uint8_t;
 enum class EventHandlerStep : uint8_t;
 enum class EventResult : uint8_t;
-enum class InputEventsTargetEdit : uint8_t;
-enum class InputEventsTargetKind : uint8_t;
 enum class InputEventsTargetMovement : uint8_t;
 enum class InputType : uint8_t;
 enum class KeyScroll : uint8_t;
@@ -102,6 +99,8 @@ public:
     EventResult insert_replacement_text(Utf16String const&);
     bool select_word_for_dictionary_lookup(CSSPixelPoint visual_viewport_position);
     void update_hover_at_last_known_mouse_position(Optional<i64> visual_animation_sample_time_nanoseconds = {});
+    void update_hover_from_embedder(Optional<CSSPixelPoint> position, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers);
+    void did_change_browser_zoom(double previous_device_pixels_per_css_pixel);
 
     struct MousePosition {
         CSSPixelPoint visual_viewport_position;
@@ -151,8 +150,6 @@ public:
     // The handling of keys runs in Rust, see Rust/src/html/key_input.rs. These are the callbacks through which it
     // reaches the event handler of a navigable, the events and the input events targets that C++ keeps.
     static void key_input_state(EventHandler*, DOM::RustFFI::KeyInputState*);
-    static bool input_events_target_edit(DOM::Node* target, DOM::RustFFI::InputEventsTargetKind, DOM::RustFFI::InputEventsTargetEdit, DOM::RustFFI::InputType, DOM::RustFFI::InputData const*, u32 typed_code_point, DOM::RustFFI::TargetRange*);
-    static void input_events_target_move(DOM::Node* target, DOM::RustFFI::InputEventsTargetKind, DOM::RustFFI::InputEventsTargetMovement, bool collapse);
     static DOM::RustFFI::EventResult key_input_step(EventHandler*, DOM::RustFFI::EventHandlerStep, DOM::Node* document, u32 modifiers);
     static bool content_navigable_event_handler(DOM::Node* container, EventHandler** handler);
     static EventHandler* hosted_focused_navigable_event_handler(EventHandler*);
@@ -269,6 +266,7 @@ private:
         bool pointer_event_stream_suppressed { false };
         unsigned buttons { 0 };
         unsigned modifiers { 0 };
+        Optional<CSSPixelPoint> previous_screen_position_for_movement;
         // NB: A pointercancel uses the last dispatched position.
         Optional<PointerEventPosition> last_position;
         Optional<PointerEventSnapshot> last_event;
@@ -318,7 +316,7 @@ private:
     // locked pointer go to it, as those of a captured pointer go to the pointer capture target override.
     GC::Ptr<DOM::Element> pointer_lock_target() const;
     Optional<Target> target_for_mouse_position(CSSPixelPoint position, Optional<i64> visual_animation_sample_time_nanoseconds = {});
-    GC::Ptr<DOM::Node> focus_candidate_for_position(Layout::BegunRead const& read, CSSPixelPoint) const;
+    void focus_for_press(DOM::Document&, CSSPixelPoint visual_viewport_position);
 
     void run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked);
     DOM::RustFFI::MouseSelectionOutcome run_mouse_selection_step(DOM::Document&, DOM::RustFFI::MouseSelectionStep, DOM::RustFFI::MouseSelectionInput const&);
@@ -377,7 +375,7 @@ private:
     void report_hovered_link_to_client(GC::Ptr<DOM::Node>);
 
     void dispatch_chrome_widget_pointer_event(Optional<Compositing::RustFFI::NodeSlotId> resize_handle, PointerEventType, unsigned button, CSSPixelPoint visual_viewport_position);
-    void update_nested_navigable_under_pointer(GC::Ptr<HTML::LocalNavigable>);
+    void update_nested_navigable_under_pointer(GC::Ptr<HTML::Navigable>);
 
     void update_cursor(Layout::BegunRead const& read, Layout::Node const*, GC::Ptr<DOM::Node> host_element, Layout::Node const* dispatch_layout_node, Optional<Compositing::RustFFI::NodeSlotId> resize_handle, bool hit_text_fragment = false);
     void note_hover_may_be_stale();
@@ -405,7 +403,7 @@ private:
     GC::Weak<DOM::Node> m_last_mousedown_target;
     GC::Weak<DOM::Node> m_mousedown_target;
     bool m_mousedown_was_locked { false };
-    GC::Weak<HTML::LocalNavigable> m_nested_navigable_under_pointer;
+    GC::Weak<HTML::Navigable> m_nested_navigable_under_pointer;
     Optional<CSSPixelPoint> m_mousedown_visual_viewport_position;
     int m_mousedown_click_count { 0 };
     bool m_mousedown_target_is_drag_candidate { false };
@@ -413,7 +411,6 @@ private:
     bool m_mousedown_preserved_selection { false };
 #endif
 
-    Optional<CSSPixelPoint> m_mousemove_previous_screen_position;
     Optional<CSSPixelPoint> m_last_known_mouse_visual_viewport_position;
     // Whether what is under the pointer may have moved, or changed its cursor, since the hover last followed it.
     bool m_hover_may_be_stale { false };

@@ -492,23 +492,11 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
         node: S::Node,
         context: MatchContext<'_>,
     ) -> Answer<S> {
-        // A compound with no type or universal selector written has one implied, which a default namespace
-        // constrains as well, except where the compound names the host, the selector reaches into another tree, or
-        // the compound is the subject of a logical pseudo-class's argument.
-        // The universal selector the parse implies before a compound that starts with a pseudo-element is not
-        // written.
-        let written = match compound.is_implicit_universal_anchor {
-            true => compound.simple_selectors.after_first(),
-            false => compound.simple_selectors,
-        };
         Ok(match context.namespaces.default {
             Some(default)
                 if !context.escapes_its_namespace
                     && !(context.logical_subject && is_subject)
-                    && !written.iter().any(|simple| {
-                        matches!(simple, SimpleSelector::Universal(_) | SimpleSelector::TagName(_))
-                            || matches!(simple, SimpleSelector::PseudoClass(pseudo_class) if pseudo_class.pseudo_class == PseudoClassType::Host)
-                    }) =>
+                    && has_implied_universal(compound) =>
             {
                 !self.is_in_namespace(default, node)?
             }
@@ -1164,32 +1152,12 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             true => atoms.ascii_lowercase(written),
             false => written,
         };
-        // `[ns|x]` tests the name qualified by the namespace the prefix names, which only an attribute in that
-        // namespace publishes.
-        let name = match attribute.qualified_name.namespace_type {
-            NamespaceType::Named => {
-                match context
-                    .namespaces
-                    .test_for(NamespaceType::Named, Some(attribute.qualified_name.namespace))
-                {
-                    Ok(Some(namespace)) if !namespace.is_none() => {
-                        let Some(atom) = atoms.lookup_qualified(namespace, name) else {
-                            return Ok(false);
-                        };
-                        atom
-                    }
-                    Ok(_) => name,
-                    Err(_) => return Ok(false),
-                }
-            }
-            // `[*|x]` tests the any-namespace name every attribute publishes, qualified by no namespace.
-            NamespaceType::Any => {
-                let Some(atom) = atoms.lookup_qualified(StyleAtomID::NONE, name) else {
-                    return Ok(false);
-                };
-                atom
-            }
-            _ => name,
+        let Some(name) = context.namespaces.attribute_name(
+            attribute.qualified_name.namespace_type,
+            attribute.qualified_name.namespace,
+            name,
+        ) else {
+            return Ok(false);
         };
         let any_namespace = attribute.qualified_name.namespace_type == NamespaceType::Any;
         let operator = attribute.match_type;
@@ -1511,6 +1479,39 @@ enum DecodedTest {
     Holds,
     /// It cannot be told, so neither can the compound's answer, unless another test fails.
     Unknown,
+}
+
+/// A compound with no written type or universal selector has one implied unless it names the host.
+/// A default namespace constrains that implied selector too, except across trees and on the subject
+/// of a logical pseudo-class's argument.
+fn has_implied_universal(compound: &CompoundRef<'_>) -> bool {
+    // The universal selector the parse implies before a pseudo-element is not written.
+    let written = match compound.is_implicit_universal_anchor {
+        true => compound.simple_selectors.after_first(),
+        false => compound.simple_selectors,
+    };
+    !written.iter().any(|simple| match simple {
+        SimpleSelector::Universal(_) | SimpleSelector::TagName(_) => true,
+        SimpleSelector::PseudoClass(pseudo_class) => pseudo_class.pseudo_class == PseudoClassType::Host,
+        _ => false,
+    })
+}
+
+/// The namespace required of an element matching a rule's subject compound, if any.
+/// Leave selectors reaching into another tree to the matcher.
+pub(super) fn subject_namespace(selector: Selector<'_>) -> Option<StyleAtomID> {
+    if !selector.describes_its_subject() || selector.escapes_its_namespace() {
+        return None;
+    }
+    let namespaces = selector.namespaces();
+    let subject = selector.first_compound();
+    match subject.simple_selectors.first() {
+        Some(SimpleSelector::TagName(name) | SimpleSelector::Universal(name)) => namespaces
+            .test_for(name.namespace_type, Some(name.namespace))
+            .ok()
+            .flatten(),
+        _ => namespaces.default.filter(|_| has_implied_universal(&subject)),
+    }
 }
 
 /// The dispatch bloom bits an element has to carry to match the first compound of `compound`: those of the ids and

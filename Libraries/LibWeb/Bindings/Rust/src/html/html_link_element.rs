@@ -13,12 +13,11 @@
 //! https://html.spec.whatwg.org/multipage/semantics.html#fetching-and-processing-a-resource-from-a-link-element
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libhttp_rust::header::get_decode_and_split_link_header_value;
 use libhttp_rust::link_header::{Link, parse_link_field_value};
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
 use libweb_rust::NativeMediaList;
@@ -26,7 +25,7 @@ use libweb_rust::dom::bindings::TokenListAttribute;
 use libweb_rust::html::image::referrer_policy_attribute_state;
 use libweb_rust::html::link::{
     LINK_TYPE_ICON, LINK_TYPE_STYLESHEET, current_fetch_generation, link_types_of, module_preload_destination,
-    type_matches_destination,
+    remove_associated_css_style_sheet, type_matches_destination,
 };
 use libweb_rust::html::source_set::{SourceSet, create_a_source_set_for_document, source_set_of_link_element};
 
@@ -43,6 +42,9 @@ use crate::dom::document::CppDocument;
 use crate::dom::dom_token_list::{DOMTokenList, reflected_token_list};
 use crate::dom::element::CppElement;
 use crate::domurl::url::parse_url;
+use crate::fetch::fetching::{
+    BodyIntent, FetchAlgorithms, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, UseParallelQueue, fetch,
+};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::header_list::CppHeaderList;
 use crate::fetch::infrastructure::http::requests::{
@@ -63,19 +65,13 @@ use crate::html::fetching::{
 use crate::html::html_or_svg_or_math_ml_element::nonce_of_element;
 use crate::html::policy_container::CppPolicyContainer;
 use crate::html::preload_entry::{
-    CppPreloadEntry, CppPreloadKey, set_preloaded_resource, translate_a_preload_destination,
+    PreloadEntry, PreloadEntryRef, PreloadKey, set_preloaded_resource, translate_a_preload_destination,
 };
 use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::window::device_pixel_ratio_of;
+use crate::loader::resource_loader;
 
 unsafe extern "C" {
-    /// Returns the fetch controller. The cell is a ProcessResponseConsumeBody.
-    fn web_html_link_element_fetch(
-        settings_object: *mut c_void,
-        request: *mut c_void,
-        process_response_consume_body: *mut c_void,
-    ) -> *mut c_void;
-
     /// Sets the controller of the fetch that the link element stops when it fetches again, which can be null.
     fn web_html_link_element_set_fetch_controller(link: *mut c_void, controller: *mut c_void);
 
@@ -84,9 +80,6 @@ unsafe extern "C" {
         link: *mut c_void,
         request: *mut c_void,
     ) -> bool;
-
-    /// Removes the style sheet associated with the link element, if any.
-    fn web_html_link_element_remove_associated_css_style_sheet(link: *mut c_void);
 
     /// Stops blocking scripts, rendering and the load event on the style sheet of the link element.
     fn web_html_link_element_stop_blocking_on_style_sheet(link: *mut c_void);
@@ -101,12 +94,6 @@ unsafe extern "C" {
         origin_clean: bool,
         body_bytes: *const ImmutableBytes,
     );
-
-    /// Resolves the host of the URL, if there is a ResourceLoader.
-    fn web_loader_prefetch_dns(document: *mut c_void, url: *const RustUrl, source_url: *const RustUrl);
-
-    /// Connects to the host of the URL, if there is a ResourceLoader. The document can be null.
-    fn web_loader_preconnect(document: *mut c_void, url: *const RustUrl, source_url: *const RustUrl);
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#link-processing-options
@@ -251,61 +238,6 @@ impl LinkFetch {
     }
 }
 
-#[derive(Trace)]
-enum ProcessResponseConsumeBody {
-    Default(DefaultFetch),
-    Preload(PreloadFetch),
-    Prefetch(PrefetchFetch),
-}
-
-static PROCESS_RESPONSE_CONSUME_BODY_CLASS: EmbedderClass<ProcessResponseConsumeBody> =
-    EmbedderClass::new("HTMLLinkProcessResponseConsumeBody");
-
-impl EmbedderValue for ProcessResponseConsumeBody {
-    const CLASS: &'static EmbedderClass<Self> = &PROCESS_RESPONSE_CONSUME_BODY_CLASS;
-}
-
-/// The body bytes are null where the body is null or, with `is_failure`, where reading it failed.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_link_element_process_response_consume_body(
-    process_response_consume_body: NonNull<c_void>,
-    response: &LentCppCell<cpp_class::ResponseView>,
-    is_failure: bool,
-    body_bytes: Option<&ImmutableBytes>,
-) {
-    let response = CppResponseView::from_lent(response);
-    let body_bytes = match body_bytes {
-        Some(body_bytes) => BodyBytes::ByteSequence(body_bytes),
-        None if is_failure => BodyBytes::Failure,
-        None => BodyBytes::Null,
-    };
-    // SAFETY: LibWeb passes the cell that fetch() gave it, which the fetch keeps alive.
-    let steps =
-        unsafe { Gc::from_non_null(process_response_consume_body.cast::<EmbedderCell<ProcessResponseConsumeBody>>()) };
-    match &**steps {
-        ProcessResponseConsumeBody::Default(fetch) => fetch.process_response(&response, body_bytes),
-        ProcessResponseConsumeBody::Preload(fetch) => fetch.process_response(&response, body_bytes),
-        ProcessResponseConsumeBody::Prefetch(fetch) => fetch.process_response(&response),
-    }
-}
-
-fn fetch(
-    vm: &Vm,
-    settings_object: &CppEnvironmentSettingsObject,
-    request: &CppRequest,
-    process_response_consume_body: ProcessResponseConsumeBody,
-) -> CppFetchController {
-    let steps = PROCESS_RESPONSE_CONSUME_BODY_CLASS.allocate(vm, |_| process_response_consume_body);
-    // SAFETY: The settings object, the request and the cell are live, and LibWeb returns a live fetch controller.
-    unsafe {
-        CppFetchController::from_raw(web_html_link_element_fetch(
-            settings_object.as_ptr(),
-            request.as_ptr(),
-            steps.as_ptr().cast(),
-        ))
-    }
-}
-
 /// https://html.spec.whatwg.org/multipage/semantics.html#create-link-options-from-element
 fn create_link_options_from_element(el: &CppElement) -> LinkProcessingOptions {
     // 1. Let document be el's node document.
@@ -380,12 +312,12 @@ fn create_link_options_from_element(el: &CppElement) -> LinkProcessingOptions {
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
-fn referrer_policy_state(value: Option<&Utf16String>) -> ReferrerPolicy {
+pub(crate) fn referrer_policy_state(value: Option<&Utf16String>) -> ReferrerPolicy {
     ReferrerPolicy::from_index(referrer_policy_attribute_state(value.map(Utf16String::as_units)) as u8)
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fetch-priority-attribute
-fn fetch_priority_state(value: Option<&Utf16String>) -> RequestPriority {
+pub(crate) fn fetch_priority_state(value: Option<&Utf16String>) -> RequestPriority {
     value
         .and_then(request_priority_from_string)
         .unwrap_or(RequestPriority::Auto)
@@ -459,8 +391,7 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
     // 3. If request is null, then return.
     let Some(request) = request else {
         // AD-HOC: The style sheet of an earlier fetch no longer applies.
-        // SAFETY: The element is live.
-        unsafe { web_html_link_element_remove_associated_css_style_sheet(el.as_ptr()) };
+        remove_associated_css_style_sheet(el.on_main_thread(), el.cell());
         return;
     };
 
@@ -479,12 +410,20 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
     // 6. Fetch request with processResponseConsumeBody set to the following steps given response response and null,
     //    failure, or a byte sequence bodyBytes:
     // NB: DefaultFetch::process_response() runs these steps.
-    let steps = ProcessResponseConsumeBody::Default(DefaultFetch {
+    let steps = DefaultFetch {
         element: el.clone(),
         fetch_generation: fetch_generation_of(el),
         request_url: request.parsed_url(),
-    });
-    let controller = fetch(vm, &el.relevant_settings_object(), &request, steps);
+    };
+    let controller = fetch(
+        &el.relevant_settings_object(),
+        &request,
+        &FetchAlgorithms {
+            body_intent: BodyIntent::ConsumeForCallback,
+            process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, steps)),
+        },
+        UseParallelQueue::No,
+    );
     set_fetch_controller(el, Some(&controller));
 
     // AD-HOC: A stopped fetch, such as one of a document that was stopped, never processes its response. Stop blocking
@@ -499,9 +438,9 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
     });
 }
 
-impl DefaultFetch {
+impl ProcessResponseConsumeBody for DefaultFetch {
     /// Step 6 of https://html.spec.whatwg.org/multipage/semantics.html#default-fetch-and-process-the-linked-resource
-    fn process_response(&self, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+    fn process_response(&self, _vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // "if, since the resource in question was fetched, it has become appropriate to fetch it again"
         if self.fetch_generation != fetch_generation_of(&self.element) {
             return;
@@ -600,14 +539,7 @@ pub extern "C" fn web_html_link_element_fetch_and_process_the_linked_dns_prefetc
     if document.is_decoded_svg() {
         return;
     }
-    // SAFETY: The document is live, and the URLs are lent for the call.
-    unsafe {
-        web_loader_prefetch_dns(
-            document.as_ptr(),
-            &RustUrl::from_url(&url),
-            &RustUrl::from_url(&document.fallback_base_url()),
-        );
-    }
+    resource_loader::prefetch_dns(&document, &url, &document.fallback_base_url());
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#link-type-preconnect:fetch-and-process-the-linked-resource-2
@@ -750,22 +682,30 @@ pub extern "C" fn web_html_link_element_fetch_and_process_the_linked_prefetch_re
     // 6. Let processPrefetchResponse be the following steps given a response response and null, failure, or a byte
     //    sequence bytesOrNull:
     // NB: PrefetchFetch::process_response() runs these steps.
-    let process_prefetch_response = ProcessResponseConsumeBody::Prefetch(PrefetchFetch {
+    let process_prefetch_response = PrefetchFetch {
         element: el.clone(),
         fetch_generation: fetch_generation_of(&el),
-    });
+    };
 
     // 7. The user agent should fetch request, with processResponseConsumeBody set to processPrefetchResponse. User
     //    agents may delay the fetching of request to prioritize other requests that are necessary for the current
     //    document.
-    let controller = fetch(vm, &el.relevant_settings_object(), &request, process_prefetch_response);
+    let controller = fetch(
+        &el.relevant_settings_object(),
+        &request,
+        &FetchAlgorithms {
+            body_intent: BodyIntent::ConsumeForCallback,
+            process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, process_prefetch_response)),
+        },
+        UseParallelQueue::No,
+    );
     set_fetch_controller(&el, Some(&controller));
 }
 
-impl PrefetchFetch {
+impl ProcessResponseConsumeBody for PrefetchFetch {
     /// Step 6 of
     /// https://html.spec.whatwg.org/multipage/links.html#link-type-prefetch:fetch-and-process-the-linked-resource-2
-    fn process_response(&self, response: &CppResponseView) {
+    fn process_response(&self, _vm: &Vm, response: &CppResponseView, _body_bytes: BodyBytes<'_>) {
         if self.fetch_generation != fetch_generation_of(&self.element) {
             return;
         }
@@ -820,24 +760,14 @@ fn preconnect(options: &LinkProcessingOptions) {
         Some(document) => document.fallback_base_url(),
         None => options.environment.api_base_url(),
     };
-    // SAFETY: The document is null or live, and the URLs are lent for the call.
-    unsafe {
-        web_loader_preconnect(
-            options
-                .document
-                .as_ref()
-                .map_or(core::ptr::null_mut(), CppDocument::as_ptr),
-            &RustUrl::from_url(&url),
-            &RustUrl::from_url(&source_url),
-        );
-    }
+    resource_loader::preconnect(options.document.as_ref(), &url, &source_url);
 }
 
 #[derive(Trace)]
 struct PreloadFetch {
     document: Option<CppDocument>,
     process_response: Option<LinkFetch>,
-    entry: CppPreloadEntry,
+    entry: PreloadEntryRef,
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#preload
@@ -881,10 +811,10 @@ fn preload(vm: &Vm, options: &mut LinkProcessingOptions, process_response: Optio
     // FIXME: 5. Let unsafeEndTime be 0.
 
     // 6. Let entry be a new preload entry whose integrity metadata is options's integrity.
-    let entry = CppPreloadEntry::create(&options.integrity);
+    let entry = PreloadEntry::create(vm, options.integrity.clone());
 
     // 7. Let key be the result of creating a preload key given request.
-    let key = CppPreloadKey::create(&request);
+    let key = PreloadKey::create(&request);
 
     // 8. If options's document is null, then set request's initiator type to "early hint".
     if options.document.is_none() {
@@ -907,16 +837,24 @@ fn preload(vm: &Vm, options: &mut LinkProcessingOptions, process_response: Optio
     // 11. Set controller to the result of fetching request, with processResponseConsumeBody set to the following steps
     //     given a response response and null, failure, or a byte sequence bodyBytes:
     // NB: PreloadFetch::process_response() runs these steps.
-    let steps = ProcessResponseConsumeBody::Preload(PreloadFetch {
+    let steps = PreloadFetch {
         document: options.document.clone(),
         process_response,
-        entry: entry.clone(),
-    });
-    let controller = fetch(vm, &options.environment, &request, steps);
-    entry.set_controller(&controller);
+        entry,
+    };
+    let controller = fetch(
+        &options.environment,
+        &request,
+        &FetchAlgorithms {
+            body_intent: BodyIntent::ConsumeForCallback,
+            process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, steps)),
+        },
+        UseParallelQueue::No,
+    );
+    entry.set_controller(controller.clone());
 
     // AD-HOC: A stopped preload cancels its entry, so no consumer waits for a response that may never come.
-    controller.set_stop_steps(vm, entry.clone(), |_, entry| entry.cancel());
+    controller.set_stop_steps(vm, entry, |_, entry| entry.cancel());
 
     // 12. Let commit be the following steps given a Document document:
     let commit = |document: &CppDocument| {
@@ -926,7 +864,7 @@ fn preload(vm: &Vm, options: &mut LinkProcessingOptions, process_response: Optio
         }
 
         // 2. Set document's map of preloaded resources[key] to entry.
-        set_preloaded_resource(document, &key, &entry);
+        set_preloaded_resource(vm, document, key, entry);
     };
 
     // 13. If options's document is null, then set options's on document ready to commit. Otherwise, call commit with
@@ -938,13 +876,16 @@ fn preload(vm: &Vm, options: &mut LinkProcessingOptions, process_response: Optio
 }
 
 /// Step 10 of https://html.spec.whatwg.org/multipage/links.html#preload
-fn report_timing(entry: &CppPreloadEntry, document: &CppDocument) {
-    entry.controller().report_timing(&document.relevant_settings_object());
+fn report_timing(entry: &PreloadEntry, document: &CppDocument) {
+    entry
+        .controller()
+        .expect("the preload has started")
+        .report_timing(&document.relevant_settings_object());
 }
 
-impl PreloadFetch {
+impl ProcessResponseConsumeBody for PreloadFetch {
     /// Step 11 of https://html.spec.whatwg.org/multipage/links.html#preload
-    fn process_response(&self, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+    fn process_response(&self, _vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // FIXME: If the response is CORS cross-origin, we must use its internal response to query any of its data. See:
         //        https://github.com/whatwg/html/issues/9355
         // NB: Step 1 sets the body of a clone of response, so the response fetch delivered never changes. Nothing can
@@ -976,12 +917,10 @@ impl PreloadFetch {
         // 5. If entry's on response available is null, then set entry's response to response; otherwise call entry's
         //    on response available given response.
         // AD-HOC: A cancelled entry takes no response, and an entry gives its response once.
-        if !self.entry.has_on_response_available() {
-            if !self.entry.cancelled() {
-                self.entry.set_response(&response);
-            }
-        } else {
-            self.entry.take_and_call_on_response_available(&response);
+        if let Some(on_response_available) = self.entry.take_on_response_available() {
+            on_response_available.call(Some(&response));
+        } else if !self.entry.cancelled() {
+            self.entry.set_response(response.clone());
         }
 
         // 6. If processResponse is given, then call processResponse with response.
@@ -1104,7 +1043,7 @@ pub unsafe extern "C" fn web_html_process_link_headers(
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers
-fn process_link_headers(
+pub(crate) fn process_link_headers(
     vm: &Vm,
     document: &CppDocument,
     response_header_list: &CppHeaderList,

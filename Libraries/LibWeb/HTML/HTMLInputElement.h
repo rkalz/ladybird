@@ -92,9 +92,6 @@ public:
     bool run_input_step(DOM::RustFFI::InputStep, bool flag, DOM::Node* other);
     Utf16String input_string(DOM::RustFFI::InputString);
 
-    bool user_validity() const { return has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY); }
-    void set_user_validity(bool);
-
     bool has_uncommitted_changes() const { return has_text_control_flag(DOM::RustFFI::INPUT_HAS_UNCOMMITTED_CHANGES); }
 
     void ensure_user_agent_shadow_tree(Badge<Internals::Internals>) { DOM::RustFFI::rust_html_input_shadow_tree_step(this, DOM::RustFFI::InputShadowTreeStep::CreateIfNeeded, false); }
@@ -192,7 +189,8 @@ public:
     bool multiple_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_MULTIPLE_APPLIES); }
     bool required_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_REQUIRED_APPLIES); }
     bool checked_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CHECKED_APPLIES); }
-    bool has_selectable_text() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_SELECTABLE_TEXT); }
+    // NB: Out of line, since WebContent asks it too, and the LibWeb DLL on Windows does not export the type facts.
+    bool has_selectable_text() const;
 
     bool supports_a_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SUPPORTS_A_PICKER); }
     bool is_open() const { return has_text_control_flag(DOM::RustFFI::INPUT_PICKER_IS_OPEN); }
@@ -219,8 +217,6 @@ private:
     void show_picker_of_supported_type();
     virtual void computed_properties_changed() override;
     bool installed_style_needs_shadow_tree() const;
-
-    virtual EventResult handle_return_key(Utf16FlyString const& ui_input_type) override;
 
     // ^DOM::EventTarget
     virtual void did_lose_focus() override;

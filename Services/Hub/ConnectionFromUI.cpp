@@ -308,6 +308,23 @@ void ConnectionFromUI::extension_action_clicked(u64 owner_view_id, String extens
         dbgln("Hub: Unable to run the toolbar button of the extension {}: {}", extension_id, result.error());
 }
 
+Messages::HubServer::ExtensionButtonMenuItemsResponse ConnectionFromUI::extension_button_menu_items(u64 owner_view_id, String extension_id)
+{
+    auto* view = find_view(owner_view_id);
+    if (!view || !view->is_tab())
+        return Vector<WebView::ExtensionMenu> {};
+    return WebView::ExtensionMenus::button_menu_for(*view, extension_id);
+}
+
+void ConnectionFromUI::open_extension_options_page(u64 owner_view_id, String extension_id)
+{
+    auto* view = find_view(owner_view_id);
+    if (!view || !view->is_tab())
+        return;
+    if (auto result = WebView::ExtensionActions::open_options_page(*view, extension_id); result.is_error())
+        dbgln("Hub: Unable to open the options page of the extension {}: {}", extension_id, result.error());
+}
+
 // The popup takes input once the user sees it, so that no input meant for what was there before lands on it as it
 // appears. As it resizes, it is the extension's page that changes, which the user already sees.
 void ConnectionFromUI::extension_popup_did_show(u64 view_id)
@@ -1391,10 +1408,10 @@ void ConnectionFromUI::view_copy_context_menu_image(u64 view_id)
         view->copy_context_menu_image();
 }
 
-void ConnectionFromUI::view_click_extension_menu_item(u64 view_id, u64 item_id)
+void ConnectionFromUI::view_click_extension_menu_item(u64 view_id, u64 item_id, u32 modifiers)
 {
     if (auto* view = find_view_accepting_input(view_id))
-        WebView::ExtensionMenus::click(*view, item_id);
+        WebView::ExtensionMenus::click(*view, item_id, modifiers);
 }
 
 void ConnectionFromUI::view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate)

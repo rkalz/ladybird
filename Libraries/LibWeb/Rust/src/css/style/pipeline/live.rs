@@ -18,6 +18,7 @@ use super::super::input_types::{
 };
 use super::super::selector_evaluation::StructuralRead;
 use super::super::*;
+use super::bloom::AncestorPath;
 use super::drive::DriveRecords;
 use super::invalidation::{
     AnchorReach, Dependency, HeldDependency, InvalidationMap, PositionKey, ReachCombinator, Step, Trigger, TriggerReach,
@@ -172,8 +173,6 @@ struct LiveScratch {
     /// The DOM order version of the tree the memos measured where siblings stand in, where the
     /// transaction they measured it for moved no element, so the tree before it was the same.
     memos_dom_order_version: Option<u64>,
-    /// Bumped on every invalidation pass so per-thread ancestor filter caches never cross transactions.
-    invalidation_generation: u64,
     /// What the invalidation of a transaction works in.
     invalidate: InvalidateScratch,
     /// The records the last pass replaced.
@@ -1511,8 +1510,6 @@ impl Live {
             }
         }
         self.scratch.memos_dom_order_version = (!moved_any).then_some(dom_order_version);
-        self.scratch.invalidation_generation = self.scratch.invalidation_generation.wrapping_add(1).max(1);
-        let invalidation_generation = self.scratch.invalidation_generation;
         let (map, index) = (&self.invalidation, &self.index);
         let mut serial_memo = self
             .scratch
@@ -1633,25 +1630,25 @@ impl Live {
         let (mut visits, mut tests) = (follower.visits, follower.tests);
         drop(serial_memo);
 
-        // The next sibling an element that left had, which may have left as well.
-        let departed_next: std::sync::OnceLock<HashMap<StyleNodeID, Option<StyleNodeID>>> = std::sync::OnceLock::new();
-        let departed_next_map = || {
-            departed_next.get_or_init(|| {
-                moves
-                    .iter()
-                    .filter(|&&(node, left, _)| left && !tree.is_live(node))
-                    .map(|&(node, _, next)| (node, next))
-                    .collect()
-            })
-        };
-        let live_from = |mut node: Option<StyleNodeID>| {
-            while let Some(current) = node {
-                if tree.is_live(current) {
-                    return Some(current);
-                }
-                node = departed_next_map().get(&current).copied().flatten();
+        // Find the first live sibling after a run of departed ones once for the whole run.
+        // NB: An element moved to another parent is still live and ends a run too.
+        let past_departed = std::sync::OnceLock::new();
+        let live_from = |node: Option<StyleNodeID>| {
+            let node = node?;
+            if tree.is_live(node) {
+                return Some(node);
             }
-            None
+            let known = past_departed.get_or_init(|| {
+                let mut known = HashMap::default();
+                let next_before = |node| relations_moved.get(&node)?.0?.next_element_sibling;
+                for &(sibling, left, _) in moves.iter() {
+                    if left {
+                        first_past_run(sibling, |node| !tree.is_live(node), next_before, &mut known);
+                    }
+                }
+                known
+            });
+            known.get(&node).copied().flatten()
         };
         // What an element arriving or leaving changes for its later siblings, as all its facts
         // appearing or disappearing.
@@ -1721,9 +1718,10 @@ impl Live {
                 if !left && restyled_whole(projection.parent(node)) {
                     continue;
                 }
-                let Some(first_later_sibling) = live_from(first_later_sibling)
-                    .and_then(|sibling| first_not_arrived(sibling, arrived_set(), next_sibling, &mut past_arrived))
-                else {
+                let Some(first_later_sibling) = live_from(first_later_sibling).and_then(|sibling| {
+                    let arrived = arrived_set();
+                    first_past_run(sibling, |node| arrived.contains(&node), next_sibling, &mut past_arrived)
+                }) else {
                     continue;
                 };
                 let (triggers, node_bloom) = match left {
@@ -1893,7 +1891,6 @@ impl Live {
             let mut memo = memo.lock().expect("no invalidation panicked");
             let mut follower = Follower::new(state, map, index, &mut memo);
             follower.subtrees_left = subtrees_left;
-            follower.invalidation_generation = invalidation_generation;
             for run in chunk {
                 let changed = &by_element[run.clone()];
                 follower.follow_changes(changed[0].0, changed);
@@ -1951,6 +1948,10 @@ impl Live {
                 self.hints.add_for(node, bits, entry);
             }
             recycle(&mut memo.added);
+            // The path and its keys are valid only for this transaction.
+            if let Some(path) = &mut memo.ancestors {
+                path.recycle();
+            }
             recycle_map(&mut memo.past_arrived);
             recycle_map(&mut memo.later_blooms);
         }
@@ -2776,28 +2777,6 @@ struct RelativeAnchors {
     restyled: HashSet<(StyleNodeID, u32)>,
 }
 
-struct AncestorFilterCache {
-    filter: super::bloom::AncestorFilter,
-    generation: u64,
-    parent: Option<StyleNodeID>,
-    keys: SmallVec<[u32; 32]>,
-}
-
-impl AncestorFilterCache {
-    fn new() -> Self {
-        Self {
-            filter: super::bloom::AncestorFilter::new(),
-            generation: 0,
-            parent: None,
-            keys: SmallVec::new(),
-        }
-    }
-
-    fn heap_size(&self) -> usize {
-        self.filter.heap_size() + crate::heap_size::small_vec_bytes(&self.keys)
-    }
-}
-
 /// What a thread following changes keeps between the changes it follows in a transaction.
 #[derive(Default)]
 struct FollowScratch {
@@ -2807,8 +2786,9 @@ struct FollowScratch {
     before: MatchScratch,
     /// What the followers on the thread added, which the invalidation takes once they are done.
     added: Vec<(StyleNodeID, HintBits, u32)>,
-    /// Cached ancestor Bloom filter for the parent of the last sibling followed in this transaction.
-    ancestors: Option<AncestorFilterCache>,
+    /// The ancestors of the last element followed in this transaction,
+    /// with the keys they carried both before and after the changes.
+    ancestors: Option<AncestorPath>,
     /// The first sibling that did not arrive from each arrived sibling the thread walked over in
     /// this transaction, which the invalidation clears once it is done.
     past_arrived: HashMap<StyleNodeID, Option<StyleNodeID>>,
@@ -2817,9 +2797,9 @@ struct FollowScratch {
     later_blooms: HashMap<StyleNodeID, u64>,
 }
 
-/// What the changed element being followed matches of each compound on its own and from it
-/// leftwards, after and before, by the map's memo slot of the compound or of its kind of own tests,
-/// which a follower forgets for the next element.
+/// The answers for one changed element, before and after the transaction. We cache
+/// a compound's own tests separately from the walk to its left, so compounds with
+/// different tests can still share the result of that walk.
 struct CompoundMemo {
     /// The stamp of the element whose answers each slot holds: starting the next element is a new
     /// stamp, not a clearing.
@@ -2829,8 +2809,7 @@ struct CompoundMemo {
     stamp: u16,
 }
 
-/// What a memo answer of a compound is: of the element on its own or from it leftwards, after or
-/// before the transaction.
+/// Which part of the selector was matched and on which side of the transaction.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MemoKind {
     Own { before: bool },
@@ -2871,7 +2850,7 @@ impl FollowScratch {
             + self.after.heap_size()
             + self.before.heap_size()
             + crate::heap_size::vec_bytes(&self.added)
-            + self.ancestors.as_ref().map_or(0, AncestorFilterCache::heap_size)
+            + self.ancestors.as_ref().map_or(0, AncestorPath::heap_size)
             + crate::heap_size::map_bytes(&self.past_arrived)
             + crate::heap_size::map_bytes(&self.later_blooms)
     }
@@ -3107,27 +3086,27 @@ impl Hints {
     }
 }
 
-/// The first of `first` and its later siblings not in `arrived`, as `next` tells them, remembering in `past_arrived`
-/// what it finds for each one it walks over: a run of arrived siblings is walked once.
-fn first_not_arrived(
+/// The first of `first` and its later siblings outside the run, remembering the answer
+/// for each sibling we pass so the run is walked once.
+fn first_past_run(
     first: StyleNodeID,
-    arrived: &HashSet<StyleNodeID>,
+    in_run: impl Fn(StyleNodeID) -> bool,
     next: impl Fn(StyleNodeID) -> Option<StyleNodeID>,
-    past_arrived: &mut HashMap<StyleNodeID, Option<StyleNodeID>>,
+    past_run: &mut HashMap<StyleNodeID, Option<StyleNodeID>>,
 ) -> Option<StyleNodeID> {
     let mut walked: SmallVec<[StyleNodeID; 16]> = SmallVec::new();
     let mut current = Some(first);
     let found = loop {
-        let Some(sibling) = current.filter(|sibling| arrived.contains(sibling)) else {
+        let Some(sibling) = current.filter(|&sibling| in_run(sibling)) else {
             break current;
         };
-        if let Some(&known) = past_arrived.get(&sibling) {
+        if let Some(&known) = past_run.get(&sibling) {
             break known;
         }
         walked.push(sibling);
         current = next(sibling);
     };
-    past_arrived.extend(walked.into_iter().map(|sibling| (sibling, found)));
+    past_run.extend(walked.into_iter().map(|sibling| (sibling, found)));
     found
 }
 
@@ -3272,8 +3251,7 @@ struct Follower<'a> {
     /// The hints the elements followed to get, with the rule index entry each is for, or
     /// `u32::MAX` for every entry.
     added: &'a mut Vec<(StyleNodeID, HintBits, u32)>,
-    ancestors: &'a mut Option<AncestorFilterCache>,
-    invalidation_generation: u64,
+    ancestors: &'a mut Option<AncestorPath>,
     visits: u64,
     tests: u64,
 }
@@ -3362,7 +3340,6 @@ impl<'a> Follower<'a> {
             memo,
             added,
             ancestors,
-            invalidation_generation: 0,
             visits: 0,
             tests: 0,
         }
@@ -3376,26 +3353,8 @@ impl<'a> Follower<'a> {
             return;
         }
         self.memo.start(self.map.memo_slot_count());
-        let mut cache = self.ancestors.take().unwrap_or_else(AncestorFilterCache::new);
-        let after_parent = self.projection.parent(node);
-        let same_parent = after_parent.is_some()
-            && self.invalidation_generation != 0
-            && self.projection.parent_on(TransactionFactSide::Before, node) == after_parent;
-        let cache_hit = same_parent && cache.generation == self.invalidation_generation && cache.parent == after_parent;
-        if !cache_hit {
-            for &key in &cache.keys {
-                cache.filter.remove(key);
-            }
-            cache.keys.clear();
-            let ancestor_keys = self.ancestor_keys(node);
-            for &key in &ancestor_keys {
-                cache.filter.insert(key);
-            }
-            cache.keys = ancestor_keys;
-            cache.generation = self.invalidation_generation;
-            cache.parent = if same_parent { after_parent } else { None };
-        }
-        let ancestors = &cache.filter;
+        let path = self.ancestor_path(node);
+        let ancestors = &path.filter;
         let map = self.map;
         let either_bloom = if self.state.document_matching().fold_ids_and_classes {
             u64::MAX
@@ -3426,7 +3385,7 @@ impl<'a> Follower<'a> {
                 }
             });
         }
-        *self.ancestors = Some(cache);
+        *self.ancestors = Some(path);
         for entry in reasons {
             self.add_for(node, RESTYLE_SELF, entry);
         }
@@ -3853,7 +3812,8 @@ impl<'a> Follower<'a> {
         if self.all_in_the_document {
             return Some(None);
         }
-        let scopes = self.index.scopes_of(self.index.entries.placement(entry as usize).group);
+        let group = self.index.entries.placement(entry as usize).group;
+        let scopes = self.index.scopes_of(group);
         let scope = match *scopes {
             [] => return None,
             [TreeScopeID::DOCUMENT] => return Some(None),
@@ -3870,7 +3830,7 @@ impl<'a> Follower<'a> {
                     )
                     .chain(state.scopes_slotted_into(element))
                     .chain(state.part_exposure_scopes(element))
-                    .filter(|scope| scopes.contains(scope));
+                    .filter(|scope| self.index.group_of(*scope) == Some(group));
                 let scope = reaching.next()?;
                 if reaching.any(|other| other != scope) {
                     return None;
@@ -4203,7 +4163,9 @@ impl<'a> Follower<'a> {
         if effects.iter().all(|held| held.ancestor_hashes.is_empty()) {
             return;
         }
-        let mut keys = self.ancestor_keys(node);
+        let mut path = self.ancestor_path(node);
+        // Add the keys of the old chain for this query only.
+        let mut keys: SmallVec<[u32; 32]> = SmallVec::new();
         let mut ancestor = self.projection.parent_on(TransactionFactSide::Before, node);
         while let Some(current) = ancestor {
             if let Some(row) = self.row_before(current) {
@@ -4211,36 +4173,37 @@ impl<'a> Follower<'a> {
             }
             ancestor = self.projection.parent_on(TransactionFactSide::Before, current);
         }
-        let mut cache = self.ancestors.take().unwrap_or_else(AncestorFilterCache::new);
-        for &key in &cache.keys {
-            cache.filter.remove(key);
-        }
-        cache.keys.clear();
-        cache.parent = None;
+        let filter = &mut path.filter;
         for &key in &keys {
-            cache.filter.insert(key);
+            filter.insert(key);
         }
-        effects.retain(|held| cache.filter.might_contain_all(&held.ancestor_hashes));
+        effects.retain(|held| filter.might_contain_all(&held.ancestor_hashes));
         for &key in &keys {
-            cache.filter.remove(key);
+            filter.remove(key);
         }
-        *self.ancestors = Some(cache);
+        *self.ancestors = Some(path);
     }
 
-    /// The keys the ancestors of `node` carry, now and before the transaction.
-    fn ancestor_keys(&self, node: StyleNodeID) -> SmallVec<[u32; 32]> {
-        let mut keys = SmallVec::new();
-        let mut ancestor = self.projection.parent(node);
-        while let Some(current) = ancestor {
-            if let Some(row) = self.projection.row_of(current) {
-                keys.extend(super::ancestor_keys_of(row));
-            }
-            if let Some(before) = self.projection.row_on(TransactionFactSide::Before, current)
-                && self.projection.facts(current) != Some(before.facts)
-            {
-                keys.extend(super::ancestor_keys_of(before));
-            }
-            ancestor = self.projection.parent(current);
+    /// Reuse the common part of the ancestor path, including the facts these
+    /// ancestors carried before the transaction. Put the path back after use.
+    fn ancestor_path(&mut self, node: StyleNodeID) -> AncestorPath {
+        let mut path = self.ancestors.take().unwrap_or_else(AncestorPath::new);
+        path.enter_parent_with(self.projection, self.projection.parent(node), |ancestor| {
+            self.ancestor_keys_at(ancestor)
+        });
+        path
+    }
+
+    /// The keys of this ancestor, now and before the transaction.
+    fn ancestor_keys_at(&self, node: StyleNodeID) -> SmallVec<[u32; 8]> {
+        let mut keys = self
+            .projection
+            .row_of(node)
+            .map_or_else(SmallVec::new, super::ancestor_keys_of);
+        if let Some(before) = self.projection.row_on(TransactionFactSide::Before, node)
+            && self.projection.facts(node) != Some(before.facts)
+        {
+            keys.extend(super::ancestor_keys_of(before));
         }
         keys
     }
@@ -4256,68 +4219,50 @@ impl<'a> Follower<'a> {
         //     their own tests, which most selectors of a sheet have a few kinds of.
         // NB: Which shadow root a compound is matched in is of the group of trees its rule decides
         //     in, so only the compounds of the document's sheets share answers by their own tests.
-        let compound_slot = self.map.compound_memo_slot(compound);
         let shares = self.all_in_the_document
             || self.index.entries.placement(compound.entry as usize).group == super::rules::ScopeGroupID::DOCUMENT;
-        let own = match self.map.own_tests_memo_slot(compound) {
-            Some(slot) if shares => slot,
-            _ => compound_slot,
-        };
-        let leftwards = match self.map.chain_memo_slot(compound) {
-            Some(slot) if shares => slot,
-            _ => compound_slot,
-        };
-        let memoized = |follower: &mut Self, kind: MemoKind| {
-            let slot = match kind {
-                MemoKind::Own { .. } => own,
-                MemoKind::Leftwards { .. } => leftwards,
-            };
+        let (own, leftwards) = self.map.memo_slots(compound, shares);
+        let memoized = |follower: &mut Self, slot: u32, kind: MemoKind| {
             if let MemoAnswer::Answered(answer) = follower.memo.get(slot, kind) {
                 return answer;
             }
             let answer = match kind {
                 MemoKind::Own { before } => follower.evaluate(compound, element, before),
-                // NB: The compound's own tests were answered first, which the walk leftwards starts from.
-                MemoKind::Leftwards { before } => {
-                    let known = follower.memo.get(own, MemoKind::Own { before });
-                    follower.matches_from_knowing(compound, element, before, known)
-                }
+                MemoKind::Leftwards { before } => follower.matches_left_of(compound, element, before),
             };
             follower.memo.set(slot, kind, answer);
             answer
         };
-        let after = memoized(self, MemoKind::Own { before: false });
-        if after.is_some() && after == memoized(self, MemoKind::Own { before: true }) {
+        let after = memoized(self, own, MemoKind::Own { before: false });
+        let before = memoized(self, own, MemoKind::Own { before: true });
+        if after.is_some() && after == before {
             return false;
         }
-        let after = memoized(self, MemoKind::Leftwards { before: false });
-        let before = memoized(self, MemoKind::Leftwards { before: true });
+        let Some(leftwards) = leftwards else {
+            return true;
+        };
+
+        // Only a match of the compound itself can depend on the rest of the selector.
+        let mut matches = |own, before| match own {
+            Some(true) => memoized(self, leftwards, MemoKind::Leftwards { before }),
+            answer => answer,
+        };
+        let after = matches(after, false);
+        let before = matches(before, true);
         !matches!((before, after), (Some(before), Some(after)) if before == after)
     }
 
-    /// Whether `element` matches the selector `compound` is of, from that compound leftwards, in
-    /// the facts from before the transaction where it is `before`, or none where that cannot be
-    /// told.
+    /// Whether `element` matched `compound` and everything to its left, or none if unknown.
     fn matches_from(&mut self, compound: Dependency, element: StyleNodeID, before: bool) -> Option<bool> {
-        self.matches_from_knowing(compound, element, before, MemoAnswer::Unasked)
-    }
-
-    /// As [`Self::matches_from`], with what the element answers for the compound's own tests
-    /// where `own` says it is known.
-    fn matches_from_knowing(
-        &mut self,
-        compound: Dependency,
-        element: StyleNodeID,
-        before: bool,
-        own: MemoAnswer,
-    ) -> Option<bool> {
-        let own = match own {
-            MemoAnswer::Answered(own) => own,
-            MemoAnswer::Unasked => self.evaluate(compound, element, before),
-        };
-        if !own? {
+        if !self.evaluate(compound, element, before)? {
             return Some(false);
         }
+        self.matches_left_of(compound, element, before)
+    }
+
+    /// Whether an element matching `compound` matches the selector to its left,
+    /// using the facts before the transaction where `before` is set.
+    fn matches_left_of(&mut self, compound: Dependency, element: StyleNodeID, before: bool) -> Option<bool> {
         let Some((combinator, left)) = self.map.left(compound) else {
             return Some(true);
         };
@@ -4975,6 +4920,43 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_checks_a_common_selector_prefix_once() {
+        use super::super::counters::StyleCounter;
+        use super::super::test_support::*;
+
+        fn tests_for(selectors: &str) -> u64 {
+            let (mut engine, nodes) = document_with_children(2);
+            let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+            add_rules(&mut engine, sheet, &format!("{selectors} {{ color: green }}"));
+            add_class(&mut engine, nodes[0], "list");
+            start_live_on(&mut engine, nodes[0], 1);
+            let tests = |engine: &StyleEngine| {
+                engine
+                    .retained
+                    .live_counters
+                    .get(StyleCounter::InvalidationTests as u32)
+            };
+            let before = tests(&engine);
+            add_class(&mut engine, nodes[1], "on");
+            run_style_update(&mut engine, nodes[0]);
+            let checked = tests(&engine) - before;
+            assert_live_matches_cold(&mut engine, nodes[0]);
+            checked
+        }
+
+        // There are no descendants to visit. Only the shared prefix has to be tested.
+        let one = tests_for(".list > .on .a");
+        assert!(one > 0);
+        assert_eq!(tests_for(".list > .on .a, .list > .on .b, .list > .on .c"), one);
+
+        // The second compound has different tests, but still walks to the same parent.
+        assert_eq!(
+            tests_for(".list > .on .a, .list > div.on .b"),
+            one + tests_for("div.on .b")
+        );
+    }
+
+    #[test]
     fn compound_memo_forgets_answers_when_the_stamp_wraps() {
         let mut memo = CompoundMemo::default();
         let kind = MemoKind::Own { before: false };
@@ -5020,9 +5002,9 @@ mod tests {
         let steps = Cell::new(0);
         let mut past_arrived = HashMap::default();
         for first in 1..SIBLINGS {
-            let found = first_not_arrived(
+            let found = first_past_run(
                 StyleNodeID::element(first),
-                &arrived,
+                |node| arrived.contains(&node),
                 next_of(&steps),
                 &mut past_arrived,
             );
@@ -5031,7 +5013,12 @@ mod tests {
         assert!(steps.get() <= SIBLINGS);
 
         let all: HashSet<StyleNodeID> = (1..=SIBLINGS).map(StyleNodeID::element).collect();
-        let found = first_not_arrived(StyleNodeID::element(1), &all, next_of(&steps), &mut HashMap::default());
+        let found = first_past_run(
+            StyleNodeID::element(1),
+            |node| all.contains(&node),
+            next_of(&steps),
+            &mut HashMap::default(),
+        );
         assert_eq!(found, None);
     }
 }

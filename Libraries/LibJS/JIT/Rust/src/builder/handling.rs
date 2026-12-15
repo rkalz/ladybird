@@ -100,7 +100,6 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::JumpTrue
         | O::JumpFalse
         | O::JumpLoop
-        | O::JumpIfLoop
         | O::JumpTrueLoop
         | O::JumpFalseLoop
         | O::JumpNullish
@@ -309,10 +308,8 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::ResolveSuperBase
         | O::GetResolvedBinding
         | O::SetResolvedBinding
-        | O::TypeofBinding
         | O::DynamicTypeofBinding
         | O::TypeofGlobal
-        | O::VerifyEnvironmentCoordinate
         | O::HasPrivateId
         | O::SetFunctionName
         | O::NewArrayWithLength
@@ -332,7 +329,6 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::GetMethod
         | O::SetVariableBindingOfBlockFunction
         | O::IteratorToArray
-        | O::CacheObjectShape
         | O::InitObjectLiteralProperty
         | O::NewRegExp
         | O::InstanceOf
@@ -340,8 +336,6 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::AddPrivateName
         | O::CreateAsyncFromSyncIterator
         | O::CreateDataPropertyOrThrow
-        | O::CreateImmutableBinding
-        | O::CreateMutableBinding
         | O::DeleteById
         | O::DeleteByValue
         | O::DeleteVariable

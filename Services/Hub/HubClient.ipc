@@ -124,6 +124,7 @@ struct WebView::ViewImplementation::InputMethodState {
     Utf16String text_before_cursor;
     Utf16String text_after_cursor;
     Optional<Web::DevicePixelRect> caret_rect;
+    Web::HTML::InputMode input_mode;
 }
 
 [ExistingCpp]
@@ -182,6 +183,8 @@ struct Hub::ExtensionAction {
     bool pinned;
     // Whether the button is a page action, which shows only for the tabs that it is enabled for.
     bool is_page_action;
+    // Whether the extension has an options page, which the menu of the button opens.
+    bool has_options_page;
 }
 
 // A group of what an extension may do, with its heading. See LibWebView/ExtensionRegistry.h.

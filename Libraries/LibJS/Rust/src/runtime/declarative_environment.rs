@@ -789,6 +789,8 @@ impl DeclarativeEnvironment {
     fn set_environment_shape(&self, shape: Gc<EnvironmentShape>) {
         assert!(self.shape.get().is_none());
         assert!(self.binding_values().size() <= shape.size());
+        // NB: A module environment finds bindings its shape would not have.
+        debug_assert!(self.class().id != ClassId::ModuleEnvironment);
 
         self.shape.set(Some(shape));
         if let Some(rare_data) = self.rare_data() {
@@ -1165,10 +1167,6 @@ impl DeclarativeEnvironment {
             .find_binding_and_index(name)
             .expect("the environment has a binding for the name");
         binding.binding(self).mutable
-    }
-
-    pub fn binding_index(&self, name: &Utf16FlyString) -> Option<usize> {
-        self.find_binding_and_index(name)?.index()
     }
 
     /// Creates the binding the environment's shape has next, with Value::EMPTY, if the shape names it `name` with

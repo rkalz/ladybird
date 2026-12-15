@@ -3045,6 +3045,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     dom_config.export.include = vec![
         "NodeCore".to_string(),
+        "SheetEngineState".to_string(),
         "ImageProviderCore".to_string(),
         "TreeVersions".to_string(),
         "CharacterDataCore".to_string(),
@@ -3169,6 +3170,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("BegunRead", "Web::Layout::RustFFI::BegunRead"),
         // NB: The row of an image, onto which the areas of its image map are published.
         ("NodeSlotId", "Compositing::RustFFI::NodeSlotId"),
+        // NB: The snap areas a scroll container is snapped to, as the layout header declares them.
+        ("FfiSnapAreaIdentity", "Web::Layout::RustFFI::FfiSnapAreaIdentity"),
         ("CppNodeFlags", "Web::DOM::CppNodeFlags"),
         ("QualifiedNameField", "Web::DOM::QualifiedName"),
         ("QualifiedNameImpl", "Web::DOM::QualifiedName::Impl"),
@@ -3196,6 +3199,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         // NB: The declarations of an element's style attribute, which its data keeps, as the value parser header
         //     declares them.
         ("DeclarationBlock", "Web::CSS::Parser::ValueParserFFI::DeclarationBlock"),
+        // NB: What a sheet's rules define, which its engine state keeps, as the style engine header declares it.
+        ("StyleRuleCache", "Web::CSS::StyleEngineFFI::StyleRuleCache"),
+        // NB: The style sheets of a document or shadow root, which only Rust reads.
+        ("StyleScopeField", "void*"),
     ] {
         dom_config.export.exclude.push(rust_name.to_string());
         dom_config
@@ -3214,7 +3221,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     expose_css_pixel_types_as_web_types(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementDefinition; class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementDefinition; class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -3232,6 +3239,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/attributes.rs"),
             manifest_dir.join("src/dom/character_data.rs"),
             manifest_dir.join("src/dom/cssom_view.rs"),
+            manifest_dir.join("src/css/scroll_state.rs"),
             manifest_dir.join("src/dom/queries.rs"),
             manifest_dir.join("src/dom/qualified_name.rs"),
             manifest_dir.join("src/dom/dispatch.rs"),
@@ -3265,6 +3273,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/clone.rs"),
             manifest_dir.join("src/dom/rooted_nodes.rs"),
             manifest_dir.join("src/dom/slots.rs"),
+            manifest_dir.join("src/css/style/sheet_owners.rs"),
             manifest_dir.join("src/dom/top_layer.rs"),
             manifest_dir.join("src/dom/id_map.rs"),
             manifest_dir.join("src/dom/language.rs"),
@@ -3319,6 +3328,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/input_shadow_tree.rs"),
             manifest_dir.join("src/html/input_state.rs"),
             manifest_dir.join("src/html/hyperlink.rs"),
+            manifest_dir.join("src/html/inertness.rs"),
             manifest_dir.join("src/html/label.rs"),
             manifest_dir.join("src/html/marquee.rs"),
             manifest_dir.join("src/html/media.rs"),
@@ -3533,6 +3543,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         .after_includes
         .get_or_insert_with(String::new)
         .push_str("\nnamespace Web::CSS::StyleValueFFI { union StyleValueData; }");
+    // C++ reads only the engine state that starts a native sheet, through the DOM header.
+    value_parser_config.export.exclude.push("NativeStyleSheet".to_string());
+    value_parser_config
+        .export
+        .include
+        .push("NativeStyleSheetMediaEvaluation".to_string());
+    value_parser_config
+        .after_includes
+        .get_or_insert_with(String::new)
+        .push_str("\nnamespace Web::CSS::Parser::ValueParserFFI { struct NativeStyleSheet; }");
 
     generate_ffi_header(
         value_parser_config,
@@ -3660,7 +3680,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .push_str("\nnamespace GC { template<class T> class Ref; }\nnamespace Web::DOM { class Element; class Node; }\nnamespace Web::CSS { struct StyleReactionApplication; }");
     // The native sheets, rules and declaration blocks the host publishes are named as the value parser header declares
     // them.
-    for name in ["DeclarationBlock", "NativeRule", "NativeStyleSheet"] {
+    for name in [
+        "DeclarationBlock",
+        "NativeRule",
+        "NativeStyleSheet",
+        "NativeStyleSheetMediaEvaluation",
+        "FfiMediaEnvironment",
+    ] {
         style_engine_config
             .export
             .rename
@@ -3670,7 +3696,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .after_includes
         .get_or_insert_with(String::new)
         .push_str(
-            "\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct NativeRule; struct NativeStyleSheet; }",
+            "\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct NativeRule; struct NativeStyleSheet; struct NativeStyleSheetMediaEvaluation; struct FfiMediaEnvironment; }",
         );
 
     // An element's style record and the sizer of a memory report are opaque to C++, which holds each by pointer, and so
@@ -3688,6 +3714,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .push_str(
             "\nnamespace Web::CSS::StyleEngineFFI { struct Record; struct HeapSizer; }\nnamespace Web::CSS::ComputedValuesFFI { struct AnimatedOverlay; struct AnimationWorkingSet; struct FfiEffectiveColorSchemeInput; }",
         );
+    // A list style type is read as the style value header declares it.
+    style_engine_config.export.rename.insert(
+        "StyleValueData".to_string(),
+        "Web::CSS::StyleValueFFI::StyleValueData".to_string(),
+    );
+    style_engine_config
+        .after_includes
+        .get_or_insert_with(String::new)
+        .push_str("\nnamespace Web::CSS::StyleValueFFI { union StyleValueData; }");
     // So are the groups of a record, which a view of one names.
     declare_style_record_groups_of_computed_values_header(&mut style_engine_config);
 
@@ -3719,6 +3754,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/css/style/rule_cache.rs"),
             manifest_dir.join("src/css/style/rule_writes.rs"),
             manifest_dir.join("src/css/style/non_author_sheets.rs"),
+            manifest_dir.join("src/css/style/scope_sheets.rs"),
+            manifest_dir.join("src/css/style/sheet_input.rs"),
             manifest_dir.join("src/css/style/style_job.rs"),
             manifest_dir.join("src/css/ffi_support.rs"),
             manifest_dir.join("src/css/style/hover_lane.rs"),
@@ -3897,22 +3934,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Encoding-detection header - namespace Web::HTML::Parser.
     let mut html_config = base_config.clone();
     html_config.namespaces = Some(vec!["Web".to_string(), "HTML".to_string(), "Parser".to_string()]);
-    html_config.export.include = [
-        "RustFfiEncodingSniffingInput",
-        "rust_html_run_encoding_sniffing_algorithm",
-        "rust_html_get_an_xml_encoding",
-        "rust_html_run_prescan_byte_stream_algorithm",
-        "rust_html_run_bom_sniff",
-    ]
-    .map(String::from)
-    .to_vec();
+    html_config.export.include = ["rust_html_run_prescan_byte_stream_algorithm"]
+        .map(String::from)
+        .to_vec();
 
     generate_ffi_header(
         html_config,
-        &[
-            manifest_dir.join("src/encoding_detection.rs"),
-            manifest_dir.join("src/encoding_sniffing.rs"),
-        ],
+        &[manifest_dir.join("src/encoding_detection.rs")],
         &out_dir,
         Path::new("HTML/Parser/RustFFI.h"),
     );

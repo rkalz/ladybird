@@ -29,6 +29,7 @@ pub use dump::dump;
 pub use dump::node_text;
 
 use ak::Zone;
+use ak::ZoneMap;
 use ak::ZoneVec;
 
 use crate::bytecode::OpCode;
@@ -36,6 +37,7 @@ use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::code::ResumeMode;
 use crate::snapshot::CellId;
+use crate::snapshot::DirectGetter;
 use crate::snapshot::Intrinsic;
 use crate::snapshot::NativeCallTarget;
 use crate::snapshot::SampleSlot;
@@ -500,7 +502,7 @@ macro_rules! define_ops {
 define_ops! {
     /// What a node does.
     ///
-    /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`,
+    /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`, `CheckObjectOrNull`,
     /// `CheckShape`, `CheckValue`, `CheckClosure`, `CheckAccessorFunction`,
     /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
     /// `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
@@ -921,6 +923,8 @@ define_ops! {
         CheckIdentityComparable,
         /// Exits unless input 0 is an object.
         CheckObject,
+        /// Exits unless input 0 is an object or null.
+        CheckObjectOrNull,
         /// Exits with `ExitKind::BadCallTarget` unless input 0 is an ECMAScript
         /// function object with the `SharedFunctionInstanceData` `shared_data`:
         /// a closure of the function the code inlines.
@@ -1017,6 +1021,13 @@ define_ops! {
         LoadAccessorFunction {
             offset: u32,
             part: AccessorPart,
+        },
+        /// Checks the receiver class and reads its field. Input 0 is the receiver's CellAddress.
+        /// A tagged result is always an object or null. Scalar loads produce unboxed values.
+        /// Exits before the access if the native getter needs to run.
+        LoadDirectGetter {
+            getter: CellId,
+            descriptor: &'static DirectGetter,
         },
         /// Loads the named property at `offset` of the object in input 0. Exits
         /// if the property holds an accessor, unless checks before it ensure
@@ -1335,11 +1346,17 @@ define_ops! {
         /// the executable's property key table, or `u32::MAX` if the access
         /// has none there: megamorphic caches with one also look in the VM's
         /// keyed property lookup cache, which the runtime fills for them.
+        /// For a direct getter the probe checks the actual accessor and receiver class,
+        /// then reads the field.
         ProbePropertyCache {
             executable: u32,
             cache: u32,
             property: u32,
+            direct_getters: &'z [(CellId, &'static DirectGetter)],
         },
+        /// The object returned by a host object's indexed getter (tagged receiver, int32 index), or
+        /// the empty sentinel on a miss. An out-of-bounds index may name an inherited property.
+        ProbeDirectIndexedGetter,
         /// The value of the own data property (or, for a missing property,
         /// `undefined`) that the string or symbol input 1 names on the object in
         /// input 0, where keyed property lookup cache `cache` of executable
@@ -1475,6 +1492,7 @@ impl Float64Function {
 
 impl<'z> Op<'z> {
     /// The blocks a control node can continue at.
+    #[inline]
     pub fn successors(&self) -> Successors<'z> {
         let inline = |blocks: &[BlockId]| {
             let mut inline = [BlockId(0); 3];
@@ -1500,6 +1518,7 @@ impl<'z> Op<'z> {
     }
 
     /// Calls `visit` with each block a control node can continue at, in the order of `successors()`.
+    #[inline]
     pub fn for_each_successor(&self, mut visit: impl FnMut(BlockId)) {
         match self {
             Op::Jump { target } => visit(*target),
@@ -1610,6 +1629,15 @@ pub struct Node<'z> {
 }
 
 impl<'z> Node<'z> {
+    /// Whether this node can only produce an object or null.
+    pub fn is_object_or_null(&self) -> bool {
+        match self.op {
+            Op::CheckObject | Op::CheckObjectOrNull | Op::Constant(value::NULL) => true,
+            Op::LoadDirectGetter { descriptor, .. } => descriptor.field.kind.is_wrapper(),
+            _ => false,
+        }
+    }
+
     /// A node without a frame state.
     pub fn new(op: Op<'z>, inputs: ZoneVec<'z, NodeId>, repr: Option<Repr>, pc: u32) -> Self {
         Self {
@@ -1662,7 +1690,7 @@ impl<'z> Block<'z> {
     }
 
     /// The block's nodes, in order: its phis, its body and its control node.
-    pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+    pub fn nodes(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         self.phis.iter().chain(&self.body).chain(&self.control).copied()
     }
 }
@@ -1708,9 +1736,14 @@ pub struct Graph<'z> {
     pub zone: &'z Zone,
     /// Every node the graph ever had: passes remove nodes from blocks, never from here.
     pub nodes: ZoneVec<'z, Node<'z>>,
+    /// The constant node of each value and representation. Like the nodes themselves,
+    /// these stay in the graph from the builder through all the passes.
+    pub(crate) constants: ZoneMap<'z, (u64, Repr), NodeId>,
     /// Only escape analysis adds virtual objects. Until then frame state walks need no second
     /// pass to find their properties.
     pub has_virtual_objects: bool,
+    /// Whether a constant standing in for an arguments object has been added to the graph.
+    pub has_virtual_arguments: bool,
     /// Blocks in linear order. Block 0 is the entry, and every block comes
     /// after all its predecessors except those reaching it over a loop back
     /// edge, and cold ones once the passes moved cold blocks last.
@@ -1782,7 +1815,9 @@ impl<'z> Graph<'z> {
         Self {
             zone,
             nodes: ZoneVec::new_in(zone),
+            constants: ZoneMap::new_in(zone),
             has_virtual_objects: false,
+            has_virtual_arguments: false,
             blocks: ZoneVec::new_in(zone),
             frame_states: ZoneVec::new_in(zone),
             embedded_cells: ZoneVec::new_in(zone),
@@ -1812,7 +1847,9 @@ impl<'z> Graph<'z> {
         let Graph {
             zone: _,
             nodes,
+            constants,
             has_virtual_objects,
+            has_virtual_arguments,
             blocks,
             frame_states,
             embedded_cells,
@@ -1837,7 +1874,9 @@ impl<'z> Graph<'z> {
         unwritten.union_with(unwritten_slots);
         Graph {
             zone,
+            constants: ZoneMap::from_iter_in(constants.iter().map(|(&key, &id)| (key, id)), zone),
             has_virtual_objects: *has_virtual_objects,
+            has_virtual_arguments: *has_virtual_arguments,
             nodes: ZoneVec::from_iter_in(
                 nodes.iter().map(|node| Node {
                     op: node.op.clone(),
@@ -1912,6 +1951,19 @@ impl<'z> Graph<'z> {
     pub fn add(&mut self, op: Op<'z>, inputs: &[NodeId], repr: Option<Repr>, pc: u32) -> NodeId {
         let inputs = self.list(inputs);
         self.add_node(Node::new(op, inputs, repr, pc))
+    }
+
+    /// The tagged constant node with `bits`, adding it if it is new.
+    pub fn constant(&mut self, bits: u64) -> NodeId {
+        self.typed_constant(bits, Repr::Tagged)
+    }
+
+    /// The constant node with `bits` in representation `repr`, adding it if it is new.
+    pub fn typed_constant(&mut self, bits: u64, repr: Repr) -> NodeId {
+        if let Some(&node) = self.constants.get(&(bits, repr)) {
+            return node;
+        }
+        self.add(Op::Constant(bits), &[], Some(repr), 0)
     }
 
     /// Records that the code relies on `dependency`, which makes the
@@ -2024,16 +2076,13 @@ impl<'z> Graph<'z> {
         id: FrameStateId,
         work: &'a Zone,
     ) -> impl Iterator<Item = (u32, NodeId)> + 'a {
-        self.chain_values(id).chain(
-            core::iter::once_with(move || self.virtual_objects(id, work))
-                .flatten()
-                .flat_map(|object| {
-                    self.node(object)
-                        .inputs
-                        .iter()
-                        .map(|property| (VIRTUAL_OBJECT_PROPERTY, *property))
-                }),
-        )
+        self.chain_values(id)
+            .chain(self.virtual_objects(id, work).into_iter().flat_map(|object| {
+                self.node(object)
+                    .inputs
+                    .iter()
+                    .map(|property| (VIRTUAL_OBJECT_PROPERTY, *property))
+            }))
     }
 
     /// The virtual objects the values of a frame state chain refer to,
@@ -2072,22 +2121,32 @@ impl<'z> Graph<'z> {
     }
 
     /// The control node ending `block`, which every block has once built.
+    #[inline]
     pub fn control_id(&self, block: BlockId) -> NodeId {
         self.block(block).control.expect("finished blocks have a control node")
     }
 
+    #[inline]
     pub fn control(&self, block: BlockId) -> &Node<'z> {
         self.node(self.control_id(block))
     }
 
+    #[inline]
     pub fn successors(&self, block: BlockId) -> Successors<'z> {
         self.control(block).op.successors()
     }
 
     pub fn add_node(&mut self, node: Node<'z>) -> NodeId {
         let id = NodeId::from_index(self.nodes.len());
-        if matches!(node.op, Op::VirtualObject { .. }) {
-            self.has_virtual_objects = true;
+        match node.op {
+            Op::VirtualObject { .. } => self.has_virtual_objects = true,
+            Op::Constant(bits) => {
+                self.has_virtual_arguments |= value::virtual_arguments_kind(bits).is_some();
+                if let Some(repr) = node.repr {
+                    self.constants.insert((bits, repr), id);
+                }
+            }
+            _ => {}
         }
         self.nodes.push(node);
         id
@@ -2121,6 +2180,41 @@ impl<'z> Graph<'z> {
             .map_successors(zone, |successor| if successor == from { to } else { successor });
     }
 
+    /// Update the edges of the retained blocks and the OSR entries to refer to the new block numbers.
+    fn remap_block_references(&mut self, retained: impl Iterator<Item = usize>, new_index: &[Option<BlockId>]) {
+        let new_id = |block: BlockId| new_index[block.index()].expect("reordering keeps every referenced block");
+        let zone = self.zone;
+        for index in retained {
+            let block = &mut self.blocks[index];
+            for predecessor in &mut block.predecessors {
+                *predecessor = new_id(*predecessor);
+            }
+            if let Some(control) = block.control {
+                self.nodes[control.index()].op.map_successors(zone, new_id);
+            }
+        }
+        for (_, block) in &mut self.osr_entries {
+            *block = new_id(*block);
+        }
+    }
+
+    /// Drops the blocks `keep` rejects without changing the order of the rest.
+    /// No retained block may refer to a dropped block.
+    pub fn retain_blocks(&mut self, keep: impl Fn(BlockId) -> bool, work: &Zone) {
+        let mut new_index = ZoneVec::with_capacity_in(self.blocks.len(), work);
+        let mut next = 0;
+        self.blocks.retain(|_| {
+            let retained = keep(BlockId::from_index(new_index.len()));
+            new_index.push(retained.then(|| {
+                let id = BlockId::from_index(next);
+                next += 1;
+                id
+            }));
+            retained
+        });
+        self.remap_block_references(0..self.blocks.len(), &new_index);
+    }
+
     /// Reorders the blocks so that `order[i]` becomes block `i`. Blocks not
     /// in `order` are dropped; nothing may refer to them.
     pub fn reorder_blocks(&mut self, order: &[BlockId], work: &Zone) {
@@ -2132,29 +2226,18 @@ impl<'z> Graph<'z> {
             assert!(new_index[block.index()].is_none(), "blocks appear once in the order");
             new_index[block.index()] = Some(BlockId::from_index(index));
         }
-        let new_id = |block: BlockId| new_index[block.index()].expect("reordering keeps every referenced block");
-        let zone = self.zone;
-        for block in order {
-            let block = &mut self.blocks[block.index()];
-            for predecessor in &mut block.predecessors {
-                *predecessor = new_id(*predecessor);
-            }
-            if let Some(control) = block.control {
-                self.nodes[control.index()].op.map_successors(zone, new_id);
-            }
-        }
-        for (_, block) in &mut self.osr_entries {
-            *block = new_id(*block);
-        }
-        // Move each retained block to its destination, carrying the displaced
-        // block's destination with it. Dropped blocks end up past the new end.
+        self.remap_block_references(order.iter().map(|block| block.index()), &new_index);
+        // Carry only the displaced block through each cycle. The last
+        // move closes the cycle or displaces a dropped block.
         for index in 0..self.blocks.len() {
-            while let Some(target) = new_index[index] {
-                if target.index() == index {
-                    break;
-                }
-                self.blocks.swap(index, target.index());
-                new_index.swap(index, target.index());
+            if new_index[index].is_none_or(|target| target.index() == index) {
+                continue;
+            }
+            let mut current = index;
+            let mut block = core::mem::replace(&mut self.blocks[index], Block::new_in(self.zone));
+            while let Some(target) = new_index[current].take() {
+                current = target.index();
+                core::mem::swap(&mut self.blocks[current], &mut block);
             }
         }
         self.blocks.truncate(order.len());
@@ -2184,6 +2267,7 @@ impl<'z> Graph<'z> {
 
     /// The value `id` refines, through any number of refinements (see
     /// `Op::refined_input()`), or `id` itself.
+    #[inline]
     pub fn unrefined(&self, mut id: NodeId) -> NodeId {
         while let Some(index) = self.node(id).op.refined_input() {
             id = self.node(id).inputs[index];
@@ -2262,6 +2346,34 @@ mod tests {
     }
 
     #[test]
+    fn retaining_blocks_renumbers_edges_and_osr_entries_in_place() {
+        let mut graph = Graph::default();
+        for index in 0..6 {
+            graph.add_block(Block {
+                bytecode_start: Some(index),
+                ..Block::default()
+            });
+        }
+        let control = graph.add(Op::Jump { target: BlockId(4) }, &[], None, 2);
+        graph.blocks[2].control = Some(control);
+        graph.blocks[4].predecessors.push(BlockId(2));
+        graph.osr_entries.push((2, BlockId(2)));
+
+        let storage = graph.blocks.as_ptr();
+        graph.retain_blocks(|id| id.0.is_multiple_of(2), crate::test_zone());
+
+        assert_eq!(graph.blocks.as_ptr(), storage);
+        assert_eq!(graph.blocks.len(), 3);
+        for (index, block) in graph.blocks.iter().enumerate() {
+            assert_eq!(block.bytecode_start, Some(index as u32 * 2));
+        }
+        assert_eq!(graph.blocks[1].control, Some(control));
+        assert_eq!(graph.blocks[2].predecessors, [BlockId(1)]);
+        assert!(matches!(graph.node(control).op, Op::Jump { target: BlockId(2) }));
+        assert_eq!(graph.osr_entries, [(2, BlockId(1))]);
+    }
+
+    #[test]
     fn reordering_moves_blocks_and_remaps_edges_and_entries() {
         for order in [[2, 0, 3], [3, 2, 0], [0, 3, 2]] {
             let mut graph = Graph::default();
@@ -2287,6 +2399,35 @@ mod tests {
             assert_eq!(graph.blocks[new_id(2).index()].predecessors, [new_id(0)]);
             assert!(matches!(graph.node(control).op, Op::Jump { target } if target == new_id(2)));
             assert_eq!(graph.osr_entries, [(10, new_id(3))]);
+        }
+    }
+
+    #[test]
+    fn constants_are_shared_by_bits_and_representation_even_in_a_copy() {
+        let mut graph = Graph::default();
+        let zero = graph.add(Op::Constant(0), &[], Some(Repr::Int32), 0);
+        let tagged = graph.constant(0);
+        assert_ne!(tagged, zero);
+        assert_eq!(graph.typed_constant(0, Repr::Int32), zero);
+        assert_eq!(graph.constant(0), tagged);
+
+        let mut copy = graph.clone_in(crate::test_zone());
+        assert_eq!(copy.typed_constant(0, Repr::Int32), zero);
+        assert_eq!(copy.constant(0), tagged);
+        copy.constant(1);
+        assert_eq!(copy.nodes.len(), 3);
+        assert_eq!(graph.nodes.len(), 2);
+    }
+
+    #[test]
+    fn graphs_remember_virtual_arguments_constants() {
+        for bits in [value::VIRTUAL_MAPPED_ARGUMENTS, value::VIRTUAL_UNMAPPED_ARGUMENTS] {
+            let mut graph = Graph::default();
+            graph.add(Op::Constant(value::EMPTY), &[], Some(Repr::Tagged), 0);
+            assert!(!graph.has_virtual_arguments);
+            graph.add(Op::Constant(bits), &[], Some(Repr::Tagged), 0);
+            assert!(graph.has_virtual_arguments);
+            assert!(graph.clone_in(crate::test_zone()).has_virtual_arguments);
         }
     }
 

@@ -72,8 +72,6 @@ pub struct ParsedProgram {
     /// The code of the program, unless the program has errors.
     code: Option<TopLevelCode>,
     pub(crate) program_type: ast::ProgramType,
-    pub(crate) is_strict_mode: bool,
-    pub(crate) has_top_level_await: bool,
     pub(crate) errors: Vec<ParseError>,
     pub(crate) ast_dump: Option<String>,
     source: Utf16String,
@@ -99,14 +97,6 @@ impl ParsedProgram {
 
     pub fn program_type(&self) -> ProgramType {
         self.program_type
-    }
-
-    pub fn is_strict_mode(&self) -> bool {
-        self.is_strict_mode
-    }
-
-    pub fn has_top_level_await(&self) -> bool {
-        self.has_top_level_await
     }
 
     /// The textual AST dump of the whole program, which parses it again to get the tree of everything, generated on
@@ -142,7 +132,6 @@ pub fn parse(source: &ak::Utf16String, program_type: ProgramType, initial_line_n
     let mut options = ParseOptions::new(program_type);
     options.initial_line_number = crate::u32_from_usize(initial_line_number);
     let parsed = with_parsed_tree(source, &options, |tree, top_level_rows| {
-        let has_top_level_await = tree.has_top_level_await();
         let (declarations, module_scope) = match program_type {
             ProgramType::Script => (
                 CompiledProgramDeclarations::Script(Arc::new(collect_script_declarations(tree))),
@@ -153,24 +142,19 @@ pub fn parse(source: &ak::Utf16String, program_type: ProgramType, initial_line_n
                 (CompiledProgramDeclarations::Module(Arc::new(declarations)), Some(scope))
             }
         };
-        let code = TopLevelCode {
+        TopLevelCode {
             executable: compile_program(tree, top_level_rows, module_scope),
             declarations,
             script: tree.script.clone(),
-        };
-        (code, tree.is_strict_mode(), has_top_level_await)
-    });
-    let (code, is_strict_mode, has_top_level_await, errors) = match parsed {
-        Ok((code, is_strict_mode, has_top_level_await)) => {
-            (Some(code), is_strict_mode, has_top_level_await, Vec::new())
         }
-        Err(errors) => (None, false, false, errors),
+    });
+    let (code, errors) = match parsed {
+        Ok(code) => (Some(code), Vec::new()),
+        Err(errors) => (None, errors),
     };
     ParsedProgram {
         code,
         program_type,
-        is_strict_mode,
-        has_top_level_await,
         errors,
         ast_dump: None,
         source: source.clone(),
@@ -184,8 +168,6 @@ pub fn parse(source: &ak::Utf16String, program_type: ProgramType, initial_line_n
 /// A clone shares everything with the original, and both can be finished into records of any number of realms.
 #[derive(Clone)]
 pub struct CompiledProgram {
-    program_type: ProgramType,
-    has_top_level_await: bool,
     executable: Arc<ExecutableData>,
     declarations: CompiledProgramDeclarations,
     script: Arc<ScriptData>,
@@ -272,7 +254,6 @@ pub fn compile_parsed_program_off_thread(parsed: ParsedProgram) -> CompiledProgr
         !parsed.has_errors(),
         "compile_parsed_program_off_thread() needs a program without parse errors"
     );
-    let (program_type, has_top_level_await) = (parsed.program_type, parsed.has_top_level_await);
     let mut code = parsed.into_code();
     // NB: Each directly invoked function compiles in its own job, after the parse job has finished.
     let stack_limit = stack_limit_of_this_thread();
@@ -289,8 +270,6 @@ pub fn compile_parsed_program_off_thread(parsed: ParsedProgram) -> CompiledProgr
         CompiledProgramDeclarations::Module(declarations) => declarations.memory_size(),
     };
     CompiledProgram {
-        program_type,
-        has_top_level_await,
         top_level_size: code.executable.memory_size() + declarations_size,
         executable: Arc::new(code.executable),
         declarations: code.declarations,
@@ -299,14 +278,6 @@ pub fn compile_parsed_program_off_thread(parsed: ParsedProgram) -> CompiledProgr
 }
 
 impl CompiledProgram {
-    pub fn program_type(&self) -> ProgramType {
-        self.program_type
-    }
-
-    pub fn has_top_level_await(&self) -> bool {
-        self.has_top_level_await
-    }
-
     /// Whether the code that functions of this program compile to stays with the program from now on, so that the
     /// next record of it finds them compiled. It is memory that nothing but such a record has a use for.
     pub fn set_retains_compiled_functions(&self, retains_compiled_functions: bool) {
@@ -404,7 +375,7 @@ pub(crate) fn collect_var_declared_names(mut statement: ast::Statement<'_>, push
 fn child_statements<'a>(statement: ast::Statement<'a>, children: &mut Vec<ast::Statement<'a>>) {
     match statement.kind() {
         StatementKind::Block(scope) => {
-            children.extend(&scope.children);
+            children.extend(&scope);
         }
         StatementKind::If(data) => {
             children.push(data.consequent);
@@ -433,7 +404,7 @@ fn child_statements<'a>(statement: ast::Statement<'a>, children: &mut Vec<ast::S
         }
         StatementKind::Switch(data) => {
             for case in &data.cases {
-                children.extend(&case.scope.children);
+                children.extend(&case.scope);
             }
         }
         StatementKind::Try(data) => {
@@ -624,7 +595,7 @@ fn collect_module_declarations(
 ) -> (ModuleDeclarations, Arc<bytecode::codegen::EnclosingEnvironmentScope>) {
     use ast::ExportEntryKind;
 
-    let scope = &program_scope(tree);
+    let scope = program_scope(tree);
     let mut declarations = ModuleDeclarations {
         has_top_level_await: tree.has_top_level_await(),
         import_entries: Vec::new(),
@@ -651,7 +622,7 @@ fn collect_module_declarations(
 
     // An export can refer to an import declared later in the module.
     let mut exports = Vec::new();
-    for child in &scope.children {
+    for child in &scope {
         match child.kind() {
             StatementKind::Import(import) => {
                 let module_request_index = request_index(import.module_request());
@@ -728,7 +699,7 @@ fn collect_module_declarations(
     }
 
     let mut var_names = indexmap::IndexSet::new();
-    for child in &scope.children {
+    for child in &scope {
         collect_module_var_names(&child, &mut |name| {
             var_names.insert(name.to_utf16_fly_string());
         });
@@ -736,7 +707,7 @@ fn collect_module_declarations(
     declarations.var_names = var_names.into_iter().collect();
 
     let mut functions = Vec::new();
-    for child in &scope.children {
+    for child in &scope {
         let (declaration, is_exported) = match child.kind() {
             StatementKind::Export(export_data) => match export_data.statement {
                 Some(statement) => (statement.kind(), true),
@@ -816,7 +787,7 @@ fn collect_module_declarations(
     let import_names = declarations.import_entries.iter().map(|entry| entry.local_name.clone());
     let module_environment_scope =
         bytecode::codegen::EnclosingEnvironmentScope::for_module_environment(binding_names, import_names);
-    let enclosing_code = EnclosingCode::of_program(tree);
+    let enclosing_code = EnclosingCode::of_program();
     for (row, name) in functions {
         declarations
             .functions_to_initialize
@@ -859,14 +830,8 @@ pub fn compile_module(parsed: ParsedProgram) -> CompiledModule {
 // Dynamic functions
 // =============================================================================
 
-/// The source of a function that CreateDynamicFunction (new Function() and its relatives) builds, parsed and analyzed
-/// without errors, and what its parse found of the function, as the tree lives only as long as the job of the parse.
-pub struct ParsedDynamicFunction {
-    description: Result<SharedFunctionDescription, Vec<ParseError>>,
-}
-
 // 20.2.1.1.1 CreateDynamicFunction ( constructor, newTarget, kind, parameterArgs, bodyArg ), https://tc39.es/ecma262/#sec-createdynamicfunction
-/// Checks the parameters and the body of a dynamic function on their own and then parses `full_source`, the function
+/// Checks the parameters and the body of a dynamic function on their own and then describes `full_source`, the function
 /// expression made of them, or returns the first errors one of these steps reports. `body_source` is the body as the
 /// caller wraps it in newlines.
 pub fn parse_dynamic_function(
@@ -874,7 +839,7 @@ pub fn parse_dynamic_function(
     parameters_source: &[u16],
     body_source: &[u16],
     kind: ast::FunctionKind,
-) -> Result<ParsedDynamicFunction, Vec<ParseError>> {
+) -> Result<SharedFunctionDescription, Vec<ParseError>> {
     // 17. Let parameters be ParseText(P, parameterSym).
     // 18. If parameters is a List of errors, throw a SyntaxError exception.
     check_function_parameters(&ak::Utf16String::from_utf16(parameters_source), kind)?;
@@ -892,32 +857,20 @@ pub fn parse_dynamic_function(
     // NB: As a function expression, the function has no Program scope whose globals its identifiers could bind to.
     let mut options = ParseOptions::new(ProgramType::Script);
     options.suppress_globals = true;
-    Ok(ParsedDynamicFunction {
-        description: with_parsed_tree(full_source, &options, |tree, _| describe_dynamic_function(tree))?,
-    })
-}
-
-impl ParsedDynamicFunction {
-    /// Describes the function the source defines.
-    pub fn into_description(self) -> Result<SharedFunctionDescription, Vec<ParseError>> {
-        self.description
-    }
+    with_parsed_tree(full_source, &options, |tree, _| describe_dynamic_function(tree))?
 }
 
 /// Describes the function that the source of a dynamic function defines.
 fn describe_dynamic_function(tree: &SyntaxTree<'_>) -> Result<SharedFunctionDescription, Vec<ParseError>> {
     // The program is a single ExpressionStatement wrapping a FunctionExpression.
-    let function_id = program_scope(tree)
-        .children
-        .iter()
-        .find_map(|child| match child.kind() {
-            StatementKind::FunctionDeclaration(function_declaration) => Some(function_declaration.function_id),
-            StatementKind::Expression(expression) => match expression.kind() {
-                ast::ExpressionKind::Function(function_id) => Some(function_id),
-                _ => None,
-            },
+    let function_id = program_scope(tree).iter().find_map(|child| match child.kind() {
+        StatementKind::FunctionDeclaration(function_declaration) => Some(function_declaration.function_id),
+        StatementKind::Expression(expression) => match expression.kind() {
+            ast::ExpressionKind::Function(function_id) => Some(function_id),
             _ => None,
-        });
+        },
+        _ => None,
+    });
     let Some(function_id) = function_id else {
         return Err(vec![ParseError {
             message: "Failed to parse dynamic function".to_string(),
@@ -929,7 +882,7 @@ fn describe_dynamic_function(tree: &SyntaxTree<'_>) -> Result<SharedFunctionDesc
     Ok(describe_shared_function(
         tree,
         function_id,
-        &EnclosingCode::of_program(tree),
+        &EnclosingCode::of_program(),
     ))
 }
 
@@ -956,9 +909,9 @@ pub fn parse_builtin_file(source: &ak::Utf16String) -> Vec<SharedFunctionDescrip
 
 /// Describes the named functions that the program of `tree` declares at its top level, in source order.
 fn describe_named_functions(tree: &SyntaxTree<'_>) -> Vec<SharedFunctionDescription> {
-    let enclosing_code = EnclosingCode::of_program(tree);
+    let enclosing_code = EnclosingCode::of_program();
     let mut descriptions = Vec::new();
-    for child in &program_scope(tree).children {
+    for child in &program_scope(tree) {
         if let StatementKind::FunctionDeclaration(function_declaration) = child.kind()
             && function_declaration.name.is_some()
         {
@@ -1082,7 +1035,7 @@ impl PendingSharedFunctionData {
     }
 }
 
-/// What parsing, resolving and generating code leave of the stack for what does not watch it: the small helpers that
+/// What parsing and generating code leave of the stack for what does not watch it: the small helpers that
 /// walk a binding pattern or the like, which nest no deeper than the parser allows.
 const STACK_FOR_SMALL_WALKS: usize = 1 << 20;
 
@@ -1164,7 +1117,7 @@ fn collect_script_declarations(tree: &SyntaxTree<'_>) -> ScriptDeclarations {
 
     // The declaration instantiation algorithms skip declared function names when collecting variables.
     let mut var_names = Vec::new();
-    for child in &scope.children {
+    for child in &scope {
         collect_var_declared_names(child, &mut |name| var_names.push(name.to_utf16_fly_string()));
         if let Some(function) = child.function_declaration_for_labelled_item()
             && let Some(name) = function.name
@@ -1177,16 +1130,16 @@ fn collect_script_declarations(tree: &SyntaxTree<'_>) -> ScriptDeclarations {
     // (ECMAScript hoisting semantics), but emit them in source order. Two
     // forward passes; name keys keep the inserts to a u32 compare.
     let mut last_position: std::collections::HashMap<ast::Name, usize> = std::collections::HashMap::new();
-    for (index, child) in scope.children.iter().enumerate() {
+    for (index, child) in scope.iter().enumerate() {
         if let Some(function) = child.function_declaration_for_labelled_item()
             && let Some(name) = function.name
         {
             last_position.insert(name.name, index);
         }
     }
-    let enclosing_code = EnclosingCode::of_program(tree);
+    let enclosing_code = EnclosingCode::of_program();
     let mut functions_to_initialize = Vec::new();
-    for (index, child) in scope.children.iter().enumerate() {
+    for (index, child) in scope.iter().enumerate() {
         if let Some(function) = child.function_declaration_for_labelled_item()
             && let Some(name) = function.name
             && last_position.get(&name.name).copied() == Some(index)
@@ -1202,7 +1155,7 @@ fn collect_script_declarations(tree: &SyntaxTree<'_>) -> ScriptDeclarations {
     }
 
     let mut lexical_bindings = Vec::new();
-    for child in &scope.children {
+    for child in &scope {
         match child.kind() {
             StatementKind::VariableDeclaration(declaration) if declaration.kind != DeclarationKind::Var => {
                 let is_constant = declaration.kind == DeclarationKind::Const;
@@ -1240,8 +1193,8 @@ fn collect_script_declarations(tree: &SyntaxTree<'_>) -> ScriptDeclarations {
     ScriptDeclarations {
         var_names,
         functions_to_initialize,
-        annex_b_candidate_names: scope
-            .annexb_function_names()
+        annex_b_candidate_names: tree
+            .annexb_function_names
             .iter()
             .map(|&name| tree.name_text(name).to_utf16_fly_string())
             .collect(),

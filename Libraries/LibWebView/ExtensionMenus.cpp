@@ -10,6 +10,7 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/NeverDestroyed.h>
+#include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -78,14 +79,14 @@ static void append_document_urls(ViewImplementation& view, WebContentPage const&
     });
 }
 
-// The items of each loaded extension for the context, which the view keeps.
-static Vector<ExtensionMenu> build(ViewImplementation& view, String context_json)
+// The items of each loaded extension for the context, or of the one extension, which the view keeps.
+static Vector<ExtensionMenu> build(ViewImplementation& view, String context_json, Optional<StringView> only_extension_id = {})
 {
     static u64 s_next_item_id = 1;
     ShownMenu shown { .context_json = context_json, .items = {}, .menus = {} };
     Vector<ExtensionMenu> menus;
     for (auto const& extension : Application::extension_registry().extensions()) {
-        if (!extension->is_loaded())
+        if (!extension->is_loaded() || (only_extension_id.has_value() && extension->id() != *only_extension_id))
             continue;
         auto items = JsonValue::from_string(extension->menu_items_json(context_json));
         if (items.is_error() || !items.value().is_array() || items.value().as_array().is_empty())
@@ -193,6 +194,20 @@ Vector<ExtensionMenu> menus_for(ViewImplementation& view, ContextMenuRequest con
     return build(view, context.serialized());
 }
 
+Vector<ExtensionMenu> button_menu_for(ViewImplementation& view, StringView extension_id)
+{
+    shown_menus().remove(view.view_id());
+    if (!shows_extension_items(view))
+        return {};
+    // NB: The menu of the toolbar button is for the tab, and for no document of its page.
+    JsonObject context;
+    context.set("button"sv, true);
+    context.set("pageUrl"sv, view.url().serialize());
+    context.set("documentUrls"sv, JsonArray {});
+    context.set("tabId"sv, view.view_id());
+    return build(view, context.serialized(), extension_id);
+}
+
 static RefPtr<Extension> loaded_extension(StringView extension_id)
 {
     for (auto const& extension : Application::extension_registry().extensions()) {
@@ -202,7 +217,27 @@ static RefPtr<Extension> loaded_extension(StringView extension_id)
     return {};
 }
 
-static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id)
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/OnClickData
+// NB: The names and their order are those of other browsers, which also name the Control key of macOS MacCtrl.
+static JsonArray modifier_names(u32 modifiers)
+{
+    JsonArray names;
+    if (modifiers & Web::UIEvents::Mod_Shift)
+        names.must_append("Shift"sv);
+    if (modifiers & Web::UIEvents::Mod_Alt)
+        names.must_append("Alt"sv);
+    if (modifiers & Web::UIEvents::Mod_Super)
+        names.must_append("Command"sv);
+    if (modifiers & Web::UIEvents::Mod_Ctrl) {
+        names.must_append("Ctrl"sv);
+#if defined(AK_OS_MACOS)
+        names.must_append("MacCtrl"sv);
+#endif
+    }
+    return names;
+}
+
+static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id, u32 modifiers)
 {
     auto shown = shown_menus().get(view.view_id());
     auto item = shown.has_value() ? shown->items.get(item_id) : Optional<ShownItem const&> {};
@@ -225,9 +260,9 @@ static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id)
             onclick_document = Web::HTML::CrossProcessId { .namespace_id = *namespace_id, .local_id = *local_id };
     }
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/onClicked
-    // NB: The click is a left click with no modifier keys, as the UI tells of no other.
+    // NB: The click is a left click, as the UI tells of no other.
     auto object = answer.value().as_array().at(0).as_object();
-    object.set("modifiers"sv, JsonArray {});
+    object.set("modifiers"sv, modifier_names(modifiers));
     object.set("button"sv, 0);
     auto tab_json = ExtensionTabs::tab_json(*extension, view);
     // NB: The third argument tells the document whose onclick of the item runs, as the pages keep their own.
@@ -238,9 +273,9 @@ static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id)
     return {};
 }
 
-void click(ViewImplementation& view, u64 item_id)
+void click(ViewImplementation& view, u64 item_id, u32 modifiers)
 {
-    (void)click_item(view, item_id);
+    (void)click_item(view, item_id, modifiers);
 }
 
 String items_for_testing(ViewImplementation& view, StringView context_json)
@@ -253,17 +288,20 @@ String items_for_testing(ViewImplementation& view, StringView context_json)
         auto parsed = JsonValue::from_string(context_json);
         if (parsed.is_error() || !parsed.value().is_object())
             return "The context is not an object"_string;
-        if (!shows_extension_items(view)) {
+        if (auto extension_id = parsed.value().as_object().get_string("buttonOf"sv); extension_id.has_value()) {
+            menus = button_menu_for(view, *extension_id);
+        } else if (!shows_extension_items(view)) {
             shown_menus().remove(view.view_id());
             return "[]"_string;
+        } else {
+            // NB: The menu is for the page of the test, which is all that the menu holds.
+            auto context = parsed.release_value().as_object();
+            context.set("pageUrl"sv, view.url().serialize());
+            JsonArray document_urls;
+            document_urls.must_append(view.url().serialize());
+            context.set("documentUrls"sv, move(document_urls));
+            menus = build(view, context.serialized());
         }
-        // NB: The menu is for the page of the test, which is all that the menu holds.
-        auto context = parsed.release_value().as_object();
-        context.set("pageUrl"sv, view.url().serialize());
-        JsonArray document_urls;
-        document_urls.must_append(view.url().serialize());
-        context.set("documentUrls"sv, move(document_urls));
-        menus = build(view, context.serialized());
     }
     JsonArray list;
     for (auto const& menu : menus) {
@@ -282,12 +320,14 @@ String items_for_testing(ViewImplementation& view, StringView context_json)
     return list.serialized();
 }
 
-String click_for_testing(ViewImplementation& view, StringView item_id)
+String click_for_testing(ViewImplementation& view, StringView item_id_and_modifiers)
 {
-    auto id = item_id.to_number<u64>();
-    if (!id.has_value())
-        return "The ID is not a number"_string;
-    auto result = click_item(view, *id);
+    auto parts = item_id_and_modifiers.split_view(' ');
+    auto id = parts.size() == 2 ? parts[0].to_number<u64>() : Optional<u64> {};
+    auto modifiers = parts.size() == 2 ? parts[1].to_number<u32>() : Optional<u32> {};
+    if (!id.has_value() || !modifiers.has_value())
+        return "The ID or the modifiers are not a number"_string;
+    auto result = click_item(view, *id, *modifiers);
     return result.is_error() ? result.release_error() : String {};
 }
 

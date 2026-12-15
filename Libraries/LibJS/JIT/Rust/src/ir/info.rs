@@ -45,6 +45,21 @@ impl NodeProperties {
         allocates: false,
     };
 
+    /// Effects of a call to a runtime helper.
+    fn for_helper(intrinsic: Intrinsic) -> Self {
+        let call = intrinsic
+            .helper_call()
+            .expect("intrinsics called through a helper have one");
+        // NB: Helpers that answer with a number or a boolean make no
+        //     cells.
+        Self {
+            allocates: matches!(call.result, HelperResult::String | HelperResult::Value),
+            reads: call.reads,
+            writes: call.writes,
+            ..Self::CALL
+        }
+    }
+
     /// Reads `reads` and has no other effect.
     const fn reading(reads: Locations) -> Self {
         Self { reads, ..Self::PURE }
@@ -178,7 +193,9 @@ impl Inputs {
 /// What the compiler knows about an op (see `Op::info()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpInfo {
-    pub properties: NodeProperties,
+    // For a helper call the signature supplies both its inputs and its effects.
+    // Look up the signature only for queries that need it.
+    fixed_properties: NodeProperties,
     /// Why the node exits to the interpreter, if it can exit eagerly: before its side effects, resuming at the
     /// current bytecode.
     pub exit_kind: Option<ExitKind>,
@@ -194,15 +211,31 @@ pub struct OpInfo {
 }
 
 impl OpInfo {
+    #[inline]
+    pub fn properties(&self) -> NodeProperties {
+        match self.inputs {
+            Inputs::HelperCall(intrinsic) => NodeProperties::for_helper(intrinsic),
+            _ => self.fixed_properties,
+        }
+    }
+
     /// An op without effects or exits, taking `inputs`.
     const fn pure(inputs: Inputs) -> Self {
         Self {
-            properties: NodeProperties::PURE,
+            fixed_properties: NodeProperties::PURE,
             exit_kind: None,
             refined_input: None,
             is_control: false,
             never_empty: false,
             inputs,
+        }
+    }
+
+    /// A helper call takes its effects from the signature in `properties()`.
+    const fn helper_call(intrinsic: Intrinsic) -> Self {
+        Self {
+            inputs: Inputs::HelperCall(intrinsic),
+            ..Self::pure(Inputs::NONE)
         }
     }
 
@@ -224,7 +257,10 @@ impl OpInfo {
     }
 
     const fn with_properties(self, properties: NodeProperties) -> Self {
-        Self { properties, ..self }
+        Self {
+            fixed_properties: properties,
+            ..self
+        }
     }
 
     const fn exiting(self, kind: ExitKind) -> Self {
@@ -286,20 +322,7 @@ impl Op<'_> {
             Op::IsCallable => OpInfo::pure(I::TAGGED).never_empty(),
             Op::ToBoolean => OpInfo::pure(I::TAGGED).with_properties(P::CALL),
             Op::PrimitiveToString => OpInfo::pure(I::TAGGED).with_properties(P::ALLOCATING_CALL),
-            Op::CallIntrinsic { intrinsic } => {
-                let call = intrinsic
-                    .helper_call()
-                    .expect("intrinsics called through a helper have one");
-                // NB: Helpers that answer with a number or a boolean make no
-                //     cells.
-                OpInfo::pure(I::HelperCall(*intrinsic)).with_properties(P {
-                    is_call: true,
-                    allocates: matches!(call.result, HelperResult::String | HelperResult::Value),
-                    reads: call.reads,
-                    writes: call.writes,
-                    ..P::PURE
-                })
-            }
+            Op::CallIntrinsic { intrinsic } => OpInfo::helper_call(*intrinsic),
             Op::CallArraySplice => OpInfo::pure(I::AtLeast(&[Repr::Tagged, Repr::Int32, Repr::Int32], Repr::Tagged))
                 .with_properties(P {
                     is_call: true,
@@ -426,6 +449,7 @@ impl Op<'_> {
                 .never_empty(),
             Op::CheckIdentityComparable => OpInfo::check(ExitKind::BadType, I::TAGGED_2),
             Op::CheckObject => OpInfo::check(ExitKind::NotObject, I::TAGGED),
+            Op::CheckObjectOrNull => OpInfo::check(ExitKind::BadType, I::TAGGED),
             Op::CheckClosure { .. } => OpInfo::check(ExitKind::BadCallTarget, I::TAGGED),
             Op::LoadFunctionEnvironment { .. } => OpInfo::pure(I::POINTER),
             Op::CheckValue { kind, .. } => OpInfo::check(*kind, I::TAGGED),
@@ -464,6 +488,14 @@ impl Op<'_> {
             Op::LoadAccessorFunction { .. } => OpInfo::pure(I::OBJECT)
                 .with_properties(P::reading(Locations::NAMED_SLOTS))
                 .exiting(ExitKind::BadCallTarget),
+            Op::LoadDirectGetter { descriptor, .. } => OpInfo::pure(I::POINTER)
+                .with_properties(if descriptor.field.immutable {
+                    P::PURE
+                } else {
+                    P::reading(Locations::HOST_FIELDS)
+                })
+                .exiting(ExitKind::SlowPath)
+                .never_empty(),
             Op::LoadNamed { holds_data, .. } => {
                 let info = OpInfo::pure(I::OBJECT).with_properties(P::reading(Locations::NAMED_SLOTS));
                 if *holds_data {
@@ -503,17 +535,8 @@ impl Op<'_> {
                 ..OpInfo::pure(I::Exactly(condition.input_reprs()))
             },
             Op::CallSlowPath {
-                saves_registers: false,
-                opcode,
-                ..
-            } => OpInfo::pure(I::TAGGED_ANY).with_properties(
-                Op::Generic {
-                    opcode: *opcode,
-                    executable: 0,
-                    pc: 0,
-                }
-                .properties(),
-            ),
+                saves_registers: false, ..
+            } => OpInfo::pure(I::TAGGED_ANY).with_properties(P::RUNS_ANYTHING),
             // NB: The slow path saves the registers it clobbers, so the node
             //     is not a call for the register allocator.
             Op::CallSlowPath { .. } => OpInfo::pure(I::TAGGED_ANY).with_properties(P {
@@ -616,8 +639,16 @@ impl Op<'_> {
             //     them, so it stays right after the call (which the verifier
             //     checks). Its input, the call, ties it there.
             Op::SlowPathOutput { .. } => OpInfo::pure(I::TAGGED),
-            Op::ProbePropertyCache { .. } => OpInfo::pure(I::TAGGED).with_properties(P::reading(Locations::NAMED)),
+            Op::ProbePropertyCache { direct_getters, .. } => {
+                let mut reads = Locations::NAMED;
+                if !direct_getters.is_empty() {
+                    reads = reads.union(Locations::HOST_FIELDS);
+                }
+                OpInfo::pure(I::TAGGED).with_properties(P::reading(reads))
+            }
             Op::ProbeKeyedCache { .. } => OpInfo::pure(I::OBJECT_KEY).with_properties(P::reading(Locations::NAMED)),
+            Op::ProbeDirectIndexedGetter => OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32]))
+                .with_properties(P::reading(Locations::HOST_FIELDS)),
             // NB: Additions may grow the object's storage.
             Op::ProbePropertyStore { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P::STORE_PROBE),
             Op::ProbeKeyedStore { .. } => OpInfo::pure(I::TAGGED_3).with_properties(P::STORE_PROBE),
@@ -636,7 +667,7 @@ impl Op<'_> {
     }
 
     pub fn properties(&self) -> NodeProperties {
-        self.info().properties
+        self.info().properties()
     }
 
     /// Why this node exits to the interpreter, if it can exit eagerly.
@@ -653,6 +684,7 @@ impl Op<'_> {
 
     /// For checks and refinements, whose value is an input known to pass
     /// them: which input that is (see "Refinements" in `Op`).
+    #[inline]
     pub fn refined_input(&self) -> Option<usize> {
         self.info().refined_input
     }

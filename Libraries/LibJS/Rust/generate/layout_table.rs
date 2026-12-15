@@ -25,7 +25,8 @@ use crate::layout::shape::*;
 use crate::layout::value::*;
 use crate::layout::vm::*;
 use crate::layout_forward::Utf16StringDataHeader;
-use libjs_abi::{PutKind, register, value as nan_box};
+use libjs_abi::direct_getter::{DirectGetter, FieldKind};
+use libjs_abi::{EnvironmentMode, PutKind, register, value as nan_box};
 
 /// The imports the static assertions need to name the same types as the table.
 const STATIC_ASSERTIONS_PREAMBLE: &str = "\
@@ -44,6 +45,7 @@ use crate::layout::shape::*;
 use crate::layout::value::*;
 use crate::layout::vm::*;
 use crate::layout_forward::Utf16StringDataHeader;
+use libjs_abi::direct_getter::DirectGetter;
 ";
 
 /// Build configuration that the layout depends on but Rust's own cfg cannot see.
@@ -144,14 +146,14 @@ macro_rules! size {
 
 /// Emits a field the interpreter accesses, checking that its Rust type has the size the interpreter accesses it with.
 macro_rules! field {
-    ($writer:expr, $name:literal, $field:literal, $flap_type:literal, $type:path, $member:ident, $size:expr, $storage:literal, $representation:literal) => {{
+    ($writer:expr, $name:literal, $field:literal, $flap_type:literal, $type:path, $($member:ident).+, $size:expr, $storage:literal, $representation:literal) => {{
         assert_eq!(
-            size_of_field(|object: &$type| &object.$member),
+            size_of_field(|object: &$type| &object.$($member).+),
             $size,
             "size of {}",
             $field
         );
-        offset!($writer, $name, $type, $member);
+        offset!($writer, $name, $type, $($member).+);
         $writer.field($field, $flap_type, $name, $storage, $representation);
     }};
     ($writer:expr, $name:literal, $field:literal, $flap_type:literal, $type:path, $member:ident, $size:expr, $storage:literal, $representation:literal, $pair:literal) => {{
@@ -197,6 +199,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION", object_flag::IS_RAW_NATIVE_FUNCTION);
     w.constant("OBJECT_FLAG_IS_DIRECT_GETTER_FUNCTION", object_flag::IS_DIRECT_GETTER_FUNCTION);
     w.constant("OBJECT_FLAG_IS_PLATFORM_OBJECT", object_flag::IS_PLATFORM_OBJECT);
+    w.constant("DIRECT_GETTER_RECEIVER_MASK", object_flag::IS_PLATFORM_OBJECT | object_flag::IS_FUNCTION | object_flag::HAS_MAGICAL_LENGTH_PROPERTY);
     w.constant("OBJECT_FLAG_IS_GLOBAL_OBJECT", object_flag::IS_GLOBAL_OBJECT);
     w.constant("OBJECT_FLAG_IS_HTMLDDA", object_flag::IS_HTMLDDA);
 
@@ -444,6 +447,8 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.line("field Executable.environment_coordinate_caches Sequence<EnvironmentCoordinateEntry> EXECUTABLE_ENVIRONMENT_COORDINATE_CACHES_DATA nullable scalar");
     field!(w, "EXECUTABLE_CALL_CACHES", "Executable.call_caches", "u64", ExecutableHead, call_caches, 8, "nullable", "scalar");
     field!(w, "EXECUTABLE_CALL_METADATA", "Executable.call_metadata", "u64", ExecutableHead, call_metadata, 8, "nullable", "scalar");
+    offset!(w, "EXECUTABLE_IDENTIFIER_TABLE", ExecutableHead, identifier_table);
+    w.line("field Executable.identifier_table Sequence<u64> EXECUTABLE_IDENTIFIER_TABLE nonnull scalar");
     w.section("ObjectShapeCache layout");
     offset!(w, "EXECUTABLE_OBJECT_SHAPE_CACHES", ExecutableHead, object_shape_caches.data);
     w.line("field Executable.object_shape_caches u64 EXECUTABLE_OBJECT_SHAPE_CACHES nonnull scalar");
@@ -510,11 +515,22 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.line("field NativeFunctionTableEntry.type u32 NATIVE_FUNCTION_TABLE_ENTRY_TYPE nullable scalar native_function_table_entry");
 
     w.section("DirectGetterFunction layout");
-    field!(w, "DIRECT_GETTER_FUNCTION_WRAPPER_IMPLEMENTATION_WORD_OFFSET", "DirectGetterFunction.wrapper_implementation_word_offset", "u32", DirectGetterFunction, wrapper_implementation_word_offset, 4, "nullable", "scalar");
-    field!(w, "DIRECT_GETTER_FUNCTION_IMPLEMENTATION_VALUE_OFFSET", "DirectGetterFunction.implementation_value_offset", "u32", DirectGetterFunction, implementation_value_offset, 4, "nullable", "scalar");
-    field!(w, "DIRECT_GETTER_FUNCTION_MAIN_WORLD_WRAPPER_WORD_OFFSET", "DirectGetterFunction.main_world_wrapper_word_offset", "u32", DirectGetterFunction, main_world_wrapper_word_offset, 4, "nullable", "scalar");
-    field!(w, "DIRECT_GETTER_FUNCTION_WEAK_IMPL_VALUE_WORD_OFFSET", "DirectGetterFunction.weak_impl_value_word_offset", "u32", DirectGetterFunction, weak_impl_value_word_offset, 4, "nullable", "scalar");
-    field!(w, "DIRECT_GETTER_FUNCTION_IMPLEMENTATION_VALUE_IS_COMPRESSED", "DirectGetterFunction.implementation_value_is_compressed", "u32", DirectGetterFunction, implementation_value_is_compressed, 4, "nullable", "scalar");
+    offset!(w, "HOST_OBJECT_WRAPPABLE", crate::layout::host_object::HostObject, wrappable);
+    field!(w, "DIRECT_GETTER_FUNCTION_DESCRIPTOR", "DirectGetterFunction.descriptor", "DirectGetter", DirectGetterFunction, descriptor, 8, "nonnull", "scalar");
+    field!(w, "DIRECT_GETTER_IMPLEMENTATION_VALUE_OFFSET", "DirectGetter.implementation_value_offset", "u32", DirectGetter, field.offset, 4, "nullable", "scalar");
+    field!(w, "DIRECT_GETTER_MAIN_WORLD_WRAPPER_OFFSET", "DirectGetter.main_world_wrapper_offset", "u32", DirectGetter, wrappers.main_world_wrapper, 4, "nullable", "scalar");
+    field!(w, "DIRECT_GETTER_WEAK_IMPL_VALUE_OFFSET", "DirectGetter.weak_impl_value_offset", "u32", DirectGetter, wrappers.weak_impl_value, 4, "nullable", "scalar");
+    field!(w, "DIRECT_GETTER_KIND", "DirectGetter.kind", "u8", DirectGetter, field.kind, 1, "nullable", "scalar");
+    field!(w, "DIRECT_GETTER_CLASS_ID_OFFSET", "DirectGetter.class_id_offset", "u32", DirectGetter, class.ids.offset, 4, "nullable", "scalar");
+    field!(w, "DIRECT_GETTER_FIRST_CLASS_ID", "DirectGetter.first_class_id", "u16", DirectGetter, class.ids.first, 2, "nullable", "scalar");
+    field!(w, "DIRECT_GETTER_LAST_CLASS_ID", "DirectGetter.last_class_id", "u16", DirectGetter, class.ids.last, 2, "nullable", "scalar");
+    field!(w, "DIRECT_GETTER_FLAG_MASK", "DirectGetter.flag_mask", "u8", DirectGetter, field.mask, 1, "nullable", "scalar");
+    field!(w, "DIRECT_GETTER_HOST_CLASS", "DirectGetter.host_class", "u64", DirectGetter, class.host, 8, "nullable", "scalar");
+    offset!(w, "HOST_OBJECT_HOST_CLASS", crate::layout::host_object::HostObject, host_class);
+    offset!(w, "HOST_CLASS_PARENT", crate::layout::host_class::JSHostClass, parent);
+    w.constant("DIRECT_GETTER_COMPRESSED_POINTER", FieldKind::CompressedPointer as u32);
+    w.constant("DIRECT_GETTER_UINT16", FieldKind::Uint16 as u32);
+    w.constant("DIRECT_GETTER_FLAG", FieldKind::Flag as u32);
 
     w.section("ECMAScriptFunctionObject layout");
     w.constant("ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA", ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA_OFFSET);
@@ -593,6 +609,20 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "ENVIRONMENT_SHAPE_BINDING_FLAGS_SIZE", EnvironmentShape, binding_flags.size);
     w.line("field EnvironmentShape.binding_flags_size u32 ENVIRONMENT_SHAPE_BINDING_FLAGS_SIZE nullable scalar");
     w.line("field EnvironmentShape.binding_flags BindingFlags ENVIRONMENT_SHAPE_BINDING_FLAGS_DATA_PTR nonnull scalar");
+
+    offset!(w, "DECLARATIVE_ENVIRONMENT_BINDING_COUNT", DeclarativeEnvironment, binding_count);
+    w.line("field DeclarativeEnvironment.binding_count u32 DECLARATIVE_ENVIRONMENT_BINDING_COUNT nullable scalar");
+    field!(w, "ENVIRONMENT_INLINE_BINDING_CAPACITY", "DeclarativeEnvironment.inline_binding_capacity", "u8", Environment, inline_binding_capacity, 1, "nullable", "scalar");
+    w.line("field DeclarativeEnvironment.binding_values_or_null BindingValues BINDING_VALUES_DATA_PTR nullable scalar");
+    // NB: Binding values outside of the cell are in value storage, like indexed elements.
+    w.line("field BindingValues.capacity u32 INDEXED_ELEMENTS_CAPACITY nullable scalar");
+    offset!(w, "ENVIRONMENT_SHAPE_BINDING_NAMES", EnvironmentShape, binding_names);
+    w.line("field EnvironmentShape.binding_names Sequence<u64> ENVIRONMENT_SHAPE_BINDING_NAMES nonnull scalar");
+    field!(w, "ENVIRONMENT_SHAPE_HAS_UNIQUE_BINDING_NAMES", "EnvironmentShape.has_unique_binding_names", "bool", EnvironmentShape, has_unique_binding_names, 1, "nullable", "scalar");
+    w.constant("BINDING_FLAG_STRICT", BINDING_FLAG_STRICT);
+    w.constant("BINDING_FLAG_CAN_BE_DELETED", BINDING_FLAG_CAN_BE_DELETED);
+    w.constant("ENVIRONMENT_MODE_LEXICAL", EnvironmentMode::Lexical as u8);
+    w.constant("WIDE_NAME_INDEX_MARK", WIDE_NAME_INDEX_MARK);
 
     w.section("EnvironmentCoordinate layout");
     offset!(w, "ENVIRONMENT_COORDINATE_HOPS", EnvironmentCoordinate, hops);

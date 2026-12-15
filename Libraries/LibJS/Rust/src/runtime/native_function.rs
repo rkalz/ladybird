@@ -11,6 +11,7 @@ use core::ptr::NonNull;
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 use libjs_abi::Builtin;
+use libjs_abi::direct_getter::{DirectGetter, FieldKind, WrapperLink};
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
 use crate::gc::visitor::Visitor;
@@ -821,21 +822,6 @@ impl RawNativeFunction {
     }
 }
 
-/// Where a DirectGetterFunction finds the value it returns in a platform object.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DirectGetterConfiguration {
-    // These are byte offsets to fields read directly by the interpreter. The bindings generator obtains them from
-    // PlatformObject::wrapped_implementation_offset(), the implementation field's generated offset helper,
-    // Wrappable::main_world_wrapper_offset(), and GC::WeakImpl::value_offset(), respectively. They are pointer-sized,
-    // but for the implementation value, which is a compressed cell pointer if implementation_value_is_compressed is set.
-    // DirectGetterFunction validates their alignment and converts all but the implementation value to word offsets.
-    pub wrapper_implementation_offset: usize,
-    pub implementation_value_offset: usize,
-    pub main_world_wrapper_offset: usize,
-    pub weak_impl_value_offset: usize,
-    pub implementation_value_is_compressed: bool,
-}
-
 define_cell!(
     DirectGetterFunction,
     Object,
@@ -864,11 +850,11 @@ impl DirectGetterFunction {
         behaviour: RawNativeFunctionPointer,
         length: i32,
         name: &PropertyKey,
-        configuration: DirectGetterConfiguration,
+        descriptor: &'static DirectGetter,
         prefix: Option<&str>,
     ) -> Gc<DirectGetterFunction> {
         let function = allocate_object(vm, |_| {
-            Self::new(vm, behaviour, realm.function_prototype(), realm, configuration)
+            Self::new(vm, behaviour, realm.function_prototype(), realm, descriptor)
         });
         function.unsafe_set_shape(realm.native_function_shape());
         function.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
@@ -882,32 +868,29 @@ impl DirectGetterFunction {
         native_function: RawNativeFunctionPointer,
         prototype: Gc<Object>,
         realm: Gc<Realm>,
-        configuration: DirectGetterConfiguration,
+        descriptor: &'static DirectGetter,
     ) -> DirectGetterFunction {
         let base = RawNativeFunction::new_with_realm(vm, Self::CLASS, native_function, Some(prototype), realm, None);
-        let word_size = size_of::<usize>();
-        let value_size = if configuration.implementation_value_is_compressed {
-            size_of::<u32>()
-        } else {
-            word_size
-        };
-        assert!(configuration.wrapper_implementation_offset.is_multiple_of(word_size));
-        assert!(configuration.implementation_value_offset.is_multiple_of(value_size));
-        assert!(configuration.main_world_wrapper_offset.is_multiple_of(word_size));
-        assert!(configuration.weak_impl_value_offset.is_multiple_of(word_size));
-        let word_offset =
-            |offset: usize| u32::try_from(offset / word_size).expect("the word offset of a field fits in u32");
-        let function = DirectGetterFunction {
-            base,
-            wrapper_implementation_word_offset: Cell::new(word_offset(configuration.wrapper_implementation_offset)),
-            implementation_value_offset: Cell::new(
-                u32::try_from(configuration.implementation_value_offset).expect("the offset of a field fits in u32"),
-            ),
-            main_world_wrapper_word_offset: Cell::new(word_offset(configuration.main_world_wrapper_offset)),
-            weak_impl_value_word_offset: Cell::new(word_offset(configuration.weak_impl_value_offset)),
-            implementation_value_is_compressed: Cell::new(u32::from(configuration.implementation_value_is_compressed)),
-        };
-        function.set_is_direct_getter_function();
+        let aligned = |offset: u32| offset.is_multiple_of(size_of::<usize>() as u32);
+        assert!(aligned(descriptor.wrapper_implementation));
+        assert!(aligned(descriptor.wrappers.main_world_wrapper) && aligned(descriptor.wrappers.weak_impl_value));
+        let ids = descriptor.class.ids;
+        assert_ne!(
+            ids.first != 0,
+            descriptor.class.host != 0,
+            "a getter requires one receiver check"
+        );
+        assert!(ids.offset.is_multiple_of(2) && ids.first <= ids.last);
+        let function = DirectGetterFunction { base, descriptor };
+        // Flap handles only plain links and the most frequent scalar loads, all from wrappables.
+        use FieldKind::*;
+        if descriptor.wrapper_implementation == crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET as u32
+            && (descriptor.class.host == 0 || descriptor.class.subclasses)
+            && matches!(descriptor.field.kind, Pointer | CompressedPointer | Uint16 | Flag)
+            && descriptor.field.link == WrapperLink::Plain
+        {
+            function.set_is_direct_getter_function();
+        }
         function
     }
 }

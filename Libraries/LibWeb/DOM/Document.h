@@ -39,7 +39,6 @@
 #include <LibWeb/Bindings/NavigationType.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
 #include <LibWeb/CSS/RustInlineStyleBlocks.h>
-#include <LibWeb/CSS/ScrollStateContainerQuery.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleUpdateInputs.h>
 #include <LibWeb/DOM/AccessibilityChangeTracker.h>
@@ -56,7 +55,6 @@
 #include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/PreloadEntry.h>
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
@@ -388,16 +386,10 @@ public:
     // Everything a style input record cannot name by an identity of its own: the viewport moving,
     // a counter style arriving, or another untracked environment input changing. A record taken under one version
     // answers for nothing once it moves.
-    u64 style_environment_version() const { return m_style_environment_version; }
+    u64 style_environment_version() const { return m_document_core.style_environment_version; }
     void bump_style_environment_version();
-    u64 next_counter_style_environment_identity()
-    {
-        auto identity = m_next_counter_style_environment_identity++;
-        VERIFY(identity != 0);
-        return identity;
-    }
 
-    WebIDL::ExceptionOr<void> populate_with_html_head_and_body();
+    void populate_with_html_head_and_body();
 
     GC::Ptr<Selection::Selection> get_selection() const;
     // NB: The selection associated with the document, whatever its browsing context.
@@ -482,8 +474,6 @@ public:
 
     CSS::StyleSheetList& style_sheets();
     CSS::StyleSheetList const& style_sheets() const;
-
-    void for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const;
 
     Optional<Utf16String> get_style_sheet_source(CSS::StyleSheetIdentifier const&) const;
 
@@ -1063,8 +1053,8 @@ public:
     // Whether a style update would report the style attributes it left out while nothing read them.
     bool has_unreported_style_attributes_to_report() const;
     // Whether a tree scope's counter styles may have moved since a style update last settled every scope's.
-    bool counter_style_scopes_need_update() const { return m_counter_style_scopes_need_update; }
-    void set_counter_style_scopes_need_update(bool value) { m_counter_style_scopes_need_update = value; }
+    bool counter_style_scopes_need_update() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE; }
+    void set_counter_style_scopes_need_update(bool value) { set_extra_flag(RustFFI::DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE, value); }
     void note_counter_style_scope_to_settle(ShadowRoot&);
     void settle_counter_style_scopes(Layout::BegunRead const&);
 
@@ -1107,13 +1097,14 @@ public:
         if (!m_rust_custom_property_registry_synced)
             sync_custom_property_registrations_to_rust();
     }
-    void set_needs_registered_properties_cache_update() { m_needs_registered_properties_cache_update = true; }
+    void set_needs_registered_properties_cache_update() { set_extra_flag(RustFFI::DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE, true); }
     void set_needs_container_query_evaluation_after_layout(Element const& query_container);
     [[nodiscard]] bool has_size_containers_needing_evaluation_after_layout(Layout::BegunRead const& read) const;
 
     void set_needs_full_layout_tree_update();
 
-    CSS::ScrollStateQueryContainers& scroll_state_query_containers() { return m_scroll_state_query_containers; }
+    // Whether a scroll-state() query asked about a container of the document, see Rust/src/css/scroll_state.rs.
+    bool has_scroll_state_query_containers() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS; }
 
     [[nodiscard]] Layout::NodeArena& layout_node_arena();
     [[nodiscard]] Layout::NodeArena* layout_node_arena_if_created() { return m_layout_node_arena; }
@@ -1165,16 +1156,6 @@ public:
 
     Utf16String domain() const;
     WebIDL::ExceptionOr<void> set_domain(Utf16View);
-
-    struct PendingScrollEvent {
-        GC::Ref<EventTarget> event_target;
-        Utf16FlyString event_type;
-        bool operator==(PendingScrollEvent const&) const = default;
-
-        void visit_edges(GC::Cell::Visitor&) const;
-    };
-    bool append_pending_scroll_event(PendingScrollEvent);
-    Vector<PendingScrollEvent>& pending_scroll_events() { return m_pending_scroll_events; }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
     bool is_completely_loaded() const;
@@ -1333,12 +1314,8 @@ public:
     DOM::RustFFI::AvailableImages const& list_of_available_images() const { return *m_list_of_available_images; }
 
     // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
-    HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>>& map_of_preloaded_resources() { return m_map_of_preloaded_resources; }
-    HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>> const& map_of_preloaded_resources() const { return m_map_of_preloaded_resources; }
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#list-of-speculative-fetch-urls
-    bool has_speculative_fetch_url(URL::URL const& url) const { return m_list_of_speculative_fetch_urls.contains(url); }
-    void add_speculative_fetch_url(URL::URL url) { m_list_of_speculative_fetch_urls.set(move(url)); }
+    GC::Ptr<GC::ForeignCell> map_of_preloaded_resources() const { return m_map_of_preloaded_resources; }
+    void set_map_of_preloaded_resources(GC::ForeignCell& preloads) { m_map_of_preloaded_resources = preloads; }
 
     bool has_intersection_observation_targets() const;
 
@@ -1421,6 +1398,10 @@ public:
     void set_ready_to_run_scripts();
     void set_deferred_parser_start(GC::Ref<GC::Function<void()>>);
     bool has_deferred_parser_start() const { return !!m_deferred_parser_start; }
+    // The embedder may hold the parser start of a new document past its activation: scripts may run for it once the
+    // embedder releases it.
+    void hold_parser_start();
+    void release_held_parser_start();
     bool navigation_parser_was_aborted() const { return m_navigation_parser_was_aborted; }
     void set_navigation_parser_is_pending(bool pending) { set_loading_flag(RustFFI::DocumentLoadingFlag::NavigationParserIsPending, pending); }
 
@@ -1484,10 +1465,6 @@ public:
     void schedule_accumulated_visual_context_update(Layout::BegunRead const& read, Element&, AccumulatedVisualContextUpdateScope);
     void schedule_accumulated_visual_context_update(Layout::Node const&, AccumulatedVisualContextUpdateScope);
 
-    Compositing::SnappedAreas const& snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const&) const;
-    void set_snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const&, Compositing::SnappedAreas);
-    void forget_snapped_areas_of_scroll_container(Layout::Node const&);
-
     void schedule_list_item_renumber(Element& list_owner);
     void did_render_list_item_counter_value(Element&);
     void did_leave_list_item_counters_stale(Element&);
@@ -1528,8 +1505,8 @@ public:
 
     // Moves on whenever a style sheet may have come or gone for the document or one of its shadow roots, as with a
     // scope's rule cache or the document's shadow roots.
-    u64 style_sheet_set_generation() const { return m_style_sheet_set_generation; }
-    void note_style_sheet_set_change() { ++m_style_sheet_set_generation; }
+    u64 style_sheet_set_generation() const { return m_document_core.style_sheet_set_generation; }
+    void note_style_sheet_set_change() { ++m_document_core.style_sheet_set_generation; }
 
     void register_shadow_root(Badge<DOM::ShadowRoot>, DOM::ShadowRoot&);
     void unregister_shadow_root(Badge<DOM::ShadowRoot>, DOM::ShadowRoot&);
@@ -1602,12 +1579,11 @@ public:
     GC::Ptr<GC::ForeignCell> devtools_console() const { return m_devtools_console; }
     void set_devtools_console(GC::Ref<GC::ForeignCell> devtools_console) { m_devtools_console = devtools_console; }
 
-    InputEventsTarget* active_input_events_target(DOM::Node const* for_node = nullptr);
     GC::Ptr<DOM::Position> cursor_position() const;
     void set_cursor_position_needs_repaint();
     Optional<CSSPixelRect> current_caret_rect();
 
-    i64 cursor_blink_cycle_start_time_ns() const { return m_cursor_blink_cycle_start_time_ns; }
+    i64 cursor_blink_cycle_start_time_ns() const { return m_document_core.cursor_blink_cycle_start_time_ns; }
 
     URL::Origin site_for_cookies() const;
 
@@ -1683,13 +1659,11 @@ public:
     static constexpr size_t active_view_transition_offset() { return offsetof(Document, m_active_view_transition); }
     bool rendering_suppression_for_view_transitions() const { return m_rendering_suppression_for_view_transitions; }
     void set_rendering_suppression_for_view_transitions(bool);
-    CSS::StyleSheetState* dynamic_view_transition_style_sheet() const { return m_dynamic_view_transition_style_sheet.ptr(); }
+    CSS::StyleSheetState* dynamic_view_transition_style_sheet() const;
     void set_show_view_transition_tree(bool value) { m_show_view_transition_tree = value; }
     Vector<GC::Ptr<ViewTransition::ViewTransition>>& update_callback_queue() { return m_update_callback_queue; }
 
     void reset_cursor_blink_cycle();
-
-    GC::Ref<EditingHostManager> editing_host_manager() const { return *m_editing_host_manager; }
 
     // AD-HOC: Whether a platform input-method composition is in progress in this document. Any input event fired for an
     //         edit made with this set has isComposing=true — whichever path fires it: editing commands for an editing
@@ -1765,8 +1739,7 @@ public:
     void const* rust_custom_property_registry() const { return m_rust_custom_property_registry; }
     void did_change_custom_property_registrations();
 
-    CSS::StyleScope const& style_scope() const { return m_style_scope; }
-    CSS::StyleScope& style_scope() { return m_style_scope; }
+    CSS::StyleScope style_scope() const { return CSS::StyleScope { const_cast<Document&>(*this) }; }
 
     bool content_blocking_enabled() const;
     Utf16String const& content_blocker_style_sheet();
@@ -1813,6 +1786,11 @@ protected:
     }
 
 private:
+    void set_extra_flag(u8 flag, bool value)
+    {
+        m_document_core.extra_flags = static_cast<u8>(value ? (m_document_core.extra_flags | flag) : (m_document_core.extra_flags & ~flag));
+    }
+
     void for_each_viewport_client(Function<void(ViewportClient&)> const&);
 
     void report_accessibility_focus();
@@ -1844,6 +1822,7 @@ private:
 
     void did_add_supported_property_name();
     friend struct AdoptedStyleSheetsAccess;
+    friend class CSS::StyleScope;
     friend struct CompositorAnimationUpdatePass;
 
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id, HashTable<SVG::SVGPatternElement const*>& republished);
@@ -2101,10 +2080,6 @@ private:
 
     HashTable<ViewportClient*> m_viewport_clients;
 
-    // https://drafts.csswg.org/cssom-view-1/#document-pending-scroll-events
-    // Each Document has an associated list of pending scroll events, which stores pairs of (EventTarget, DOMString), initially empty.
-    Vector<PendingScrollEvent> m_pending_scroll_events;
-
     // Used by evaluate_media_queries_and_report_changes().
     bool m_needs_media_query_list_evaluation { false };
     bool m_needs_media_rule_evaluation { false };
@@ -2114,7 +2089,6 @@ private:
     Vector<GC::Weak<CSS::MediaQueryList>> m_media_query_lists;
 
     bool m_has_completed_style_update { false };
-    bool m_counter_style_scopes_need_update { true };
     // NB: Declared beside the flags above, so that they pack without padding.
     bool m_suppresses_attribute_style_invalidation { false };
     GC::WeakHashSet<Element> m_elements_with_dirty_style_attributes;
@@ -2123,7 +2097,6 @@ private:
     // engine read it then.
     GC::WeakHashSet<Element> m_elements_with_unreported_style_attributes;
     GC::WeakHashSet<Element> m_elements_with_viewport_dependent_style;
-    CSS::ScrollStateQueryContainers m_scroll_state_query_containers;
 
     bool m_is_decoded_svg { false };
     bool m_is_pdf_viewer { false };
@@ -2269,11 +2242,7 @@ private:
     DOM::RustFFI::AvailableImages* m_list_of_available_images { nullptr };
 
     // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
-    // FIXME: Entries leak until document destruction if a <link rel=preload> is never consumed.
-    HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>> m_map_of_preloaded_resources;
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#list-of-speculative-fetch-urls
-    HashTable<URL::URL> m_list_of_speculative_fetch_urls;
+    GC::Ptr<GC::ForeignCell> m_map_of_preloaded_resources;
 
     GC::Ptr<CSS::VisualViewport> m_visual_viewport;
 
@@ -2332,6 +2301,15 @@ private:
 
     bool m_navigation_parser_was_aborted { false };
     GC::Ptr<GC::Function<void()>> m_deferred_parser_start;
+    enum class ParserStartHold : u8 {
+        None,
+        // The embedder holds the parser start, which the document has not reached yet.
+        Requested,
+        // Scripts may run for the document once the embedder releases it.
+        Holding,
+    };
+    ParserStartHold m_parser_start_hold { ParserStartHold::None };
+    GC::Ptr<Platform::Timer> m_parser_start_hold_cap;
 
     Vector<GC::Ref<DOM::Element>> m_potentially_named_elements;
 
@@ -2347,7 +2325,6 @@ private:
 
     bool m_design_mode_enabled { false };
 
-    HashMap<Web::AsyncScrollNodeStableID, Compositing::SnappedAreas> m_scroll_container_snapped_areas;
     bool m_needs_scroll_container_resnap { false };
     // Whether an image box handed the provider it owns after a layout update found its image already there, so it lays
     // out again with it.
@@ -2384,9 +2361,8 @@ private:
     ShadowRoot::DocumentCounterStyleSettleList m_shadow_roots_with_counter_styles_to_settle;
     Vector<GC::Ref<Element>> m_elements_whose_assigned_slot_changed;
     Vector<GC::Ref<Element>> m_elements_whose_assigned_slot_change_flew_past;
-    u64 m_style_sheet_set_generation { 0 };
     // The `@keyframes` rows the style engine still holds for shadow roots that left this document.
-    Vector<CSS::StyleScope::DepartedAnimationKeyframes> m_departed_animation_keyframes;
+    Vector<CSS::StyleEngineFFI::FfiDepartedAnimationKeyframes> m_departed_animation_keyframes;
     // The style sheet set generation the `@keyframes` rows were last brought up to date at.
     Optional<u64> m_animation_keyframes_published_generation;
 
@@ -2407,17 +2383,12 @@ private:
     mutable u64 m_label_elements_dom_tree_version { NumericLimits<u64>::max() };
     u64 m_option_selectedness_version { 0 };
 
-    u64 m_style_environment_version { 0 };
-    u64 m_next_counter_style_environment_identity { 1 };
-
     Vector<GC::Ref<Element>> m_elements_with_pending_top_layer_membership_change;
 
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     bool m_has_scheduled_selectionchange_event { false };
 
     GC::Ptr<GC::ForeignCell> m_devtools_console;
-
-    i64 m_cursor_blink_cycle_start_time_ns { 0 };
 
     // The cursor position most recently invalidated for caret painting, so that moving the caret to another node
     // also repaints the node it moved away from.
@@ -2435,7 +2406,6 @@ private:
     mutable OwnPtr<Unicode::Segmenter> m_line_segmenter;
     mutable OwnPtr<Unicode::Segmenter> m_word_segmenter;
 
-    GC::Ref<EditingHostManager> m_editing_host_manager;
     bool m_is_input_method_composing { false };
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#session-storage-holder
@@ -2457,7 +2427,6 @@ private:
     bool m_rendering_suppression_for_view_transitions { false };
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-dynamic-view-transition-style-sheet
-    RefPtr<CSS::StyleSheetState> m_dynamic_view_transition_style_sheet;
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-show-view-transition-tree
     bool m_show_view_transition_tree { false };
@@ -2468,13 +2437,10 @@ private:
     // https://www.w3.org/TR/css-properties-values-api-1/#dom-window-registeredpropertyset-slot
     HashMap<Utf16FlyString, CSS::CustomPropertyRegistration> m_registered_property_set;
     HashMap<Utf16FlyString, CSS::CustomPropertyRegistration> m_cached_registered_properties_from_css_property_rules;
-    bool m_needs_registered_properties_cache_update { true };
     size_t m_custom_property_registration_generation { 0 };
     void const* m_rust_custom_property_registry { nullptr };
     bool m_rust_custom_property_registry_synced { false };
     bool m_custom_property_environments_need_republishing { false };
-
-    CSS::StyleScope m_style_scope;
 
     // Cache of parsed selector queries for querySelectorAll/querySelector/matches/closest.
     // A null value means the selector string failed to parse.

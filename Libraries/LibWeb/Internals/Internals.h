@@ -332,6 +332,8 @@ public:
     GC::Ref<WebIDL::Promise> extension_popup_state_change(Utf16String const& state);
     GC::Ref<WebIDL::Promise> load_test_extension(Utf16String const& name);
     GC::Ref<WebIDL::Promise> unload_extension(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> forget_extension_and_load_again(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> extension_uninstall_url(Utf16String const& id);
     GC::Ref<WebIDL::Promise> restart_extension_as_at_browser_start(Utf16String const& id);
     GC::Ref<WebIDL::Promise> start_extension_background_page(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_request_held_at_start();
@@ -342,12 +344,14 @@ public:
     GC::Ref<WebIDL::Promise> report_window_for_testing(Utf16String const& report);
     GC::Ref<WebIDL::Promise> window_request_for_testing();
     GC::Ref<WebIDL::Promise> answer_window_request_for_testing(Utf16String const& answer);
+    GC::Ref<WebIDL::Promise> hold_tab_placement_for_testing();
+    GC::Ref<WebIDL::Promise> release_tab_placement_for_testing(Utf16String const& tab_id);
     GC::Ref<WebIDL::Promise> before_unload_prompt_requested(Utf16String const& origin);
     GC::Ref<WebIDL::Promise> hold_before_unload_prompts(Utf16String const& origin);
     GC::Ref<WebIDL::Promise> wait_for_before_unload_prompt(Utf16String const& origin);
     GC::Ref<WebIDL::Promise> answer_before_unload_prompt(Utf16String const& origin, bool accept);
     GC::Ref<WebIDL::Promise> extension_menu_items_for_testing(Utf16String const& context);
-    GC::Ref<WebIDL::Promise> extension_menu_item_click_for_testing(u64 id);
+    GC::Ref<WebIDL::Promise> extension_menu_item_click_for_testing(u64 id, u32 modifiers);
     String virtual_authenticator_command_for_testing(Utf16String const& command, Utf16String const& parameters);
     void click_notification_for_testing(NotificationsAPI::Notification&);
     void click_notification_by_id_for_testing(WebIDL::UnsignedLongLong browser_notification_id);

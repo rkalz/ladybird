@@ -2885,6 +2885,20 @@ GC::Ref<WebIDL::Promise> Internals::unload_extension(Utf16String const& id)
     });
 }
 
+GC::Ref<WebIDL::Promise> Internals::extension_uninstall_url(Utf16String const& id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("uninstall-url"_string, id.to_utf8(), on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::forget_extension_and_load_again(Utf16String const& id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("forget-and-load"_string, id.to_utf8(), on_answer);
+    });
+}
+
 GC::Ref<WebIDL::Promise> Internals::restart_extension_as_at_browser_start(Utf16String const& id)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
@@ -2955,6 +2969,20 @@ GC::Ref<WebIDL::Promise> Internals::answer_window_request_for_testing(Utf16Strin
     });
 }
 
+GC::Ref<WebIDL::Promise> Internals::hold_tab_placement_for_testing()
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("tab-placement-hold"_string, {}, on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::release_tab_placement_for_testing(Utf16String const& tab_id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("tab-placement-release"_string, tab_id.to_utf8(), on_answer);
+    });
+}
+
 GC::Ref<WebIDL::Promise> Internals::extension_menu_items_for_testing(Utf16String const& context)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
@@ -2962,10 +2990,10 @@ GC::Ref<WebIDL::Promise> Internals::extension_menu_items_for_testing(Utf16String
     });
 }
 
-GC::Ref<WebIDL::Promise> Internals::extension_menu_item_click_for_testing(u64 id)
+GC::Ref<WebIDL::Promise> Internals::extension_menu_item_click_for_testing(u64 id, u32 modifiers)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
-        page().client().page_did_request_extension_change_for_testing("menu-click"_string, String::number(id), on_answer);
+        page().client().page_did_request_extension_change_for_testing("menu-click"_string, MUST(String::formatted("{} {}", id, modifiers)), on_answer);
     });
 }
 
@@ -3937,12 +3965,10 @@ Utf16String Internals::style_engine_matched_rules()
     };
     document.style_scope().for_each_stylesheet(CSS::CascadeOrigin::User, [&](CSS::StyleSheetState& sheet) { name_sheet(sheet, "user"sv); });
     document.style_scope().for_each_stylesheet(CSS::CascadeOrigin::Author, [&](CSS::StyleSheetState& sheet) { name_sheet(sheet, "author"sv); });
-    for (auto& sheet : document.style_scope().style_sheets())
-        name_sheet(*sheet, "author"sv);
+    document.style_scope().for_each_css_style_sheet([&](CSS::StyleSheetState& sheet) { name_sheet(sheet, "author"sv); });
     document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
         shadow_root.style_scope().for_each_stylesheet(CSS::CascadeOrigin::Author, [&](CSS::StyleSheetState& sheet) { name_sheet(sheet, "shadow"sv); });
-        for (auto& sheet : shadow_root.style_scope().style_sheets())
-            name_sheet(*sheet, "shadow"sv);
+        shadow_root.style_scope().for_each_css_style_sheet([&](CSS::StyleSheetState& sheet) { name_sheet(sheet, "shadow"sv); });
     });
 
     GC::RootVector<GC::Ref<DOM::Element>> elements;

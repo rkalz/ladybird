@@ -1086,7 +1086,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(action == "menu-items"sv ? ExtensionMenus::items_for_testing(*view, argument) : ExtensionMenus::click_for_testing(*view, argument));
             return;
         }
-        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv)) {
+        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv, "tab-placement-hold"sv, "tab-placement-release"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
                 answer("The page has no view"_string);
@@ -1116,6 +1116,27 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
                 return;
             }
             ExtensionWebRequests::when_no_event_waits_for_testing(url.release_value(), [answer = move(answer)] { answer(String {}); });
+            return;
+        }
+        if (action == "forget-and-load"sv) {
+            auto extension = Application::the().forget_extension_and_load_again_for_testing(argument);
+            if (extension.is_error()) {
+                answer(extension.release_error());
+                return;
+            }
+            auto* background_page = extension.value()->background_page();
+            if (!background_page) {
+                answer(String {});
+                return;
+            }
+            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+                answer(error.has_value() ? error.release_value() : String {});
+            });
+            return;
+        }
+        if (action == "uninstall-url"sv) {
+            auto extension = Application::extension_registry().find_by_id(argument);
+            answer(extension ? extension->uninstall_url().value_or({}) : "No loaded extension has the ID"_string);
             return;
         }
         if (action == "unload"sv) {

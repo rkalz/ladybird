@@ -11,6 +11,7 @@
 //! An extension sees the URL, the title and the favicon of a tab only if it has the tabs permission or the host
 //! permission for the tab's URL.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use liburl_rust::url::ExtensionFlavor;
@@ -23,6 +24,29 @@ use super::manifest::{ContentScriptWorld, Manifest, RunAt};
 use super::parse_url;
 use super::window_model::{Window, WindowState};
 use super::windows::{self, WINDOW_ID_CURRENT};
+
+/// How a request failed: its message, and the tabs that it named that the Hub knows no such tab for.
+#[derive(Debug, PartialEq)]
+pub struct RequestError {
+    pub message: String,
+    pub unknown_tab_ids: Vec<u64>,
+}
+
+thread_local! {
+    /// The tab IDs of the "Invalid tab ID" errors of the request that runs, each once.
+    static UNKNOWN_TAB_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The error of a request that names a tab that the Hub does not know, which it keeps for the RequestError.
+pub(super) fn invalid_tab_id(tab_id: u64) -> String {
+    UNKNOWN_TAB_IDS.with_borrow_mut(|ids| {
+        // NB: A request names at most MAX_TAB_IDS tabs in a list, and a few more one by one.
+        if !ids.contains(&tab_id) && ids.len() < MAX_TAB_IDS {
+            ids.push(tab_id);
+        }
+    });
+    format!("Invalid tab ID: {tab_id}")
+}
 
 /// The longest URL that an extension may open in a tab.
 const MAX_URL_LENGTH: usize = 2 * 1024 * 1024;
@@ -444,7 +468,7 @@ fn move_steps(
         let from = strips
             .iter()
             .position(|(_, strip)| strip.contains(&tab_id))
-            .ok_or_else(|| format!("Invalid tab ID: {tab_id}"))?;
+            .ok_or_else(|| invalid_tab_id(tab_id))?;
         let from_window = strips[from].0;
         let to_window = target.unwrap_or(from_window);
         let to = strips
@@ -756,14 +780,19 @@ impl TabAccess {
         tabs: &[Tab],
         windows: &[Window],
         caller: impl Into<Caller>,
-    ) -> Result<Action, String> {
+    ) -> Result<Action, RequestError> {
+        UNKNOWN_TAB_IDS.take();
+        let error = |message: String| RequestError {
+            message,
+            unknown_tab_ids: UNKNOWN_TAB_IDS.take(),
+        };
         if arguments_json.len() > MAX_ARGUMENTS_LENGTH {
-            return Err("The arguments are too long".to_owned());
+            return Err(error("The arguments are too long".to_owned()));
         }
         let Ok(Value::Array(arguments)) = serde_json::from_str::<Value>(arguments_json) else {
-            return Err("The arguments are not a list".to_owned());
+            return Err(error("The arguments are not a list".to_owned()));
         };
-        self.handle(function, &arguments, tabs, windows, caller)
+        self.handle(function, &arguments, tabs, windows, caller).map_err(error)
     }
 
     /// Runs the function of the tabs API, or of the windows API under its qualified name, that a page of the extension
@@ -784,11 +813,7 @@ impl TabAccess {
             return self.handle_windows(function, arguments, tabs, windows, caller);
         }
         let current_window = windows::current_window_id(tabs, windows, caller);
-        let find = |id: u64| {
-            tabs.iter()
-                .find(|tab| tab.id == id)
-                .ok_or_else(|| format!("Invalid tab ID: {id}"))
-        };
+        let find = |id: u64| tabs.iter().find(|tab| tab.id == id).ok_or_else(|| invalid_tab_id(id));
         // NB: A function that takes an optional tab ID acts on the active tab of the current window without one.
         let tab_or_current = |id: &Value| -> Result<u64, String> {
             if id.is_null() {
@@ -810,14 +835,18 @@ impl TabAccess {
                 Value::Array(_) => return Err("There are too many tab IDs".to_owned()),
                 id => vec![tab_id_of(id)?],
             };
+            // NB: Every unknown ID is looked up, so that the error names all of them, and the Hub can tell at once
+            //     whether each is a tab that is not placed yet.
             let mut tab_ids = Vec::with_capacity(ids.len());
+            let mut first_error = None;
             for id in ids {
-                find(id)?;
-                if !tab_ids.contains(&id) {
+                if let Err(error) = find(id) {
+                    first_error.get_or_insert(error);
+                } else if !tab_ids.contains(&id) {
                     tab_ids.push(id);
                 }
             }
-            Ok(tab_ids)
+            first_error.map_or(Ok(tab_ids), Err)
         };
         match (function, arguments) {
             ("query", [query_info]) => {
@@ -1296,6 +1325,27 @@ mod tests {
 
     fn ids(tabs: &[Value]) -> Vec<u64> {
         tabs.iter().map(|tab| tab["id"].as_u64().unwrap()).collect()
+    }
+
+    #[test]
+    fn an_error_names_the_unknown_tab_of_the_request() {
+        let access = access(&["tabs"]);
+        let request = |function: &str, arguments: &str| {
+            access
+                .handle_request(function, arguments, &tabs(), &windows(), None)
+                .unwrap_err()
+        };
+        let unknown = request("get", "[7]");
+        assert_eq!(unknown.message, "Invalid tab ID: 7");
+        assert_eq!(unknown.unknown_tab_ids, [7]);
+        assert_eq!(request("move", "[[1, 9], {\"index\": 0}]").unknown_tab_ids, [9]);
+        // NB: A list names each of its unknown tabs, once, though the message names the first.
+        let unknown = request("remove", "[[8, 1, 9, 8]]");
+        assert_eq!(unknown.message, "Invalid tab ID: 8");
+        assert_eq!(unknown.unknown_tab_ids, [8, 9]);
+        assert_eq!(request("move", "[[9, 1, 8], {\"index\": 0}]").unknown_tab_ids, [9, 8]);
+        // NB: An error of a later request names no tab that an earlier one named.
+        assert!(request("get", "[\"one\"]").unknown_tab_ids.is_empty());
     }
 
     #[test]

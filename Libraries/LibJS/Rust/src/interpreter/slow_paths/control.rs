@@ -108,12 +108,6 @@ pub fn fallback_handler(vm: &Vm, pc: u32) -> SlowPathControl {
 }
 
 /// The array of an array literal with `elements`, where the empty value is a hole.
-fn create_array_literal(vm: &Vm, elements: impl ExactSizeIterator<Item = Value>) -> Gc<Array> {
-    let array = Array::create(vm, current_realm(vm), 0, None).must();
-    array.set_indexed_literal_elements(elements);
-    array
-}
-
 pub fn new_array(
     vm: &Vm,
     pc: u32,
@@ -121,7 +115,9 @@ pub fn new_array(
     values: &mut op::NewArrayValues,
     elements: &[Value],
 ) -> SlowPathControl {
-    values.dst = Value::from_object(create_array_literal(vm, elements.iter().copied()));
+    let array = Array::create(vm, current_realm(vm), 0, None).must();
+    array.set_indexed_property_elements(elements);
+    values.dst = Value::from_object(array);
     SlowPathControl::continue_at(pc + instruction.length())
 }
 
@@ -131,7 +127,9 @@ pub fn new_primitive_array(
     instruction: &op::NewPrimitiveArray,
     values: &mut op::NewPrimitiveArrayValues,
 ) -> SlowPathControl {
-    values.dst = Value::from_object(create_array_literal(vm, instruction.elements()));
+    let array = Array::create(vm, current_realm(vm), 0, None).must();
+    array.set_indexed_property_elements_from(instruction.elements());
+    values.dst = Value::from_object(array);
     SlowPathControl::continue_at(pc + instruction.length())
 }
 
@@ -778,25 +776,15 @@ pub fn throw_const_assignment(vm: &Vm, pc: u32) -> SlowPathControl {
 }
 
 pub fn r#await(vm: &Vm, instruction: &op::Await, values: &op::AwaitValues) -> SlowPathControl {
-    let yielded_value = if values.argument.is_empty() {
-        Value::UNDEFINED
-    } else {
-        values.argument
-    };
     let context = vm.running_execution_context_ref();
     context.yield_continuation.set(instruction.continuation_label.0);
     context.yield_is_await.set(true);
     context.yield_value_is_iterator_result.set(false);
-    vm.do_return(yielded_value);
+    vm.do_return(values.argument);
     SlowPathControl::EXIT
 }
 
 pub fn r#yield(vm: &Vm, instruction: &op::Yield, values: &op::YieldValues) -> SlowPathControl {
-    let yielded_value = if values.value.is_empty() {
-        Value::UNDEFINED
-    } else {
-        values.value
-    };
     let context = vm.running_execution_context_ref();
     match instruction.continuation_label.get() {
         Some(continuation_label) => context.yield_continuation.set(continuation_label.0),
@@ -804,7 +792,7 @@ pub fn r#yield(vm: &Vm, instruction: &op::Yield, values: &op::YieldValues) -> Sl
     }
     context.yield_is_await.set(false);
     context.yield_value_is_iterator_result.set(false);
-    vm.do_return(yielded_value);
+    vm.do_return(values.value);
     SlowPathControl::EXIT
 }
 
@@ -813,15 +801,10 @@ pub fn yield_iterator_result(
     instruction: &op::YieldIteratorResult,
     values: &op::YieldIteratorResultValues,
 ) -> SlowPathControl {
-    let yielded_value = if values.value.is_empty() {
-        Value::UNDEFINED
-    } else {
-        values.value
-    };
     let context = vm.running_execution_context_ref();
     context.yield_continuation.set(instruction.continuation_label.0);
     context.yield_is_await.set(false);
     context.yield_value_is_iterator_result.set(true);
-    vm.do_return(yielded_value);
+    vm.do_return(values.value);
     SlowPathControl::EXIT
 }

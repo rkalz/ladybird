@@ -33,7 +33,6 @@
 #include <LibGfx/FourCC.h>
 #include <LibGfx/Palette.h>
 #include <LibIPC/Transport.h>
-#include <LibJS/Runtime/ConsoleObject.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -85,6 +84,7 @@
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Loader/SourceHighlighter.h>
 #include <LibWeb/Namespace.h>
+#include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
@@ -876,7 +876,7 @@ void ConnectionFromClient::clear_ongoing_history_traversal(Web::PageId page_id, 
         page->page().history_executor().clear_ui_changing_navigable_ongoing_traversal(operation_id, navigable_id);
 }
 
-void ConnectionFromClient::apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates)
+void ConnectionFromClient::apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -884,14 +884,14 @@ void ConnectionFromClient::apply_changing_navigable_continuation(Web::PageId pag
         return;
     }
 
-    page->page().history_executor().apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
+    page->page().history_executor().apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), hold_parser_start, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
         if (!connection)
             return;
         connection->async_changing_navigable_continuation_applied(page_id, operation_id, navigable_id, move(activated_navigable_state), move(previous_entry_persisted_state));
     }));
 }
 
-void ConnectionFromClient::unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates)
+void ConnectionFromClient::unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -899,11 +899,25 @@ void ConnectionFromClient::unload_displayed_document_and_apply_changing_navigabl
         return;
     }
 
-    page->page().history_executor().unload_displayed_document_and_apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
+    page->page().history_executor().unload_displayed_document_and_apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), hold_parser_start, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
         if (!connection)
             return;
         connection->async_changing_navigable_continuation_applied(page_id, operation_id, navigable_id, move(activated_navigable_state), move(previous_entry_persisted_state));
     }));
+}
+
+// NB: A document that went away, or that is not the one the navigable shows any more, has no parser to start.
+void ConnectionFromClient::release_held_parser_start(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id)
+{
+    auto page = this->page(page_id);
+    auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (document && document->id() == document_id) {
+        document->release_held_parser_start();
+        return;
+    }
+    // NB: A release that comes before the document became active cancels the hold.
+    Web::HTML::HistoryExecutor::cancel_held_parser_start(navigable_id, document_id);
 }
 
 void ConnectionFromClient::run_descendant_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChildNavigableDestruction child_navigable_destruction, Web::HTML::StopHostingAfterUnload stop_hosting_after_unload)
@@ -1090,6 +1104,17 @@ void ConnectionFromClient::key_event(Web::PageId page_id, Web::KeyEvent event)
 void ConnectionFromClient::mouse_event(Web::PageId page_id, Web::MouseEvent event)
 {
     enqueue_mouse_event(page_id, {}, move(event));
+}
+
+void ConnectionFromClient::update_hover_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr());
+    if (!navigable || !navigable->is_local_root() || navigable->is_top_level_traversable())
+        return;
+    navigable->event_handler().update_hover_from_embedder(position, screen_position, buttons, modifiers);
 }
 
 void ConnectionFromClient::mouse_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::MouseEvent event)
@@ -1421,13 +1446,13 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "dump-style-sheets") {
         if (auto doc = page->page().local_traversable()->active_document()) {
             dbgln("=== In document: ===");
-            for (auto& sheet : doc->style_scope().style_sheets()) {
+            doc->style_scope().for_each_css_style_sheet([&](auto& sheet) {
                 Web::dump_sheet(sheet);
-            }
+            });
 
             doc->for_each_shadow_root([&](auto& shadow_root) {
                 dbgln("=== In shadow root {}: ===", shadow_root.host()->debug_description());
-                shadow_root.for_each_css_style_sheet([&](auto& sheet) {
+                shadow_root.style_scope().for_each_css_and_adopted_style_sheet([&](auto& sheet) {
                     Web::dump_sheet(sheet);
                 });
             });
@@ -3413,6 +3438,53 @@ void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
 
 static constexpr size_t maximum_input_method_surrounding_text_length = 1024;
 
+// https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-inputmode-attribute
+static Web::HTML::InputMode input_mode_of(Web::DOM::Node const& node)
+{
+    auto const* element = as_if<Web::HTML::HTMLElement>(node);
+    if (!element)
+        return Web::HTML::InputMode::Text;
+
+    if (auto input_mode = element->get_attribute(Web::HTML::AttributeNames::inputmode); input_mode.has_value()) {
+        if (input_mode->equals_ignoring_ascii_case("none"sv))
+            return Web::HTML::InputMode::None;
+        if (input_mode->equals_ignoring_ascii_case("text"sv))
+            return Web::HTML::InputMode::Text;
+        if (input_mode->equals_ignoring_ascii_case("tel"sv))
+            return Web::HTML::InputMode::Telephone;
+        if (input_mode->equals_ignoring_ascii_case("url"sv))
+            return Web::HTML::InputMode::URL;
+        if (input_mode->equals_ignoring_ascii_case("email"sv))
+            return Web::HTML::InputMode::Email;
+        if (input_mode->equals_ignoring_ascii_case("numeric"sv))
+            return Web::HTML::InputMode::Numeric;
+        if (input_mode->equals_ignoring_ascii_case("decimal"sv))
+            return Web::HTML::InputMode::Decimal;
+        if (input_mode->equals_ignoring_ascii_case("search"sv))
+            return Web::HTML::InputMode::Search;
+    }
+
+    // NB: An element without a valid inputmode gets the virtual keyboard its type suggests.
+    if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(*element)) {
+        using enum Web::HTML::HTMLInputElement::TypeAttributeState;
+        switch (input_element->type_state()) {
+        case Telephone:
+            return Web::HTML::InputMode::Telephone;
+        case URL:
+            return Web::HTML::InputMode::URL;
+        case Email:
+            return Web::HTML::InputMode::Email;
+        case Number:
+            return Web::HTML::InputMode::Decimal;
+        case Search:
+            return Web::HTML::InputMode::Search;
+        default:
+            break;
+        }
+    }
+    return Web::HTML::InputMode::Text;
+}
+
 void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
 {
     auto page = this->page(page_id);
@@ -3425,6 +3497,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     Optional<Web::DevicePixelRect> caret_rect;
     bool is_enabled = false;
     bool is_sensitive = false;
+    auto input_mode = Web::HTML::InputMode::Text;
     i32 cursor_position = 0;
     i32 anchor_position = 0;
     Utf16String text_before_cursor;
@@ -3438,10 +3511,17 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
         if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
             auto const& html_element = text_control->text_control_to_html_element();
             auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element);
+            // NB: Of the input elements, only those that hold text to edit take text input. That includes the email
+            //     and number fields, which have no selection API: They take text input with no surrounding text.
+            if (input_element)
+                is_enabled = input_element->has_selectable_text() && input_element->is_mutable();
+            else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element))
+                is_enabled = text_area_element->is_mutable();
+            input_mode = input_mode_of(html_element);
+
             if (input_element && input_element->type_state() == Web::HTML::HTMLInputElement::TypeAttributeState::Password) {
                 // NB: Password fields report no surrounding text and are marked as sensitive. Composition still
                 //     works without surrounding text.
-                is_enabled = input_element->is_mutable();
                 is_sensitive = true;
             } else if (text_control->selection_applies()) {
                 auto value = text_control->relevant_value();
@@ -3453,11 +3533,6 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
                 auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
                 auto text_after_length = min(value_length - cursor, maximum_input_method_surrounding_text_length);
 
-                if (input_element)
-                    is_enabled = input_element->is_mutable();
-                else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element))
-                    is_enabled = text_area_element->is_mutable();
-
                 cursor_position = AK::clamp_to<i32>(cursor);
                 anchor_position = AK::clamp_to<i32>(anchor);
                 text_before_cursor = Utf16String::from_utf16(value.substring_view(text_before_start, cursor - text_before_start));
@@ -3467,6 +3542,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             // The focused area is contenteditable, or a document with designMode enabled. Qt answers Qt::ImEnabled from
             // this. While it's false, no composition begins: A dead key would be dropped before the engine ever saw it.
             is_enabled = true;
+            input_mode = input_mode_of(*focused_area);
 
             // Approximate the surrounding text as the contents of the Text node containing the selection focus. This
             // reports exactly the text a replacement request can reach. With the caret between elements, an empty
@@ -3491,7 +3567,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
         }
     }
 
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
+    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), input_mode);
 }
 
 void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites)
@@ -3685,12 +3761,6 @@ void ConnectionFromClient::set_focused_navigable(Web::PageId page_id, Web::HTML:
         page->page().focused_navigable_changed_in_another_page(navigable_id);
 }
 
-void ConnectionFromClient::set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->set_is_scripting_enabled(is_scripting_enabled);
-}
-
 void ConnectionFromClient::set_top_level_traversable_is_closable_by_script(Web::PageId page_id, bool closable)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -3761,11 +3831,11 @@ void ConnectionFromClient::handle_file_return(Web::PageId, i32 error, Optional<I
     file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<Core::Handle> { file->take_handle() });
 }
 
-void ConnectionFromClient::request_extension_resource(Web::PageId page_id, URL::URL const& url, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
+void ConnectionFromClient::request_extension_resource(Web::PageId page_id, URL::URL const& url, StringView method, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& document_url, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
 {
     i32 const id = last_id++;
     m_requested_extension_resources.set(id, { page_id, move(on_complete) });
-    async_did_request_extension_resource(page_id, url, client_document_id, url_that_redirected, web_request_type, id);
+    async_did_request_extension_resource(page_id, url, method, client_document_id, document_url, url_that_redirected, web_request_type, id);
 }
 
 // The reads that a page started end with it, so that what their callbacks hold does not outlive the page.
@@ -3804,6 +3874,13 @@ void ConnectionFromClient::deliver_extension_event(Web::PageId page_id, Web::HTM
 {
     if (!Web::WebExtensions::deliver_event(document_id, content_script_extension_uuid, token, move(event_name), move(arguments_json)) && token != 0)
         async_did_reply_to_extension_event(page_id, document_id, move(content_script_extension_uuid), token, false, false, {}, {});
+}
+
+void ConnectionFromClient::deliver_extension_web_request_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, u64 token, String event_name, String arguments_json, bool is_request_of_this_process)
+{
+    auto request_of_this_process = is_request_of_this_process ? Web::WebExtensions::RequestOfThisProcess::Yes : Web::WebExtensions::RequestOfThisProcess::No;
+    if (!Web::WebExtensions::deliver_event(document_id, {}, token, move(event_name), move(arguments_json), request_of_this_process) && token != 0)
+        async_did_reply_to_extension_event(page_id, document_id, {}, token, false, false, {}, {});
 }
 
 // NB: The answer goes out once the process handles the message, which it cannot while a script runs for ever.

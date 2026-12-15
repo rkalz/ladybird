@@ -162,6 +162,9 @@ pub struct WrappablePrefix {
 }
 
 impl WrappablePrefix {
+    pub(super) const CLASS_ID_OFFSET: usize = offset_of!(WrappablePrefix, class_id);
+    pub(super) const FLAGS_OFFSET: usize = offset_of!(WrappablePrefix, preservation_flags);
+
     /// The offset of Bindings::Wrappable::m_main_world_wrapper in a wrappable.
     pub(super) const MAIN_WORLD_WRAPPER_OFFSET: usize = offset_of!(WrappablePrefix, main_world_wrapper);
 
@@ -860,9 +863,9 @@ const _: () = assert!(
         && offset_of!(DocumentFragmentPrefix, tree_versions) == 96
         && offset_of!(DocumentFragmentPrefix, core) == 112
 );
-const _: () = assert!(size_of::<ShadowRootPrefix>() == 168 && offset_of!(ShadowRootPrefix, core) == 120);
+const _: () = assert!(size_of::<ShadowRootPrefix>() == 176 && offset_of!(ShadowRootPrefix, core) == 120);
 const _: () = assert!(
-    size_of::<DocumentPrefix>() == 328
+    size_of::<DocumentPrefix>() == 368
         && offset_of!(DocumentPrefix, tree_versions) == 96
         && offset_of!(DocumentPrefix, core) == 112
 );

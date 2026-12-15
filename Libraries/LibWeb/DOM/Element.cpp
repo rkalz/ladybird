@@ -47,7 +47,6 @@
 #include <LibWeb/CSS/StyleInvalidation.h>
 #include <LibWeb/CSS/StylePropertyMap.h>
 #include <LibWeb/CSS/StylePropertyMapReadOnly.h>
-#include <LibWeb/CSS/StyleSheetInvalidation.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
@@ -1001,6 +1000,10 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
             RustFFI::rust_editing_did_change_checking_state(this);
     }
 
+    // NB: Whether the focused area is mutable is part of the input method state, which asks the UI for a keyboard.
+    if (value_changed == AttributeValueChanged::Yes && local_name == HTML::AttributeNames::readonly && document().focused_area().ptr() == this)
+        document().page().client().page_did_change_input_method_context();
+
     if (value_changed == AttributeValueChanged::Yes) {
         // An SVG element's parsed attributes are layout input, published under its style node. Published here,
         // after the change steps, rather than from SVGElement's: each SVG element runs its base class's steps before it
@@ -1321,7 +1324,7 @@ void Element::record_engine_container_query_effects(Layout::BegunRead const& rea
                 root->set_is_style_query_container();
             break;
         case CSS::StyleEngineFFI::FfiContainerEffectKind::ScrollStateContainerUsage:
-            (void)document.scroll_state_query_containers().snapshot_for_query(*container);
+            RustFFI::rust_css_scroll_state_container_queried(container.ptr());
             break;
         case CSS::StyleEngineFFI::FfiContainerEffectKind::NeedsEvaluationAfterLayout:
             if (!document.layout_is_up_to_date())
@@ -2416,8 +2419,8 @@ void Element::set_style_node_id(CSS::StyleNodeID style_node_id)
     // What the element and its pseudo-elements have scrolled to is held against its identity for the rows a build
     // stamps for them, so it arrives with the identity, as the element connects or its identity changes.
     if (style_node_id != 0) {
-        if (!scroll_offset({}).is_zero())
-            Layout::publish_element_scroll_offset(*this);
+        if (rare_data())
+            RustFFI::rust_dom_element_publish_scroll_offset(this);
         for_each_synthetic_pseudo_element([](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
             if (!pseudo_element.scroll_offset().is_zero())
                 pseudo_element.publish_scroll_offset();
@@ -2844,9 +2847,7 @@ bool Element::rust_scroll_step(Node* node, RustFFI::ScrollStep step, RustFFI::Sc
             WebIDL::resolve_promise(*promise, *scroll_promise);
         return true;
     }
-    case RustFFI::ScrollStep::IsUnscrolledAndDoesNotSnap: {
-        if (!element.scroll_offset({}).is_zero())
-            return false;
+    case RustFFI::ScrollStep::DoesNotSnap: {
         document.update_style();
         auto const* misc_interaction_values = element.style_group<CSS::ComputedValues::MiscInteractionValues>();
         return !misc_interaction_values || misc_interaction_values->scroll_snap_strictness_value() == CSS::ScrollSnapStrictness::None;
@@ -4296,35 +4297,20 @@ CSSPixelPoint Element::scroll_offset(Optional<CSS::PseudoElement> pseudo_element
             return pseudo_element->scroll_offset();
         return {};
     }
-    auto const* rare_data = element_rare_data();
-    return rare_data ? rare_data->scroll_offset : CSSPixelPoint {};
+    CSSPixelPoint offset;
+    RustFFI::rust_dom_element_scroll_offset(this, &offset);
+    return offset;
 }
 
-u8 Element::last_relative_scroll_direction() const
+bool Element::store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> pseudo_element_type, CSSPixelPoint offset)
 {
-    auto const* rare_data = element_rare_data();
-    return rare_data ? rare_data->last_relative_scroll_direction : 0;
-}
-
-void Element::set_last_relative_scroll_direction(u8 direction)
-{
-    if (direction == last_relative_scroll_direction())
-        return;
-    ensure_element_rare_data().last_relative_scroll_direction = direction;
-}
-
-void Element::store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> pseudo_element_type, CSSPixelPoint offset)
-{
-    if (pseudo_element_type.has_value()) {
-        if (auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
-            pseudo_element->set_scroll_offset(offset);
-        return;
-    }
-    if (!offset.is_zero())
-        ensure_element_rare_data().scroll_offset = offset;
-    else if (auto* rare_data = element_rare_data())
-        rare_data->scroll_offset = {};
-    Layout::publish_element_scroll_offset(*this);
+    if (!pseudo_element_type.has_value())
+        return RustFFI::rust_dom_element_store_scroll_offset(this, offset);
+    if (scroll_offset(pseudo_element_type) == offset)
+        return false;
+    if (auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
+        pseudo_element->set_scroll_offset(offset);
+    return true;
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#translation-mode
@@ -4544,15 +4530,6 @@ Optional<Utf16FlyString> Element::is_value() const
 {
     auto is = RustFFI::rust_html_is_value(this);
     return is ? Optional<Utf16FlyString> { Utf16FlyString::from_raw(is) } : OptionalNone {};
-}
-
-CSS::StyleScope& Element::document_or_shadow_root_style_scope()
-{
-    auto& root_node = root();
-    if (is<DOM::ShadowRoot>(root_node))
-        return static_cast<DOM::ShadowRoot&>(root_node).style_scope();
-
-    return document().style_scope();
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#advisory-information

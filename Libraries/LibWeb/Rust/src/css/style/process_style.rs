@@ -18,6 +18,8 @@ use crate::css::declaration_block::SharedDeclarationBlock;
 pub(crate) struct ProcessStyle {
     /// The atoms every engine and document host of the process interns names in.
     pub(super) atoms: Arc<ProcessAtoms>,
+    /// Keep the type attribute name interned while selectors and style sharing compare its ID.
+    pub(super) type_attribute_name: std::sync::OnceLock<super::atoms::AtomLease>,
     /// The serial the next selector arena of the process takes.
     selector_arena_serials: std::sync::atomic::AtomicU64,
     /// The sheets the process parsed, which a page of the same site finds as it parses them again.
@@ -32,6 +34,9 @@ pub(crate) struct ProcessStyle {
     pub(super) fact_lists: Mutex<pipeline::projection::FactListsTable>,
     /// The initial groups the documents of the process share, one entry for what each computed from.
     initial_groups: Mutex<Vec<std::sync::Weak<SharedInitialGroups>>>,
+    /// What a document that defines no counter style of its own registers: the predefined counter styles, which are the
+    /// same for every document.
+    user_agent_counter_styles: Mutex<Option<Arc<crate::css::counter_representation::RegisteredCounterStyles>>>,
     /// The groups of default values every computation starting from nothing starts from.
     pub(super) default_groups: crate::css::computed_values::DefaultGroups,
     /// Whether what is read of an element's values is checked against what its groups build from
@@ -139,12 +144,14 @@ impl ProcessStyle {
     pub(super) fn with_atoms(atoms: Arc<ProcessAtoms>) -> Self {
         Self {
             atoms,
+            type_attribute_name: Default::default(),
             selector_arena_serials: std::sync::atomic::AtomicU64::new(1),
             parsed_sheets: Default::default(),
             user_agent_rules: Default::default(),
             rule_indexes: Default::default(),
             fact_lists: Default::default(),
             initial_groups: Default::default(),
+            user_agent_counter_styles: Default::default(),
             default_groups: Default::default(),
             verifies_reads: cfg!(debug_assertions) || std::env::var_os("LIBWEB_VERIFY_STYLE_CHUNKS").is_some(),
         }
@@ -152,6 +159,12 @@ impl ProcessStyle {
 }
 
 impl ProcessStyle {
+    pub(super) fn user_agent_counter_styles(
+        &self,
+    ) -> &Mutex<Option<Arc<crate::css::counter_representation::RegisteredCounterStyles>>> {
+        &self.user_agent_counter_styles
+    }
+
     /// The initial groups another document of the process computed from `inputs`, if one is alive.
     pub(super) fn initial_groups_of(&self, inputs: &InitialGroupsInputs) -> Option<Arc<SharedInitialGroups>> {
         self.initial_groups

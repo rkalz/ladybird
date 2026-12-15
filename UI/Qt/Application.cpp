@@ -106,6 +106,7 @@
 
 #if defined(AK_OS_WINDOWS)
 #    include <UI/Qt/DefaultBrowserWindows.h>
+#    include <UI/Qt/SpellCheckerWindows.h>
 #endif
 
 #if !defined(AK_OS_WINDOWS)
@@ -524,7 +525,7 @@ static void refresh_default_browser_when_activated(Qt::ApplicationState state)
 }
 #endif
 
-ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments)
+ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments, [[maybe_unused]] Optional<ByteString> ladybird_binary_path)
 {
     auto application = adopt_own(*new Application);
     application->m_command_line = MUST(String::join(' ', arguments.strings));
@@ -536,7 +537,7 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
     }
 
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    WebView::platform_init();
+    WebView::platform_init(move(ladybird_binary_path));
     application->m_arguments_for_qt = arguments;
     application->will_create_event_loop(application->m_arguments_for_qt);
     application->m_event_loop = &Core::EventLoop::initialize_for_current_thread();
@@ -555,6 +556,9 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
     auto transports = TRY(IPC::TransportHandle::create_pair());
     application->m_connection_from_ui = Hub::ConnectionFromUI::construct(TRY(transports.first.create_transport()));
     application->m_hub_connection = adopt_ref(*new HubConnection(TRY(transports.second.create_transport())));
+#    if defined(AK_OS_WINDOWS)
+    hub().set_spell_checker(create_platform_spell_checker());
+#    endif
 
     // The Hub reads the platform's preferences from us when it needs them, but open pages only learn of a change once
     // the Hub sends the preference again.

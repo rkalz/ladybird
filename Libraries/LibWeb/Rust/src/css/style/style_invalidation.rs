@@ -55,7 +55,7 @@ pub(crate) struct PseudoElementRecordMove<'a> {
 
 /// The facts the engine holds of an element and its place in the tree that what moving it, or one
 /// of its pseudo-elements, between records damages depends on.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ElementDamageFacts {
     is_pseudo_element: bool,
     is_svg_graphics_element: bool,
@@ -1104,19 +1104,18 @@ impl RetainedState {
         element_record_damage_of_views(facts, RecordMove { old, new })
     }
 
-    /// What moving `node` from the installed record `old_style_record` to `new`, which the record it comes to install
-    /// holds the values of, damages.
+    /// What moving an element with `facts` from its installed record to `new` damages.
     pub(super) fn element_record_damage_to(
         &self,
-        node: StyleNodeID,
-        old_style_record: u64,
+        facts: ElementDamageFacts,
+        old_style_record: super::computed::FinalStyleRecordID,
         new: &std::sync::Arc<super::pipeline::Record>,
     ) -> u32 {
-        let Some(old) = self.computed_group_sets.style_record_view(old_style_record) else {
+        let Some(old) = self.computed_group_sets.style_record_view(old_style_record.raw()) else {
             return unreadable_record_damage();
         };
         let new = new.view();
-        element_record_damage_of_views(self.element_damage_facts(node, false), RecordMove { old, new })
+        element_record_damage_of_views(facts, RecordMove { old, new })
     }
 
     /// What moving `node`'s pseudo-element of `pseudo_kind` from one installed record to another
@@ -1321,57 +1320,36 @@ fn record_move_damage(
         let new_overlay = new_record.animated_overlay;
         // OPTIMIZATION: An animated value only changes the longhand its overlay entry names, so the shared groups
         //               still compute the same in both records apart from the longhands either overlay holds.
-        let mut animated = [0u64; crate::css::property_metadata::LONGHAND_WORD_COUNT];
-        for entry in old_overlay
-            .into_iter()
-            .chain(new_overlay)
-            .flat_map(|overlay| overlay.entries())
-        {
-            if let Some(index) = entry.property.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-                && usize::from(index) < NUMBER_OF_LONGHAND_PROPERTIES
-            {
-                animated[usize::from(index) / 64] |= 1 << (index % 64);
-            }
-        }
-        let is_animated = |property: u16| {
-            property
-                .checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-                .is_some_and(|index| animated[usize::from(index) / 64] & (1 << (index % 64)) != 0)
-        };
-        let mut effective_changed = [false; NUMBER_OF_LONGHAND_PROPERTIES];
-        let mut to_compare = shared.map_or(
-            [u64::MAX; crate::css::property_metadata::LONGHAND_WORD_COUNT],
-            super::computed::SharedLonghands::longhands_to_compare,
+        let mut animated = crate::css::computed_values::longhand_mask(
+            old_overlay
+                .into_iter()
+                .chain(new_overlay)
+                .flat_map(|overlay| overlay.entries())
+                .map(|entry| entry.property),
         );
-        for (word, animated_word) in to_compare.iter_mut().zip(animated) {
-            *word |= animated_word;
-        }
+        let to_compare = shared.map_or(
+            [u64::MAX; crate::css::property_metadata::LONGHAND_WORD_COUNT],
+            |shared| shared.longhands_to_compare(animated),
+        );
         for index in longhand_indices(to_compare) {
-            let changed = &mut effective_changed[index];
             let property = FIRST_LONGHAND_PROPERTY_ID + index as u16;
-            let old_physical = if property_metadata::longhand_is_logical_alias(property) {
-                crate::css::style_compute::map_logical_alias_to_physical(property, old_writing_mode, old_direction)
+            let (old_physical, new_physical) = if property_metadata::longhand_is_logical_alias(property) {
+                use crate::css::style_compute::map_logical_alias_to_physical;
+                (
+                    map_logical_alias_to_physical(property, old_writing_mode, old_direction),
+                    map_logical_alias_to_physical(property, new_writing_mode, new_direction),
+                )
             } else {
-                property
+                (property, property)
             };
-            let new_physical = if property_metadata::longhand_is_logical_alias(property) {
-                crate::css::style_compute::map_logical_alias_to_physical(property, new_writing_mode, new_direction)
-            } else {
-                property
-            };
-            if shared.is_some_and(|shared| shared.holds(new_physical))
-                && !is_animated(property)
-                && !is_animated(old_physical)
-                && !is_animated(new_physical)
-            {
-                continue;
-            }
             let old_value = effective_value(&old_record, old_table, old_physical);
             let new_value = effective_value(&new_record, new_table, new_physical);
             if same_value(old_value, new_value) {
                 continue;
             }
-            *changed = true;
+            // Only the animated longhands whose effective values stayed the same
+            // still need their underlying values compared below.
+            animated[index / 64] &= !(1 << (index % 64));
             result.any_computed_value_changed = true;
             if property_metadata::property_is_inherited(property) {
                 match property_metadata::property_style_group_index(new_physical) {
@@ -1399,9 +1377,6 @@ fn record_move_damage(
         result.merge(baked_filter_color_damage(old_values, new_values));
         if old_overlay.is_some() || new_overlay.is_some() {
             for index in longhand_indices(animated) {
-                if effective_changed[index] {
-                    continue;
-                }
                 let property = FIRST_LONGHAND_PROPERTY_ID + index as u16;
                 let old_physical =
                     crate::css::style_compute::map_logical_alias_to_physical(property, old_writing_mode, old_direction);

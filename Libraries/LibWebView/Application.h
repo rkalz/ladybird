@@ -132,6 +132,7 @@ public:
     // extension that is not loaded. Its pages in frames of other pages stay, as do its content scripts in their
     // documents, but none of them can use its API any more. Its UUID and the storage it keeps stay.
     ErrorOr<void, String> unload_extension(StringView id);
+    ErrorOr<NonnullRefPtr<Extension>, String> forget_extension_and_load_again_for_testing(StringView id);
     // Unloads the extension with the ID and loads it again from where it loaded, as runtime.reload() asks.
     ErrorOr<void, String> reload_extension(StringView id);
     // The directory of the extension with the name that tests load, if this browser runs tests.
@@ -455,7 +456,6 @@ public:
     virtual void read_clipboard_text(ClipboardType, Function<void(Utf16String)>) const;
     virtual void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)>) const;
     virtual void insert_clipboard_item(Web::Clipboard::SystemClipboardItem item) { m_clipboard = move(item); }
-    void insert_clipboard_entry(Web::Clipboard::SystemClipboardRepresentation);
 
     struct BrowsingDataSizes {
         u64 cache_size_since_requested_time { 0 };
@@ -574,6 +574,7 @@ protected:
     Main::Arguments& arguments() { return m_arguments; }
 
     bool has_spare_web_content_process() const { return m_spare_web_content_process; }
+    bool keeps_spare_web_content_process() const;
 
 private:
     ErrorOr<void> create_profile(Optional<StringView> profile_name, Optional<StringView> profile_path, bool temporary_profile);
@@ -628,6 +629,7 @@ private:
     void initialize_extensions(ProfileOwnership);
     void did_load_extension(NonnullRefPtr<Extension> const&);
     void load_installed_extension(StringView id, String const& error_title);
+    void clear_site_data_of_forgotten_extensions();
 
     void update_ui_process_loader_config();
 
@@ -775,6 +777,8 @@ private:
     bool m_content_blocker_list_update_had_success { false };
 
     OwnPtr<ExtensionRegistry> m_extension_registry;
+    // Uninstall URLs of extensions that stopped for a removal that is not done yet, by extension ID.
+    HashMap<String, String> m_uninstall_urls_of_removed_extensions;
     // Whether the extensions that load now do so as the browser starts.
     bool m_loads_extensions_at_start { false };
     bool m_network_prediction_enabled { true };

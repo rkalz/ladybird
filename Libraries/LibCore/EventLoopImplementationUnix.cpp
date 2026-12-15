@@ -17,6 +17,7 @@
 #include <AK/WeakPtr.h>
 #include <AK/kmalloc.h>
 #include <LibCore/Event.h>
+#include <LibCore/EventLoopClock.h>
 #include <LibCore/EventLoopImplementationUnix.h>
 #include <LibCore/EventReceiver.h>
 #include <LibCore/Notifier.h>
@@ -100,23 +101,8 @@ public:
         if (!strong_owner)
             return;
 
-        if (should_reload) {
-            MonotonicTime next_fire_time = m_fire_time + interval;
-            if (next_fire_time <= current_time) {
-                next_fire_time = current_time + interval;
-            }
-            m_fire_time = next_fire_time;
-            if (next_fire_time != current_time) {
-                timeout_set.schedule_absolute(this);
-            } else {
-                // NOTE: Unfortunately we need to treat timeouts with the zero interval in a
-                //       special way. TimeoutSet::schedule_absolute for them will result in an
-                //       infinite loop. TimeoutSet::schedule_relative, on the other hand, will do a
-                //       correct thing of scheduling them for the next iteration of the loop.
-                m_duration = {};
-                timeout_set.schedule_relative(this);
-            }
-        }
+        if (should_reload)
+            schedule_next_repetition(timeout_set, interval, current_time);
 
         ThreadEventQueue::current().post_timer_event(strong_owner, generation);
     }
@@ -189,6 +175,7 @@ struct ThreadData {
 
     // Each thread has its own timers, notifiers and a wake pipe.
     TimeoutSet timeouts;
+    u64 timeouts_clock_controller_id { 0 };
 
     HashMap<Notifier*, size_t> notifier_to_index;
     Vector<Notifier*, 32> notifiers;
@@ -200,6 +187,17 @@ struct ThreadData {
 
     AK::ThreadID thread_id;
 };
+
+// Timers armed on one clock can't expire on another, so a test must not take control of the clock, or give it back,
+// while the thread has timers.
+static void verify_clock_of_timeouts(ThreadData& thread_data)
+{
+    auto controller_id = EventLoopClock::controller_id();
+    if (thread_data.timeouts_clock_controller_id == controller_id)
+        return;
+    VERIFY(thread_data.timeouts.is_empty());
+    thread_data.timeouts_clock_controller_id = controller_id;
+}
 
 static void destroy_thread_data(void* value)
 {
@@ -277,19 +275,24 @@ void EventLoopManagerUnix::wait_for_events(EventLoopImplementation::PumpMode mod
 {
     auto& thread_data = ThreadData::the();
     MutexLocker locker(thread_data.mutex);
+    verify_clock_of_timeouts(thread_data);
 
     bool has_pending_events = ThreadEventQueue::current().has_pending_events();
 
-    auto time_at_iteration_start = MonotonicTime::now();
+    auto time_at_iteration_start = EventLoopClock::now();
     thread_data.timeouts.absolutize_relative_timeouts(time_at_iteration_start);
 
     // Figure out how long to wait at maximum.
     // This mainly depends on the PumpMode and whether we have pending events, but also the next expiring timer.
     auto timeout = AK::Duration::zero();
     bool should_wait_forever = false;
+    Optional<MonotonicTime> controlled_clock_wake_time;
     if (mode == EventLoopImplementation::PumpMode::WaitForEvents && !has_pending_events) {
         auto next_timer_expiration = thread_data.timeouts.next_timer_expiration();
-        if (next_timer_expiration.has_value()) {
+        if (next_timer_expiration.has_value() && EventLoopClock::is_controlled()) {
+            // A controlled clock is moved to the timer's deadline if the loop has nothing else to do.
+            controlled_clock_wake_time = next_timer_expiration;
+        } else if (next_timer_expiration.has_value()) {
             timeout = next_timer_expiration.value() - time_at_iteration_start;
             if (timeout.is_negative())
                 timeout = AK::Duration::zero();
@@ -301,7 +304,6 @@ void EventLoopManagerUnix::wait_for_events(EventLoopImplementation::PumpMode mod
 try_select_again:
     // select() and wait for file system events, calls to wake(), POSIX signals, or timer expirations.
     auto error_or_marked_fd_count = wait_for_file_descriptors(thread_data.poll_fds, should_wait_forever ? Optional<AK::Duration> {} : timeout);
-    auto time_after_poll = MonotonicTime::now();
     // Because POSIX, we might spuriously return from select() with EINTR; just select again.
     if (error_or_marked_fd_count.is_error()) {
         if (error_or_marked_fd_count.error().code() == EINTR)
@@ -309,6 +311,9 @@ try_select_again:
         dbgln("EventLoopImplementationUnix::wait_for_events: {}", error_or_marked_fd_count.error());
         VERIFY_NOT_REACHED();
     }
+    if (controlled_clock_wake_time.has_value() && error_or_marked_fd_count.value() == 0)
+        EventLoopClock::sleep_until(*controlled_clock_wake_time);
+    auto time_after_poll = EventLoopClock::now();
 
     // We woke up due to a call to wake() or a POSIX signal.
     // Handle signals and see whether we need to handle events as well.
@@ -582,6 +587,7 @@ intptr_t EventLoopManagerUnix::register_timer(EventReceiver& object, AK::Duratio
     VERIFY(!interval.is_negative());
     auto& thread_data = ThreadData::the();
     MutexLocker locker(thread_data.mutex);
+    verify_clock_of_timeouts(thread_data);
     auto timer = new EventLoopTimer;
     timer->owner_thread = thread_data.thread_id;
     timer->owner = object;
@@ -590,7 +596,7 @@ intptr_t EventLoopManagerUnix::register_timer(EventReceiver& object, AK::Duratio
     // NB: The timer is armed and expired on the precise clock. CLOCK_MONOTONIC_COARSE lags it by up to a scheduler
     //     tick on Linux, so a timer armed against the coarse clock could fire that much before its deadline on the
     //     clock everything else measures with, performance.now() included.
-    timer->reload(MonotonicTime::now());
+    timer->reload(EventLoopClock::now());
     timer->should_reload = should_reload;
     thread_data.timeouts.schedule_absolute(timer);
     return bit_cast<intptr_t>(timer);

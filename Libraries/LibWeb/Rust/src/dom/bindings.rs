@@ -16,7 +16,6 @@ use core::ptr::NonNull;
 use ak::Utf16FlyString;
 
 use super::adopt::adopt;
-use super::attr::AttrCore;
 use super::attr::GetOrRemove;
 use super::attr::NAMED_NODE_MAP_CORE_OFFSET;
 use super::attr::NamedNodeMapCore;
@@ -77,10 +76,8 @@ use super::node::NodeCell;
 use super::node::decompress;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
-use super::node_core::DocumentCore;
 use super::node_core::DocumentLoadingFlag;
 use super::node_core::DocumentReadyState;
-use super::node_core::NodeCore;
 use super::node_core::NodeType;
 use super::node_interface::node_value as node_interface_node_value;
 use super::node_interface::set_node_value as node_interface_set_node_value;
@@ -102,11 +99,8 @@ use super::node_objects::create_text;
 use super::node_ref::NodeRef;
 pub use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert as pre_insert_nodes;
-use super::prefix::AttrPrefix;
 use super::prefix::CUSTOM_ELEMENT_STATE_CUSTOM;
-use super::prefix::DocumentPrefix;
 use super::prefix::ElementPrefix;
-use super::prefix::NodePrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::WrappablePrefix;
 use super::prefix::prefix_of;
@@ -127,10 +121,8 @@ use super::queries::locate_a_namespace;
 use super::queries::lookup_prefix as queries_lookup_prefix;
 use super::queries::shadow_including_root;
 pub use super::range::BoundaryPointBesideNode;
-use super::range::RANGE_CORE_OFFSET;
 pub use super::range::RangeCell;
 pub use super::range::RangeComparison;
-use super::range::RangeCore;
 pub use super::range::RangeException;
 pub use super::range::RangeInterface;
 pub use super::range::RelativeBoundaryPointPosition;
@@ -260,31 +252,6 @@ use crate::stage::MainThread;
 pub use crate::stage::OnMainThread;
 use crate::svg::reflected_objects;
 pub use crate::svg::reflected_objects::SynchronizeSteps as SvgSynchronizeSteps;
-
-// The offsets that the engine follows from a node to the node a direct getter returns, and on to that node's wrapper
-// in the main world, which it returns without calling the getter. See JS::DirectGetterConfiguration.
-
-/// The offset of Bindings::Wrappable::m_main_world_wrapper, a GC::Weak, in a node.
-pub const MAIN_WORLD_WRAPPER_OFFSET: usize = WrappablePrefix::MAIN_WORLD_WRAPPER_OFFSET;
-/// The offset of the GC::Member that names the parent of a node.
-pub const NODE_PARENT_NODE_OFFSET: usize = core::mem::offset_of!(NodePrefix, core) + NodeCore::PARENT_OFFSET;
-/// The offset of the GC::Member that names the first child of a node.
-pub const NODE_FIRST_CHILD_OFFSET: usize = core::mem::offset_of!(NodePrefix, core) + NodeCore::FIRST_CHILD_OFFSET;
-/// The offset of the GC::Member that names the last child of a node.
-pub const NODE_LAST_CHILD_OFFSET: usize = core::mem::offset_of!(NodePrefix, core) + NodeCore::LAST_CHILD_OFFSET;
-/// The offset of the GC::Member that names the previous sibling of a node.
-pub const NODE_PREVIOUS_SIBLING_OFFSET: usize =
-    core::mem::offset_of!(NodePrefix, core) + NodeCore::PREVIOUS_SIBLING_OFFSET;
-/// The offset of the GC::Member that names the next sibling of a node.
-pub const NODE_NEXT_SIBLING_OFFSET: usize = core::mem::offset_of!(NodePrefix, core) + NodeCore::NEXT_SIBLING_OFFSET;
-/// The offset of the GC::Member that names the script element that a document's currentScript returns.
-pub const DOCUMENT_CURRENT_SCRIPT_OFFSET: usize =
-    core::mem::offset_of!(DocumentPrefix, core) + DocumentCore::CURRENT_SCRIPT_OFFSET;
-/// The offset of the GC::Member that names the element of an Attr node.
-pub const ATTR_OWNER_ELEMENT_OFFSET: usize = core::mem::offset_of!(AttrPrefix, core) + AttrCore::OWNER_ELEMENT_OFFSET;
-
-/// The offset of the GC::Member that names the target of an event.
-pub const EVENT_TARGET_OFFSET: usize = crate::dom::event::EVENT_TARGET_MEMBER_OFFSET;
 
 /// The booleans of an event that its cancelBubble, bubbles, cancelable, returnValue, defaultPrevented and composed
 /// attributes return.
@@ -551,11 +518,6 @@ pub fn event_current_target(cx: impl OnMainThread, this: &EventCell) -> Option<N
     let current_target = unsafe { event.core().current_target() }?;
     NonNull::new(current_target.as_ptr().cast_mut())
 }
-
-/// The offset of the GC::Member that names the start node of a range.
-pub const ABSTRACT_RANGE_START_CONTAINER_OFFSET: usize = RANGE_CORE_OFFSET + RangeCore::START_CONTAINER_OFFSET;
-/// The offset of the GC::Member that names the end node of a range.
-pub const ABSTRACT_RANGE_END_CONTAINER_OFFSET: usize = RANGE_CORE_OFFSET + RangeCore::END_CONTAINER_OFFSET;
 
 /// The class of the C++ object that a wrapper wraps, which is NodeClassId::NotANode for one that is no node.
 ///
@@ -917,7 +879,7 @@ pub fn is_shadow_including_inclusive_ancestor_of(cx: impl OnMainThread, this: &N
 }
 
 /// The behavior of the direct getter of a tree link of the node, which the engine calls only when it does not follow
-/// the link itself, see NODE_PARENT_NODE_OFFSET and the others.
+/// the link itself, see direct_getters::NODE_PARENT_NODE and the other tree links.
 ///
 /// # Safety
 ///
@@ -2138,6 +2100,36 @@ impl DocumentParser {
         self.parser().run(stop_at_insertion_point);
     }
 
+    pub fn is_aborted(self) -> bool {
+        self.parser().is_aborted()
+    }
+
+    pub fn set_allow_declarative_shadow_roots(self, allow: bool) {
+        self.parser().set_allow_declarative_shadow_roots(allow);
+    }
+
+    pub fn switch_the_tokenizer_to_the_plaintext_state(self) {
+        self.parser().switch_the_tokenizer_to_the_plaintext_state();
+    }
+
+    /// Records the input the parser was created with as the source of its document, and runs the parser on it.
+    /// NB: Can run script.
+    pub fn run_and_record_source(self) {
+        self.parser().run_and_record_source();
+    }
+
+    /// The cell of the parser.
+    pub fn as_ptr(self) -> *mut c_void {
+        self.0.as_ptr().cast()
+    }
+
+    /// # Safety
+    ///
+    /// `parser` must be a cell that as_ptr() returned, which is live for as long as the result is used.
+    pub unsafe fn from_raw(parser: *mut c_void) -> Self {
+        Self(NonNull::new(parser.cast()).expect("as_ptr() returns a parser"))
+    }
+
     pub fn run_the_end_when_parsing_stops(self) {
         self.parser().run_the_end_when_parsing_stops();
     }
@@ -2175,6 +2167,12 @@ pub unsafe fn document_active_parser(cx: impl OnMainThread, this: &NodeCell) -> 
     parser::active_parser(node(cx, this)).map(DocumentParser)
 }
 
+/// A number that changes each time the document is associated with a parser.
+#[inline(always)]
+pub fn document_parser_generation(cx: impl OnMainThread, this: &NodeCell) -> u64 {
+    node(cx, this).document_core().parser_generation()
+}
+
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
 ///
 /// # Safety
@@ -2183,6 +2181,50 @@ pub unsafe fn document_active_parser(cx: impl OnMainThread, this: &NodeCell) -> 
 pub unsafe fn document_create_script_created_parser(cx: impl OnMainThread, this: &NodeCell) -> DocumentParser {
     let (mut main_thread, document) = main_thread_and_node(cx, this);
     DocumentParser(parser::create_script_created_parser(&mut main_thread, document))
+}
+
+/// Creates a parser of `this`, a document, whose input stream is open, and empty.
+#[cfg(not(test))]
+pub fn document_create_parser_with_open_input_stream(cx: impl OnMainThread, this: &NodeCell) -> DocumentParser {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    DocumentParser(parser::create_parser_with_open_input_stream(
+        &mut main_thread,
+        document,
+        parser::EncodingConfidence::Irrelevant,
+    ))
+}
+
+/// Creates a parser of `this`, a document, whose input is `input`, the bytes of a resource.
+#[cfg(not(test))]
+pub fn document_create_parser_with_uncertain_encoding(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    input: &[u8],
+    transport_layer_charset: Option<&str>,
+) -> DocumentParser {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    DocumentParser(parser::create_parser_with_uncertain_encoding(
+        &mut main_thread,
+        document,
+        input,
+        transport_layer_charset,
+    ))
+}
+
+/// Runs "the end" for `this`, a document that no HTML parser parses.
+/// https://html.spec.whatwg.org/multipage/parsing.html#the-end
+pub fn document_run_the_end_without_an_html_parser(_cx: impl OnMainThread, this: &NodeCell) {
+    the_end::run_the_end_without_an_html_parser(this);
+}
+
+#[inline(always)]
+pub fn document_has_loading_flag(cx: impl OnMainThread, this: &NodeCell, flag: DocumentLoadingFlag) -> bool {
+    node(cx, this).document_core().has_loading_flag(flag)
+}
+
+#[inline(always)]
+pub fn document_set_loading_flag(cx: impl OnMainThread, this: &NodeCell, flag: DocumentLoadingFlag, value: bool) {
+    node(cx, this).document_core().set_loading_flag(flag, value);
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#update-the-current-document-readiness

@@ -14,7 +14,6 @@ use super::edit;
 use crate::ir::Graph;
 use crate::ir::Op;
 use ak::Zone;
-use ak::ZoneBitSet;
 use ak::ZoneVec;
 
 /// Whether a node can be dropped when its value is unused.
@@ -22,65 +21,71 @@ fn is_removable(op: &Op) -> bool {
     if matches!(op, Op::Phi | Op::Int32Binary { .. }) {
         return true;
     }
-    let properties = op.properties();
-    !op.is_control()
-        && !op.can_eager_exit()
-        && !properties.can_lazy_exit
-        && !properties.allocates
-        && properties.writes.is_empty()
-        && !properties.runs_code
+    let info = op.info();
+    if info.is_control || info.exit_kind.is_some() {
+        return false;
+    }
+    let properties = info.properties();
+    !properties.can_lazy_exit && !properties.allocates && properties.writes.is_empty() && !properties.runs_code
 }
 
-pub fn run(graph: &mut Graph, work: &Zone) {
+/// Returns whether folding branches may have exposed more branches to fold.
+pub fn run(graph: &mut Graph, work: &Zone) -> bool {
     remove_dead_nodes(graph, work);
     // NB: Branches whose edges did the same are left jumping where they go,
     //     which leaves what only they used dead.
     if edit::fold_branches_to_one_target(graph, work) {
         remove_dead_nodes(graph, work);
+        return true;
     }
+    false
 }
 
 fn remove_dead_nodes(graph: &mut Graph, work: &Zone) {
     let count = graph.nodes.len();
-    let mut live = ZoneBitSet::new_in(count, work);
-    let mut live_frames = ZoneBitSet::new_in(graph.frame_states.len(), work);
+    let live = work.alloc_slice_fill(count, false);
+    let live_frames = work.alloc_slice_fill(graph.frame_states.len(), false);
     let mut pending = ZoneVec::with_capacity_in(count.min(256), work);
-    for block in &graph.blocks {
-        for node in block.nodes() {
-            let data = graph.node(node);
-            if (data.repr.is_none() || !is_removable(&data.op)) && !live.contains(node.index()) {
-                live.insert(node.index());
-                pending.push(node);
-            }
+    // Visit users before their inputs where possible. By the time we reach
+    // a live input we've already marked it and needn't look at its effects.
+    for root in graph.blocks.iter().flat_map(|block| block.nodes()).rev() {
+        if live[root.index()] {
+            continue;
         }
-    }
-    while let Some(node) = pending.pop() {
-        let data = graph.node(node);
-        for &input in &data.inputs {
-            if !live.contains(input.index()) {
-                live.insert(input.index());
-                pending.push(input);
-            }
+        let data = graph.node(root);
+        if data.repr.is_some() && is_removable(&data.op) {
+            continue;
         }
-        let mut frame = data.frame_state;
-        while let Some(id) = frame {
-            if live_frames.contains(id.index()) {
-                break;
-            }
-            live_frames.insert(id.index());
-            let state = graph.frame_state(id);
-            for &(_, value) in &state.values {
-                if !live.contains(value.index()) {
-                    live.insert(value.index());
-                    pending.push(value);
+        live[root.index()] = true;
+        let mut current = Some(data);
+        while let Some(data) = current {
+            for &input in &data.inputs {
+                if !live[input.index()] {
+                    live[input.index()] = true;
+                    pending.push(input);
                 }
             }
-            frame = state.parent;
+            let mut frame = data.frame_state;
+            while let Some(id) = frame {
+                if live_frames[id.index()] {
+                    break;
+                }
+                live_frames[id.index()] = true;
+                let state = graph.frame_state(id);
+                for &(_, value) in &state.values {
+                    if !live[value.index()] {
+                        live[value.index()] = true;
+                        pending.push(value);
+                    }
+                }
+                frame = state.parent;
+            }
+            current = pending.pop().map(|next| graph.node(next));
         }
     }
     for block in &mut graph.blocks {
-        block.body.retain(|node| live.contains(node.index()));
-        block.phis.retain(|node| live.contains(node.index()));
+        block.body.retain(|node| live[node.index()]);
+        block.phis.retain(|node| live[node.index()]);
     }
 }
 

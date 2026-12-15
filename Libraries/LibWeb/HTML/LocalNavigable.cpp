@@ -3209,7 +3209,7 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
 
         // 3. If (doc, "scroll") is already in doc’s pending scroll events, abort these steps.
         // 4. Append (doc, "scroll") to doc’s pending scroll events.
-        document->append_pending_scroll_event({ *document, EventNames::scroll });
+        DOM::RustFFI::rust_dom_append_pending_scroll_event(document.ptr(), document.ptr(), DOM::RustFFI::PendingScrollEventType::Scroll);
 
         document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
         document->inform_all_viewport_clients_about_the_current_viewport_rect();
@@ -3236,9 +3236,8 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
         auto pseudo_element = pseudo_element_from_async_scroll_node_stable_id(stable_node_id);
         if (stable_node_id.kind == Web::AsyncScrollNodeKind::PseudoElement && (!pseudo_element.has_value() || !element->get_synthetic_pseudo_element(*pseudo_element).has_value()))
             return false;
-        if (element->scroll_offset(pseudo_element) == scroll_offset)
+        if (!element->store_scroll_offset({}, pseudo_element, scroll_offset))
             return false;
-        element->store_scroll_offset({}, pseudo_element, scroll_offset);
 
         // https://drafts.csswg.org/cssom-view-1/#scrolling-events
         // Whenever an element gets scrolled (whether in response to user interaction or by an API), the user agent must
@@ -3252,7 +3251,7 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
 
         // 3. If (element, "scroll") is already in doc’s pending scroll events, abort these steps.
         // 4. Append (element, "scroll") to doc’s pending scroll events.
-        document->append_pending_scroll_event({ scroll_event_target_for_element(*element), EventNames::scroll });
+        DOM::RustFFI::rust_dom_append_pending_scroll_event(document.ptr(), &scroll_event_target_for_element(*element), DOM::RustFFI::PendingScrollEventType::Scroll);
         document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
         break;
     }
@@ -3547,7 +3546,7 @@ static void record_relative_scroll(DOM::Document& document, Web::AsyncScrollNode
     if (delta.is_zero())
         return;
     if (auto* scrolling_box = committed_scrolling_box_for_async_scroll_node(document, stable_node_id))
-        document.scroll_state_query_containers().did_scroll_relatively(*scrolling_box, delta);
+        DOM::RustFFI::rust_css_did_scroll_relatively(&document, scrolling_box->document_host(), &scrolling_box->held_read(), Painting::committed_row_slot(*scrolling_box), delta);
 }
 
 static void record_relative_scroll(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, Optional<CSSPixelPoint> old_offset, Optional<CSSPixelPoint> new_offset)
@@ -3556,20 +3555,22 @@ static void record_relative_scroll(DOM::Document& document, Web::AsyncScrollNode
         record_relative_scroll(document, stable_node_id, *new_offset - *old_offset);
 }
 
-static void record_snapped_areas_of_scroll_container(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, Compositing::SnapDestination& snap_destination)
-{
-    // https://drafts.csswg.org/css-scroll-snap-1/#re-snap
-    // If the scroll container was snapped before the content change and those same snap areas still exist (e.g. their
-    // associated elements were not deleted), the scroll container must be re-snapped to those same snap areas after the
-    // content change.
+static_assert(sizeof(Compositing::SnapAreaIdentity) == sizeof(Layout::RustFFI::FfiSnapAreaIdentity));
+static_assert(offsetof(Compositing::SnapAreaIdentity, pseudo_element_type) == offsetof(Layout::RustFFI::FfiSnapAreaIdentity, pseudo_element_type));
 
-    // NB: An axis the selection did not evaluate keeps the snap areas it is already snapped to.
-    Compositing::SnappedAreas snapped_areas = document.snapped_areas_of_scroll_container(stable_node_id);
-    if (snap_destination.evaluated_x)
-        snapped_areas.x = move(snap_destination.snapped_areas.x);
-    if (snap_destination.evaluated_y)
-        snapped_areas.y = move(snap_destination.snapped_areas.y);
-    document.set_snapped_areas_of_scroll_container(stable_node_id, move(snapped_areas));
+// NB: libweb_rust keeps the snap areas a scroll container is snapped to, see Rust/src/css/scroll_state.rs.
+static bool record_snapped_areas_of_scroll_container(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, Compositing::SnapDestination const& snap_destination, bool evaluated_x, bool evaluated_y)
+{
+    auto areas = [](Vector<Compositing::SnapAreaIdentity> const& areas) {
+        return ReadonlySpan<Layout::RustFFI::FfiSnapAreaIdentity> { reinterpret_cast<Layout::RustFFI::FfiSnapAreaIdentity const*>(areas.data()), areas.size() };
+    };
+    DOM::RustFFI::FfiAsyncScrollNodeStableId id { stable_node_id.node_id.value(), to_underlying(stable_node_id.kind), stable_node_id.pseudo_element_type };
+    return DOM::RustFFI::rust_css_record_snapped_areas(&document, &id, areas(snap_destination.snapped_areas.x), areas(snap_destination.snapped_areas.y), evaluated_x, evaluated_y);
+}
+
+static void record_snapped_areas_of_scroll_container(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, Compositing::SnapDestination const& snap_destination)
+{
+    (void)record_snapped_areas_of_scroll_container(document, stable_node_id, snap_destination, snap_destination.evaluated_x, snap_destination.evaluated_y);
 }
 
 static GC::Ptr<DOM::EventTarget> scroll_event_target_for_async_scroll_node(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id)
@@ -3820,9 +3821,8 @@ void LocalNavigable::re_snap_scroll_containers_after_layout_change(Layout::Begun
         if (!current_scroll_offset.has_value())
             continue;
 
-        auto const& snapped_areas = document->snapped_areas_of_scroll_container(*stable_node_id);
         Painting::ResnapSelection resnap_selection {
-            .snapped_areas = snapped_areas,
+            .scroll_container = *stable_node_id,
             .focused_node = document->focused_area(),
             .targeted_element = document->target_element(),
         };
@@ -3833,14 +3833,7 @@ void LocalNavigable::re_snap_scroll_containers_after_layout_change(Layout::Begun
         // position as content is dynamically added earlier in the document in order to create the illusion of not
         // scrolling.
         // NB: Re-snapping to snap areas the container was already snapped to is therefore instant.
-        auto is_subset_of = [](Vector<Compositing::SnapAreaIdentity> const& areas, Vector<Compositing::SnapAreaIdentity> const& other_areas) {
-            return all_of(areas, [&](auto const& area) { return other_areas.contains_slow(area); });
-        };
-        bool re_snapped_to_same_areas = !snap_destination.snapped_areas.is_empty()
-            && is_subset_of(snap_destination.snapped_areas.x, snapped_areas.x)
-            && is_subset_of(snap_destination.snapped_areas.y, snapped_areas.y);
-
-        document->set_snapped_areas_of_scroll_container(*stable_node_id, move(snap_destination.snapped_areas));
+        bool re_snapped_to_same_areas = record_snapped_areas_of_scroll_container(*document, *stable_node_id, snap_destination, true, true);
 
         if (snap_destination.position == *current_scroll_offset)
             continue;
@@ -4089,7 +4082,7 @@ void LocalNavigable::end_completed_scroll_sequences()
         }
 
         auto ended_sequence = m_scroll_sequences.take(index);
-        if (ended_sequence.moved && document->append_pending_scroll_event({ ended_sequence.target, EventNames::scrollend }))
+        if (ended_sequence.moved && DOM::RustFFI::rust_dom_append_pending_scroll_event(document.ptr(), ended_sequence.target.ptr(), DOM::RustFFI::PendingScrollEventType::ScrollEnd))
             queued_any_scrollend_event = true;
     }
 
@@ -4634,8 +4627,8 @@ void LocalNavigable::select_all()
     if (!selection)
         return;
 
-    if (auto target = document->active_input_events_target()) {
-        target->select_all();
+    if (auto* target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr)) {
+        DOM::RustFFI::rust_html_input_events_target_edit(target, DOM::RustFFI::InputEventsTargetCommand::SelectAll, nullptr, 0, nullptr, nullptr, 0);
     } else if (auto* body = document->body()) {
         (void)selection->select_all_children(*body);
     }
@@ -4743,7 +4736,7 @@ void LocalNavigable::commit_text_from_input_method(Utf16View text, i32 replaceme
 {
     // Committed text that ends a word ends it as a typed character does, so the word gets the user's text replacement.
     GC::Ptr<DOM::Document> document = active_document();
-    auto* typed_into = document ? document->active_input_events_target() : nullptr;
+    GC::Ptr<DOM::Node> typed_into = document ? DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) : nullptr;
     auto caret_before = document ? document->cursor_position() : nullptr;
     ScopeGuard replace_word { [&] {
         if (!typed_into || text.is_empty() || document != active_document())
@@ -4752,7 +4745,10 @@ void LocalNavigable::commit_text_from_input_method(Utf16View text, i32 replaceme
         auto caret_after = document->cursor_position();
         if (!caret_after || (caret_before && caret_before->node() == caret_after->node() && caret_before->offset() == caret_after->offset()))
             return;
-        Editing::replace_word_after_typing(*document, *typed_into, text.code_unit_at(text.length_in_code_units() - 1));
+        // NB: A compositionend listener can have moved focus away from what the text went into.
+        if (DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) != typed_into.ptr())
+            return;
+        Editing::replace_word_after_typing(document.ptr(), typed_into.ptr(), text.code_unit_at(text.length_in_code_units() - 1));
     } };
 
     if ((replacement_start != 0 || replacement_length != 0) && apply_input_method_commit_replacement(text, replacement_start, replacement_length)) {
@@ -4823,9 +4819,23 @@ void LocalNavigable::end_input_method_composition(Optional<Utf16View> final_text
 // Dispatching an event runs author script — which may move focus, detach the editable, or navigate. So, a target
 // resolved before a dispatch may no longer be the one the input method addressed. Anything that edits through a
 // target across a dispatch re-checks it with this first — and abandons the composition when it no longer holds.
-static bool input_method_target_is_still(DOM::Document& document, InputEventsTarget const* expected)
+static bool input_method_target_is_still(DOM::Document& document, DOM::Node const* expected)
 {
-    return document.is_fully_active() && document.active_input_events_target() == expected;
+    return document.is_fully_active() && DOM::RustFFI::rust_html_active_input_events_target(&document, nullptr) == expected;
+}
+
+static void set_input_method_selection(DOM::Node& target, DOM::Node& anchor_node, size_t anchor_offset, DOM::Node& focus_node, size_t focus_offset)
+{
+    DOM::RustFFI::rust_html_input_events_target_edit(&target, DOM::RustFFI::InputEventsTargetCommand::SetSelectionAnchor, &anchor_node, static_cast<u32>(anchor_offset), nullptr, nullptr, 0);
+    DOM::RustFFI::rust_html_input_events_target_edit(&target, DOM::RustFFI::InputEventsTargetCommand::SetSelectionFocus, &focus_node, static_cast<u32>(focus_offset), nullptr, nullptr, 0);
+}
+
+static void insert_composition_text(DOM::Node& target, Utf16View text)
+{
+    if (text.has_latin1_storage())
+        DOM::RustFFI::rust_html_input_events_target_edit(&target, DOM::RustFFI::InputEventsTargetCommand::InsertCompositionText, nullptr, 0, text.latin1_span().data(), nullptr, text.length_in_code_units());
+    else
+        DOM::RustFFI::rust_html_input_events_target_edit(&target, DOM::RustFFI::InputEventsTargetCommand::InsertCompositionText, nullptr, 0, nullptr, reinterpret_cast<u16 const*>(text.utf16_span().data()), text.length_in_code_units());
 }
 
 // Dispatch the beforeinput that precedes an input-method insertion. Every such insertion needs one: Neither editing
@@ -4873,7 +4883,7 @@ void LocalNavigable::replace_input_method_marked_text(Utf16View text)
         forget_input_method_composition_session();
         return;
     }
-    auto* target = document->active_input_events_target();
+    GC::Ptr<DOM::Node> target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr);
     if (!target) {
         // Nothing editable to compose into. The document is still here, so end the session properly rather than
         // forgetting it.
@@ -4888,7 +4898,7 @@ void LocalNavigable::replace_input_method_marked_text(Utf16View text)
     //     throws IndexSizeError for an offset past the node's length, and so would be fatal.
     if (m_input_method_composition_node
         && (!m_input_method_composition_node->is_connected()
-            || document->active_input_events_target(m_input_method_composition_node.ptr()) != target
+            || DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), m_input_method_composition_node.ptr()) != target.ptr()
             || m_input_method_composition_offset > m_input_method_composition_node->length())) {
         m_input_method_composition_node = nullptr;
     }
@@ -4919,7 +4929,7 @@ void LocalNavigable::replace_input_method_marked_text(Utf16View text)
             end_input_method_composition(Utf16View { u""sv });
             return;
         }
-        if (!input_method_target_is_still(*document, target)) {
+        if (!input_method_target_is_still(*document, target.ptr())) {
             end_input_method_composition(Utf16View { u""sv });
             return;
         }
@@ -4932,8 +4942,7 @@ void LocalNavigable::replace_input_method_marked_text(Utf16View text)
     // A caret is available whenever the selection is collapsed; a text control with a non-collapsed selection has none.
     if (auto caret = document->cursor_position(); caret) {
         if (m_input_method_composition_node) {
-            target->set_selection_anchor(*m_input_method_composition_node, m_input_method_composition_offset);
-            target->set_selection_focus(caret->node(), caret->offset());
+            set_input_method_selection(*target, *m_input_method_composition_node, m_input_method_composition_offset, caret->node(), caret->offset());
         } else {
             m_input_method_composition_node = caret->node();
             m_input_method_composition_offset = caret->offset();
@@ -4968,14 +4977,14 @@ void LocalNavigable::replace_input_method_marked_text(Utf16View text)
 
     // The beforeinput event for this insertion, targeting the active text passage.
     dispatch_composition_beforeinput(*document, text);
-    if (!input_method_target_is_still(*document, target)) {
+    if (!input_method_target_is_still(*document, target.ptr())) {
         end_input_method_composition(Utf16View { u""sv });
         return;
     }
 
     // The DOM update, which fires the matching input event (inputType insertCompositionText, isComposing true) from the
     // editing command for an editing host, or from the text control's value change for a form control.
-    target->handle_insert(UIEvents::InputTypes::insertCompositionText, text);
+    insert_composition_text(*target, text);
 
     // The first update over a non-collapsed selection had no pre-insert caret to remember as the marked-text start.
     // Derive it now from the post-insert caret — which the insertion above collapsed to the end of the inserted text.
@@ -4992,7 +5001,7 @@ void LocalNavigable::replace_input_method_marked_text(Utf16View text)
 // dispatches below run author script — which can move focus out from under the target.
 // INTEROP: Blink runs the same pair for a commit that replaces a range (CommitText -> ReplaceComposition ->
 //          InsertTextDuringCompositionWithEvents — which dispatches compositionupdate and then beforeinput).
-bool LocalNavigable::dispatch_input_method_replacement_events(DOM::Document& document, InputEventsTarget const* target, Utf16View text)
+bool LocalNavigable::dispatch_input_method_replacement_events(DOM::Document& document, DOM::Node const* target, Utf16View text)
 {
     // Only within a session; a compositionupdate outside one would've had no compositionstart to belong to. A
     // replacement can arrive without a session at all — an input method correcting a word that was never composed.
@@ -5017,21 +5026,21 @@ bool LocalNavigable::apply_input_method_commit_replacement(Utf16View text, i32 r
         forget_input_method_composition_session();
         return true;
     }
-    auto* target = document->active_input_events_target();
+    GC::Ptr<DOM::Node> target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr);
     if (!target) {
         end_input_method_composition(Utf16View { u""sv });
         return true;
     }
 
-    if (m_input_method_composition_node && (!m_input_method_composition_node->is_connected() || document->active_input_events_target(m_input_method_composition_node.ptr()) != target))
+    if (m_input_method_composition_node && (!m_input_method_composition_node->is_connected() || DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), m_input_method_composition_node.ptr()) != target.ptr()))
         m_input_method_composition_node = nullptr;
 
     auto caret = document->cursor_position();
     if (!caret) {
         if (!m_input_method_composition_node) {
-            if (!dispatch_input_method_replacement_events(*document, target, text))
+            if (!dispatch_input_method_replacement_events(*document, target.ptr(), text))
                 return true;
-            target->handle_insert(UIEvents::InputTypes::insertCompositionText, text);
+            insert_composition_text(*target, text);
             return true;
         }
         return false;
@@ -5059,13 +5068,12 @@ bool LocalNavigable::apply_input_method_commit_replacement(Utf16View text, i32 r
     if (replacement_start_offset > preedit_start_node->length() || replacement_length_as_size > preedit_start_node->length() - replacement_start_offset)
         return false;
 
-    target->set_selection_anchor(*preedit_start_node, replacement_start_offset);
-    target->set_selection_focus(*preedit_start_node, replacement_start_offset + replacement_length_as_size);
+    set_input_method_selection(*target, *preedit_start_node, replacement_start_offset, *preedit_start_node, replacement_start_offset + replacement_length_as_size);
     // INTEROP: A commit that replaces text around the caret is still composition-typed input (Blink CommitText ->
     //          kInsertCompositionText) — so it carries inputType insertCompositionText, like every other IME insertion.
-    if (!dispatch_input_method_replacement_events(*document, target, text))
+    if (!dispatch_input_method_replacement_events(*document, target.ptr(), text))
         return true;
-    target->handle_insert(UIEvents::InputTypes::insertCompositionText, text);
+    insert_composition_text(*target, text);
     return true;
 }
 

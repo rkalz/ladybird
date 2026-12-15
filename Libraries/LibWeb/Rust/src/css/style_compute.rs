@@ -5421,8 +5421,10 @@ pub(crate) fn transition_values_declare_transitions(
 
 /// The `transition-*` values of `longhands`, per physical longhand they name: shorthands expanded,
 /// logical aliases mapped, and a longhand named more than once taking its last entry.
+/// When given, the mask limits the expansion of `all` to the longhands the caller needs.
 pub(crate) fn transition_entries(
     longhands: crate::css::style::ViewLonghands<'_>,
+    for_all: impl Fn() -> Option<crate::css::computed_values::LonghandMask>,
 ) -> Vec<crate::css::transition::TransitionEntry> {
     use crate::css::property_metadata::property_id as prop;
 
@@ -5449,6 +5451,14 @@ pub(crate) fn transition_entries(
         };
         properties.clear();
         append_transition_longhands(&mut properties, transition_property, &mut || (writing_mode, direction));
+        if transition_property == prop::ALL
+            && let Some(mask) = for_all()
+        {
+            properties.retain(|&property| {
+                let index = usize::from(property - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID);
+                mask[index / 64] & (1 << (index % 64)) != 0
+            });
+        }
         // A `transition: all` entry names every longhand, and each takes the same attributes.
         let delay = time_value_to_milliseconds(delay_values[index % delay_values.len()].data());
         let duration = time_value_to_milliseconds(duration_values[index % duration_values.len()].data());
@@ -6325,6 +6335,7 @@ unsafe fn create_document_style_record(
             is_mathml_mtr: false,
             is_mathml_mtd: false,
             has_parent_display: false,
+            parent_inlinifies: false,
             writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
             parent_writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
             is_svg_element: false,
@@ -7971,7 +7982,12 @@ pub(crate) fn value_is_css_wide_keyword(value: &StyleValueData) -> bool {
     match value {
         StyleValueData::Keyword { keyword } => matches!(
             *keyword,
-            keyword::INHERIT | keyword::INITIAL | keyword::UNSET | keyword::REVERT | keyword::REVERT_LAYER
+            keyword::INHERIT
+                | keyword::INITIAL
+                | keyword::UNSET
+                | keyword::REVERT
+                | keyword::REVERT_LAYER
+                | keyword::REVERT_RULE
         ),
         _ => false,
     }

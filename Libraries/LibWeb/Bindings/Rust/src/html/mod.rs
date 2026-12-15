@@ -304,6 +304,8 @@ pub(crate) mod navigation_destination;
 #[cfg(not(test))]
 pub(crate) mod navigation_history_entry;
 #[cfg(not(test))]
+pub(crate) mod navigation_params;
+#[cfg(not(test))]
 pub(crate) mod navigation_precommit_controller;
 #[cfg(not(test))]
 pub(crate) mod navigation_transition;
@@ -373,6 +375,8 @@ pub(crate) mod shared_resource_request;
 pub(crate) mod shared_worker;
 #[cfg(not(test))]
 pub(crate) mod shared_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod speculative_html_parser;
 #[cfg(not(test))]
 pub(crate) mod storage;
 #[cfg(not(test))]

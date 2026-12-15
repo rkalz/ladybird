@@ -111,30 +111,29 @@ bool RustEditingHooks::author_style_sheet_sets_white_space(DOM::Node* node)
         return false;
     };
 
-    for (auto const& style_sheet : element.document().style_scope().style_sheets()) {
-        if (style_sheet->disabled() || !style_sheet->is_origin_clean())
-            continue;
-        if (rule_list_sets_white_space(rule_list_sets_white_space, style_sheet->rules()))
-            return true;
-    }
-    return false;
+    bool sets_white_space = false;
+    element.document().style_scope().for_each_css_style_sheet([&](CSS::StyleSheetState& style_sheet) {
+        if (!sets_white_space && !style_sheet.disabled() && style_sheet.is_origin_clean())
+            sets_white_space = rule_list_sets_white_space(rule_list_sets_white_space, style_sheet.rules());
+    });
+    return sets_white_space;
 }
 
-DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* range, size_t html)
+DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* range, size_t html, bool inert)
 {
     auto& live_range = static_cast<DOM::Range&>(*range);
 
     // Editing code mutates the DOM through the proxy functions while a command is being recorded. Parsing the fragment
     // builds detached staging content, whose mutations are not unrecorded edits.
     auto& document = live_range.start_container()->document();
-    auto in_proxy_scope = document.has_editing_history();
+    auto in_proxy_scope = !inert && document.has_editing_history();
     if (in_proxy_scope)
         DOM::RustFFI::rust_editing_history_proxy_mutation_scope(&document, true);
     ScopeGuard leave_proxy_scope = [&] {
         if (in_proxy_scope)
             DOM::RustFFI::rust_editing_history_proxy_mutation_scope(&document, false);
     };
-    return live_range.create_contextual_fragment(Utf16String::from_raw(html)).ptr();
+    return live_range.create_contextual_fragment(Utf16String::from_raw(html), inert ? HTML::ParserScriptingMode::Inert : HTML::ParserScriptingMode::Fragment).ptr();
 }
 
 // NB: A page may edit for the user, such as with execCommand("insertText") from a keydown handler, or from the click

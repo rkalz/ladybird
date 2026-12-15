@@ -27,6 +27,7 @@
 //! signal slots of the similar-origin window agent, is done through SlotHooks, whose callbacks fire only where an
 //! assignment changes.
 
+use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
 use core::cell::Cell;
 
 use ak::Utf16StringUnits;
@@ -57,6 +58,7 @@ use super::strings::raw_strings_equal;
 use super::strings::units_equal;
 use crate::css::style::slot_assignment;
 use crate::html::custom_element_registry::CustomElementRegistryMember;
+use crate::html::inertness;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -92,6 +94,10 @@ impl NodeListField {
     #[inline(always)]
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
     }
 
     #[inline(always)]
@@ -166,6 +172,18 @@ impl NodeListField {
         unsafe {
             let items = self.0.as_ptr();
             core::ptr::copy(items.add(index + 1), items.add(index), size - index - 1);
+            self.0.set_len(size - 1);
+        }
+    }
+
+    /// Removes the node at `index`, which the last node takes the place of.
+    pub(crate) fn swap_remove(&self, index: usize) {
+        let size = self.len();
+        assert!(index < size);
+        // SAFETY: The buffer holds `size` nodes, the last of which moves onto `index`.
+        unsafe {
+            let items = self.0.as_ptr();
+            (*items.add(index)).set((*items.add(size - 1)).get());
             self.0.set_len(size - 1);
         }
     }
@@ -298,11 +316,15 @@ pub struct ShadowRootCore {
     slot_assignment: Cell<u8>,
     /// The SHADOW_ROOT_* flags.
     flags: Cell<u8>,
+    /// The flags of the style scope of the shadow root, see css/style/scope_sheets.rs.
+    style_scope_flags: Cell<u16>,
     /// https://dom.spec.whatwg.org/#shadowroot-custom-element-registry
     custom_element_registry: CustomElementRegistryMember,
     /// The elements of the shadow tree by their IDs, while it is connected, see id_map.rs.
     #[gc(untraced = "the map holds its elements weakly")]
     ids: IdMapField,
+    /// The style sheets of the shadow root, see css/style/scope_sheets.rs.
+    style_scope: StyleScopeField,
 }
 
 impl ShadowRootCore {
@@ -315,8 +337,10 @@ impl ShadowRootCore {
             slots_needing_assignment: NodeListField::new(),
             slot_assignment: Cell::new(SLOT_ASSIGNMENT_NAMED),
             flags: Cell::new(0),
+            style_scope_flags: Cell::new(STYLE_SCOPE_INITIAL_FLAGS),
             custom_element_registry: CustomElementRegistryMember::null(),
             ids: IdMapField::empty(),
+            style_scope: StyleScopeField::new(),
         }
     }
 
@@ -333,9 +357,18 @@ impl ShadowRootCore {
     ///
     /// The core must be that of a shadow root that is being destroyed, and nothing may read it after.
     pub(super) unsafe fn release(&self, main_thread: &mut MainThread<'_>) {
+        self.style_scope.release();
         self.slots.free();
         self.slots_needing_assignment.free();
         self.ids.release(main_thread);
+    }
+
+    pub(crate) fn style_scope(&self) -> &StyleScopeField {
+        &self.style_scope
+    }
+
+    pub(crate) fn style_scope_flags(&self) -> &Cell<u16> {
+        &self.style_scope_flags
     }
 
     /// The field of the custom element registry of the shadow root.
@@ -379,6 +412,17 @@ impl ShadowRootCore {
     pub(super) fn is_manual(&self) -> bool {
         self.slot_assignment.get() == SLOT_ASSIGNMENT_MANUAL
     }
+}
+
+/// Has `slottable`'s assigned slot go from `old_slot` to `new_slot`, and its inertness follow.
+fn assigned_slot_changed(
+    main_thread: &mut MainThread<'_>,
+    slottable: NodeRef,
+    old_slot: Option<NodeRef>,
+    new_slot: Option<NodeRef>,
+) {
+    hooks::assigned_slot_changed(main_thread, slottable, old_slot, new_slot);
+    inertness::update_inertness_after_assigned_slot_change(main_thread, slottable, old_slot, new_slot);
 }
 
 /// Whether `node` is a slot: an HTML slot element.
@@ -677,7 +721,7 @@ pub(super) fn assign_slottables(main_thread: &mut MainThread<'_>, slot: NodeRef)
                 && old_slottable.parent() == root.host()
                 && find_a_slot(old_slottable, false) == Some(slot);
             if !still_assigned {
-                hooks::assigned_slot_changed(main_thread, old_slottable, Some(slot), None);
+                assigned_slot_changed(main_thread, old_slottable, Some(slot), None);
             }
         }
 
@@ -687,7 +731,7 @@ pub(super) fn assign_slottables(main_thread: &mut MainThread<'_>, slot: NodeRef)
             let slottable = unsafe { NodeRef::from_pointer(pointer) };
             let old_slot = slottable.assigned_slot();
             if old_slot != Some(slot) {
-                hooks::assigned_slot_changed(main_thread, slottable, old_slot, Some(slot));
+                assigned_slot_changed(main_thread, slottable, old_slot, Some(slot));
             }
         }
 
@@ -796,7 +840,7 @@ fn change_assigned_slot(
     if old_slot == new_slot {
         return;
     }
-    hooks::assigned_slot_changed(main_thread, slottable, old_slot, new_slot);
+    assigned_slot_changed(main_thread, slottable, old_slot, new_slot);
     set_needs_assignment(main_thread, changed_slot, shadow_root);
     hooks::slot_changed(main_thread, changed_slot, SLOT_CHANGE_SIGNAL | SLOT_CHANGE_INVALIDATE);
 }

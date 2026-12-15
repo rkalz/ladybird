@@ -64,7 +64,6 @@ mod native_rules;
 mod records;
 pub(crate) use animations::*;
 pub(crate) use container_effects::*;
-#[cfg(test)]
 pub(crate) use native_rules::*;
 pub(crate) use records::*;
 
@@ -811,6 +810,8 @@ pub mod element_construction_fact {
     /// The layout algorithm a MathML element's tag name selects, as a `MathLayoutKind` in these bits.
     pub const MATHML_LAYOUT_KIND_SHIFT: u32 = 16;
     pub const MATHML_LAYOUT_KIND_MASK: u32 = 0x1f << MATHML_LAYOUT_KIND_SHIFT;
+    /// A select element that renders as a drop-down box, rather than as a list box.
+    pub const IS_DROP_DOWN_SELECT_ELEMENT: u32 = 1 << 21;
 }
 
 /// Which principal box an element asks for before its computed style has a say. The element's own

@@ -169,7 +169,7 @@ endif()
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
 else()
-    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp)
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp ZoneIdentifierWindows.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
@@ -280,6 +280,10 @@ endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     target_link_libraries(LibWebView PRIVATE PkgConfig::DBUS)
+endif()
+
+if (WIN32)
+    target_link_libraries(LibWebView PRIVATE ntdll.dll)
 endif()
 
 # Third-party

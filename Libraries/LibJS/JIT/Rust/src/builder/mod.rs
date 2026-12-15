@@ -100,23 +100,14 @@ pub(crate) use slow_paths::js_call_operands;
 /// Builds the IR for `snapshot.executables[0]`, with the graph and the work data of the build both in `zone`.
 #[cfg(test)]
 pub fn build_graph<'z>(snapshot: &Snapshot, zone: &'z Zone) -> Result<Graph<'z>, CompileFailure> {
-    build_graph_with_feedback(
-        snapshot,
-        &|pc| {
-            snapshot
-                .executables
-                .first()
-                .is_none_or(|executable| has_run(snapshot, executable, pc))
-        },
-        zone,
-    )
+    build_graph_with_feedback(snapshot, None, zone)
 }
 
-/// Like `build_graph()`, with the "did this instruction ever run" oracle given by the caller.
+/// Like `build_graph()`, with an optional override for which instructions of the compiled function ran.
 #[cfg(test)]
 pub fn build_graph_with_feedback<'z>(
     snapshot: &Snapshot,
-    has_run: &dyn Fn(u32) -> bool,
+    has_run: Option<&dyn Fn(u32) -> bool>,
     zone: &'z Zone,
 ) -> Result<Graph<'z>, CompileFailure> {
     let mut attempts = Attempts::new(snapshot, has_run, zone);
@@ -127,14 +118,12 @@ pub fn build_graph_with_feedback<'z>(
     }
 }
 
-/// Whether the instruction at `pc` ever ran in the interpreter, as far as the
+/// Whether the instruction ever ran in the interpreter, as far as the
 /// feedback it records tells: an instruction that records feedback ran if any
 /// of its slots recorded something. Instructions without feedback count as
 /// having run. Instructions that never ran are compiled as unconditional exits.
-pub fn has_run(snapshot: &Snapshot, executable: &ExecutableSnapshot, pc: u32) -> bool {
-    let Some(slots) = crate::bytecode::feedback_slots_at(&snapshot[executable.bytecode], pc) else {
-        return true;
-    };
+fn has_run(snapshot: &Snapshot, executable: &ExecutableSnapshot, decoded: &DecodedInstruction) -> bool {
+    let slots = decoded.instruction.feedback_slots();
     let feedback = &executable.feedback;
     let slot = |slot: Option<u16>| slot.map(usize::from);
     let recorded = [
@@ -165,8 +154,9 @@ pub fn has_run(snapshot: &Snapshot, executable: &ExecutableSnapshot, pc: u32) ->
 /// object.
 pub struct Attempts<'a> {
     snapshot: &'a Snapshot,
-    /// Whether the instruction at a pc ever ran. The instructions that never ran become unconditional exits.
-    has_run: &'a dyn Fn(u32) -> bool,
+    /// An override for the compiled function. By default, and for inlined callees, take the feedback slots
+    /// from the instructions we already decoded.
+    has_run: Option<&'a dyn Fn(u32) -> bool>,
     /// Where the builds keep their own data. It holds the data of all the builds until its owner resets it.
     work: &'a Zone,
     decoded: &'a [OnceCell<Result<DecodedFunction<'a>, CompileFailure>>],
@@ -184,7 +174,7 @@ enum Attempt {
 }
 
 impl<'a> Attempts<'a> {
-    pub fn new(snapshot: &'a Snapshot, has_run: &'a dyn Fn(u32) -> bool, work: &'a Zone) -> Self {
+    pub fn new(snapshot: &'a Snapshot, has_run: Option<&'a dyn Fn(u32) -> bool>, work: &'a Zone) -> Self {
         Self {
             snapshot,
             has_run,
@@ -325,6 +315,15 @@ impl<'a> AbstractFrame<'a> {
             ),
             fields: [None; FrameField::ALL.len()],
             fresh_shapes: ZoneVec::new_in(work),
+        }
+    }
+
+    /// Hand off the frame at the end of a block. Starting the next block supplies a new one.
+    fn take(&mut self) -> Self {
+        Self {
+            slots: self.slots.take(),
+            fields: core::mem::take(&mut self.fields),
+            fresh_shapes: self.fresh_shapes.take(),
         }
     }
 
@@ -634,7 +633,7 @@ impl<'a> Function<'a> {
 struct GraphBuilder<'a, 'z> {
     snapshot: &'a Snapshot,
     runtime: &'a RuntimeInfo,
-    has_run: &'a dyn Fn(u32) -> bool,
+    has_run: Option<&'a dyn Fn(u32) -> bool>,
 
     decoded: &'a [OnceCell<Result<DecodedFunction<'a>, CompileFailure>>],
     graph: Graph<'z>,
@@ -642,8 +641,6 @@ struct GraphBuilder<'a, 'z> {
     work: &'a Zone,
     /// The blocks in linear order, as they are started.
     order: ZoneVec<'a, BlockId>,
-    /// The constant node of each value and representation.
-    constants: ZoneMap<'a, (u64, Repr), NodeId>,
 
     block: BlockId,
     frame: AbstractFrame<'a>,
@@ -680,7 +677,7 @@ struct GraphBuilder<'a, 'z> {
 impl<'a, 'z> GraphBuilder<'a, 'z> {
     fn new(
         snapshot: &'a Snapshot,
-        has_run: &'a dyn Fn(u32) -> bool,
+        has_run: Option<&'a dyn Fn(u32) -> bool>,
         decoded: &'a [OnceCell<Result<DecodedFunction<'a>, CompileFailure>>],
         virtualize_arguments: ArgumentsVirtualization<'a>,
         build_osr_entries: bool,
@@ -718,7 +715,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             },
             work,
             order: ZoneVec::new_in(work),
-            constants: ZoneMap::new_in(work),
             block: BlockId(0),
             // NB: Replaced by the frame of the first block built.
             frame: AbstractFrame::filled(0, NodeId(0), work),
@@ -904,7 +900,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// function being walked, with the current abstract frame.
     fn enter_function(&mut self, from: BlockId) {
         let first_block = self.ir_block(0);
-        self.function.incoming[0].push((from, self.frame.clone()));
+        self.function.incoming[0].push((from, self.frame.take()));
         self.block = from;
         self.set_control(Op::Jump { target: first_block }, &[]);
     }
@@ -1029,12 +1025,21 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let mut inputs = ZoneVec::with_capacity_in(incoming.len(), self.work);
         for slot in live.iter() {
             let assigned = assigned_in_loop.is_some_and(|assigned| assigned.contains(slot));
+            let needs_phi = is_loop_header && (assigned || osr_loop_header);
+            // If all paths agree on both the value and whether frame memory holds it, take the
+            // slot as it is. Only a loop header that needs a phi can change it.
+            if !needs_phi && let Some(((_, first), rest)) = incoming.split_first() {
+                let value = first.slots[slot];
+                if rest.iter().all(|(_, frame)| frame.slots[slot] == value) {
+                    merged.slots[slot] = value;
+                    continue;
+                }
+            }
             values.clear();
             values.extend(incoming.iter().map(|(_, frame)| frame.slots[slot]));
             // NB: Back edges keep frame memory in sync with the values of the slots the loop does not assign, and
             //     the phis of the others get values memory need not hold.
             let in_sync = values.iter().all(|value| value.in_sync) && !(is_loop_header && assigned);
-            let needs_phi = is_loop_header && (assigned || osr_loop_header);
             let shared = values
                 .iter()
                 .map(|value| value.node)
@@ -1107,8 +1112,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let is_merge = block.predecessors.len() > 1 || block.is_loop_header;
         let mut compile_without_feedback = false;
         for instruction_index in instructions.clone() {
+            let decoded = &self.function.instructions[instruction_index];
             self.function.instruction_index = instruction_index;
-            self.function.pc = self.function.instructions[instruction_index].pc;
+            self.function.pc = decoded.pc;
             self.function.eager_frame_state = None;
             if instruction_index == instructions.start && is_merge {
                 let frame_state = self.eager_frame_state();
@@ -1122,8 +1128,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             //     the next instruction without feedback would just exit again one instruction later. Start
             //     checking again at each successor, which the same execution need not have reached.
             if !compile_without_feedback
-                && !self.instruction_has_run(self.function.pc)
-                && !self.is_builtin_counter_update(&self.function.instructions[instruction_index].instruction)
+                && !self.instruction_has_run(decoded)
+                && !self.is_builtin_counter_update(&decoded.instruction)
             {
                 if self.may_speculate(ExitKind::NoFeedback) {
                     let frame_state = self.eager_frame_state();
@@ -1176,7 +1182,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             self.reconcile_back_edge(target)?;
             self.graph.blocks[target_block.index()].predecessors.push(self.block);
         } else {
-            self.function.incoming[target].push((self.block, self.frame.clone()));
+            let frame = self.frame.take();
+            self.function.incoming[target].push((self.block, frame));
         }
         self.set_control(Op::Jump { target: target_block }, &[]);
         Ok(())
@@ -1203,21 +1210,28 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 && !self.function.started[target]
                 && self.function.incoming[target].is_empty()
             {
-                self.function.incoming[target].push((source, self.frame.clone()));
-                return (self.ir_block(target), None);
+                return (self.ir_block(target), false);
             }
             let edge = self.graph.add_block(Block {
                 predecessors: self.graph.list(&[source]),
                 ..self.graph.new_block()
             });
             self.order.push(edge);
-            (edge, Some(target))
+            (edge, true)
         });
         self.set_control(make_op(true_edge.0, false_edge.0), inputs);
-        for (edge, target) in [true_edge, false_edge] {
-            if let Some(target) = target {
+        // Each successor owns its incoming frame. Give one the current
+        // frame and copy it only for the other.
+        for ((edge, split), target, frame) in [
+            (true_edge, if_true, self.frame.clone()),
+            (false_edge, if_false, self.frame.take()),
+        ] {
+            if split {
                 self.block = edge;
+                self.frame = frame;
                 self.end_with_jump(target)?;
+            } else {
+                self.function.incoming[target].push((source, frame));
             }
         }
         Ok(())
@@ -1352,12 +1366,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 
     fn typed_constant(&mut self, bits: u64, repr: Repr) -> NodeId {
-        if let Some(node) = self.constants.get(&(bits, repr)) {
-            return *node;
-        }
-        let node = self.graph.add(Op::Constant(bits), &[], Some(repr), 0);
-        self.constants.insert((bits, repr), node);
-        node
+        self.graph.typed_constant(bits, repr)
     }
 
     /// The `CellAddress` of the cell `value`, a constant for constants.
@@ -1429,13 +1438,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             .copied()
     }
 
-    /// Whether the instruction at `pc` of the function being walked ever ran.
-    fn instruction_has_run(&self, pc: u32) -> bool {
-        if self.function.index == 0 {
-            (self.has_run)(pc)
-        } else {
-            has_run(self.snapshot, self.function.executable, pc)
+    /// Whether this instruction of the function being walked ever ran.
+    fn instruction_has_run(&self, instruction: &DecodedInstruction) -> bool {
+        if self.function.index == 0
+            && let Some(has_run) = self.has_run
+        {
+            return has_run(instruction.pc);
         }
+        has_run(self.snapshot, self.function.executable, instruction)
     }
 
     /// The tagged value of an operand.
@@ -1592,11 +1602,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 return Ok(Some(Flow::Ended));
             }
             Instruction::JumpIf {
-                condition,
-                true_target,
-                false_target,
-            }
-            | Instruction::JumpIfLoop {
                 condition,
                 true_target,
                 false_target,
@@ -1813,11 +1818,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             Instruction::SuperCall { .. } | Instruction::SuperCallWithForwardedArguments { .. } => {
                 return self.try_inline_super_call(instruction);
             }
-            Instruction::CacheObjectShape { object, cache } => {
-                if !self.try_build_cache_object_shape(object, cache)? {
-                    return Ok(None);
-                }
-            }
             Instruction::GetLength { dst, base, cache, .. } => {
                 // NB: Lengths of arrays never reach the cache, so where the site saw arrays, its cache does not show
                 //     all receivers.
@@ -1971,6 +1971,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(Some(Flow::Continue));
                 }
                 if !self.try_build_put_by_id(base, src, cache)? && !self.try_build_add_named(base, src, cache)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::GetPrivateById { dst, base, cache, .. } => {
+                if !self.try_build_get_private_by_id(dst, base, cache)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::PutPrivateById { base, src, cache, .. } => {
+                if !self.try_build_put_private_by_id(base, src, cache)? {
                     return Ok(None);
                 }
             }

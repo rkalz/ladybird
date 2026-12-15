@@ -71,8 +71,8 @@ pub(super) fn next_tag(tags: &[u8], row: usize) -> u8 {
 pub(super) fn sweep_function_body(generator: &mut Generator<'_>, function: NodeId) -> Result<(), OutOfStack> {
     let tree = generator.tree;
     let function_tree = tree.node_a(function);
-    let first_row = tree.extra_at(function_tree + 7) as usize;
-    let is_expression_body = tree.extra_at(function_tree + 6) != 0;
+    let first_row = tree.extra_at(function_tree + 4) as usize;
+    let is_expression_body = tree.extra_at(function_tree + 3) != 0;
     let last_row = function.0 as usize;
     if generator.is_in_generator_function() {
         // NB: The code of a generator starts when something asks for its first value.
@@ -151,7 +151,6 @@ impl Generator<'_> {
                     let ident = self.identifier_of(Name(a));
                     if self.builtin_abstract_operations_enabled
                         && ident.is_global
-                        && ident.declaration_kind.is_none()
                         && self.is_builtin_operation(ident.name)
                     {
                         self.callee_of_builtin_operation(ident.name);
@@ -352,8 +351,8 @@ impl Generator<'_> {
                 }
                 tag::SEQUENCE => self.sequence(tree.node_list(a).len()),
                 tag::ARRAY => self.array(tree.node_list(a).len()),
-                tag::MARK_OBJECT => self.object_begin(a != 0),
-                tag::OBJECT => self.object_end(),
+                tag::MARK_OBJECT => self.object_begin(a),
+                tag::OBJECT => {}
                 tag::SHORTHAND => {
                     let key = self.intern_property_key(Name(a));
                     self.object_property(key);

@@ -11,7 +11,6 @@
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/EditingHostManager.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/SelectionchangeEventDispatching.h>
@@ -105,11 +104,6 @@ HTMLElement& FormAssociatedElement::form_associated_element_to_html_element()
 Utf16String FormAssociatedElement::form_value() const
 {
     return form_associated_element_to_html_element().form_value();
-}
-
-Optional<Utf16String> FormAssociatedElement::optional_value() const
-{
-    return form_associated_element_to_html_element().optional_value();
 }
 
 void FormAssociatedElement::clear_algorithm()
@@ -272,48 +266,17 @@ void FormAssociatedTextControlElement::run_text_control_step(DOM::RustFFI::TextC
     case DOM::RustFFI::TextControlStep::DidFocusWebAuthenticationField:
         html_element.document().page().client().page_did_focus_web_authentication_field(html_element.document().id());
         return;
-    case DOM::RustFFI::TextControlStep::SelectAll:
-        select_all();
+    case DOM::RustFFI::TextControlStep::SelectionWasChangedBySource:
+        selection_was_changed(source);
+        return;
+    case DOM::RustFFI::TextControlStep::MoveCursorToPreviousPage:
+        move_cursor_by_page(false, flag);
+        return;
+    case DOM::RustFFI::TextControlStep::MoveCursorToNextPage:
+        move_cursor_by_page(true, flag);
         return;
     }
     VERIFY_NOT_REACHED();
-}
-
-Optional<CSSPixels> FormAssociatedTextControlElement::line_move_inline_coordinate() const
-{
-    if (!has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE))
-        return {};
-    return CSSPixels::from_raw(m_text_control_core.line_move_inline_coordinate);
-}
-
-void FormAssociatedTextControlElement::set_line_move_inline_coordinate(Optional<CSSPixels> coordinate)
-{
-    set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE, coordinate.has_value());
-    m_text_control_core.line_move_inline_coordinate = coordinate.has_value() ? coordinate->raw_value() : 0;
-}
-
-// NB: libweb_rust runs the user edits of the element, see Rust/src/html/text_control_editing.rs.
-void FormAssociatedTextControlElement::handle_insert(Utf16FlyString const& input_type, Utf16View data)
-{
-    if (data.has_latin1_storage())
-        DOM::RustFFI::rust_html_text_control_handle_insert(&text_control_to_html_element(), input_type.raw_identity(), data.latin1_span().data(), nullptr, data.length_in_code_units());
-    else
-        DOM::RustFFI::rust_html_text_control_handle_insert(&text_control_to_html_element(), input_type.raw_identity(), nullptr, reinterpret_cast<u16 const*>(data.utf16_span().data()), data.length_in_code_units());
-}
-
-GC::Ptr<DOM::StaticRange> FormAssociatedTextControlElement::deletion_target_range(Utf16FlyString const& input_type)
-{
-    size_t start = 0;
-    size_t end = 0;
-    if (!DOM::RustFFI::rust_html_text_control_deletion_target_range(&text_control_to_html_element(), input_type.raw_identity(), &start, &end))
-        return nullptr;
-    auto text = form_associated_element_to_text_node();
-    return text->heap().allocate<DOM::StaticRange>(*text, start, *text, end);
-}
-
-void FormAssociatedTextControlElement::handle_delete(Utf16FlyString const& input_type, [[maybe_unused]] DispatchInputEvent dispatch_input_event)
-{
-    DOM::RustFFI::rust_html_text_control_handle_delete(&text_control_to_html_element(), input_type.raw_identity());
 }
 
 // NB: libweb_rust calls these around the input event of a user edit of the element, see
@@ -342,23 +305,6 @@ Optional<Utf16String> FormAssociatedTextControlElement::selected_text_for_string
     if (auto raw = DOM::RustFFI::rust_html_text_control_selected_text_for_stringifier(&text_control_to_html_element()))
         return Utf16String::adopt_raw(raw);
     return {};
-}
-
-void FormAssociatedTextControlElement::collapse_selection_to_offset(size_t position, TextAffinity affinity)
-{
-    move_selection_end_to(position, affinity, CollapseSelection::Yes);
-}
-
-// NB: libweb_rust moves the selection end, see Rust/src/html/text_control_editing.rs.
-void FormAssociatedTextControlElement::move_selection_end_to(size_t offset, TextAffinity affinity, CollapseSelection collapse)
-{
-    DOM::RustFFI::rust_html_text_control_move_selection_end_to(&text_control_to_html_element(), offset, affinity == TextAffinity::Downstream, collapse == CollapseSelection::Yes);
-}
-
-void FormAssociatedTextControlElement::move_cursor(DOM::RustFFI::TextControlCaretMovement movement, CollapseSelection collapse)
-{
-    if (DOM::RustFFI::rust_html_text_control_move_cursor(&text_control_to_html_element(), movement, collapse == CollapseSelection::Yes))
-        selection_was_changed(SelectionSource::UI);
 }
 
 // INTEROP: Other engines also bring the cursor into view in the scrolling boxes around the text control when the user
@@ -472,97 +418,7 @@ void FormAssociatedTextControlElement::selection_was_changed(SelectionSource sou
     }
 }
 
-void FormAssociatedTextControlElement::select_all()
-{
-    auto text_node = form_associated_element_to_text_node();
-    if (!text_node)
-        return;
-    set_the_selection_range(0, text_node->length());
-    selection_was_changed(SelectionSource::UI);
-}
-
-GC::Ptr<DOM::Node> FormAssociatedTextControlElement::mouse_selection_scope()
-{
-    return form_associated_element_to_text_node();
-}
-
-void FormAssociatedTextControlElement::set_selection_anchor(GC::Ref<DOM::Node> anchor_node, size_t anchor_offset, TextAffinity affinity)
-{
-    auto editing_host_manager = text_control_to_html_element().document().editing_host_manager();
-    editing_host_manager->set_selection_anchor(anchor_node, anchor_offset);
-    auto text_node = form_associated_element_to_text_node();
-    if (!text_node || anchor_node != text_node)
-        return;
-    collapse_selection_to_offset(anchor_offset, affinity);
-    selection_was_changed(SelectionSource::UI);
-}
-
-void FormAssociatedTextControlElement::set_selection_focus(GC::Ref<DOM::Node> focus_node, size_t focus_offset, TextAffinity affinity)
-{
-    auto editing_host_manager = text_control_to_html_element().document().editing_host_manager();
-    editing_host_manager->set_selection_focus(focus_node, focus_offset);
-    auto text_node = form_associated_element_to_text_node();
-    if (!text_node || focus_node != text_node)
-        return;
-    move_selection_end_to(focus_offset, affinity, CollapseSelection::No);
-    selection_was_changed(SelectionSource::UI);
-}
-
-void FormAssociatedTextControlElement::move_cursor_to_start(CollapseSelection collapse)
-{
-    move_cursor(DOM::RustFFI::TextControlCaretMovement::Start, collapse);
-}
-
-void FormAssociatedTextControlElement::move_cursor_to_end(CollapseSelection collapse)
-{
-    move_cursor(DOM::RustFFI::TextControlCaretMovement::End, collapse);
-}
-
-void FormAssociatedTextControlElement::move_cursor_on_lines(Layout::RustFFI::FfiTextCaretMovement movement, CollapseSelection collapse, CSSPixels page_distance)
-{
-    auto text = form_associated_element_to_text_node();
-    if (!text)
-        return;
-    auto& document = text_control_to_html_element().document();
-    Layout::ForcedReadScope read { document };
-    document.update_layout_if_needed_for_node(*text, DOM::UpdateLayoutReason::CursorLineNavigation);
-    auto const* layout_node = text->layout_node(read);
-    if (!layout_node)
-        return;
-    Layout::RustFFI::FfiTextCaretMove move;
-    Layout::RustFFI::render_state_text_caret_move(layout_node->document_host(), Layout::Node::slot_id(layout_node),
-        m_text_control_core.selection_end, selection_end_affinity() == TextAffinity::Downstream, text->length(), movement,
-        { .has_value = line_move_inline_coordinate().has_value(), .value = line_move_inline_coordinate().value_or(0) },
-        page_distance, &move);
-    if (!move.found)
-        return;
-    move_selection_end_to(move.offset, move.downstream ? TextAffinity::Downstream : TextAffinity::Upstream, collapse);
-    if (move.inline_coordinate.has_value)
-        set_line_move_inline_coordinate(move.inline_coordinate.value);
-    selection_was_changed(SelectionSource::UI);
-}
-
-void FormAssociatedTextControlElement::move_cursor_to_start_of_current_line(CollapseSelection collapse)
-{
-    move_cursor_on_lines(Layout::RustFFI::FfiTextCaretMovement::LineStart, collapse);
-}
-
-void FormAssociatedTextControlElement::move_cursor_to_end_of_current_line(CollapseSelection collapse)
-{
-    move_cursor_on_lines(Layout::RustFFI::FfiTextCaretMovement::LineEnd, collapse);
-}
-
-void FormAssociatedTextControlElement::move_cursor_to_start_of_paragraph(CollapseSelection collapse)
-{
-    move_cursor(DOM::RustFFI::TextControlCaretMovement::StartOfParagraph, collapse);
-}
-
-void FormAssociatedTextControlElement::move_cursor_to_end_of_paragraph(CollapseSelection collapse)
-{
-    move_cursor(DOM::RustFFI::TextControlCaretMovement::EndOfParagraph, collapse);
-}
-
-void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, CollapseSelection collapse)
+void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, bool collapse)
 {
     auto& element = text_control_to_html_element();
     TemporaryExecutionContext temporary_execution_context { element.document().relevant_settings_object() };
@@ -583,79 +439,10 @@ void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, Collaps
 
     // NB: Moving the cursor by a page scrolls the text control by the same page, so the cursor keeps its place in the
     //     view. Extending the selection by a page only reveals its end, as any selection change does.
-    if (collapse == CollapseSelection::Yes)
+    if (collapse)
         DOM::RustFFI::rust_dom_element_set_scroll_position(&element, DOM::RustFFI::LayoutMetric::ScrollTop, DOM::RustFFI::rust_dom_element_layout_metric(&element, DOM::RustFFI::LayoutMetric::ScrollTop) + (forward ? distance : -distance));
 
-    move_cursor_on_lines(forward ? Layout::RustFFI::FfiTextCaretMovement::NextPage : Layout::RustFFI::FfiTextCaretMovement::PreviousPage, collapse, distance);
-}
-
-void FormAssociatedTextControlElement::move_cursor_to_physical_line_boundary(bool left, CollapseSelection collapse)
-{
-    move_cursor_on_lines(left ? Layout::RustFFI::FfiTextCaretMovement::LineLeft : Layout::RustFFI::FfiTextCaretMovement::LineRight, collapse);
-}
-
-// One grapheme step in the text. At a soft wrap, the offset has a caret position at the end of the earlier line and at
-// the start of the next, and a step visits both.
-static Optional<DOM::RustFFI::CaretLocation> location_after_character_step(DOM::Text& text, size_t offset, TextAffinity affinity, DOM::RustFFI::SelectionDirection direction)
-{
-    auto& document = text.document();
-    Layout::ForcedReadScope read { document };
-    DOM::RustFFI::CaretLocation location {};
-    if (!DOM::RustFFI::rust_selection_location_after_character_step(&document, document.layout_node_arena().host(), read, &text, offset, affinity == TextAffinity::Downstream, direction, &location))
-        return {};
-    return location;
-}
-
-void FormAssociatedTextControlElement::increment_cursor_position_offset(CollapseSelection collapse)
-{
-    auto const text_node = form_associated_element_to_text_node();
-    if (!text_node)
-        return;
-    // If there is a selection range, collapse to the end (max) of that range without moving forward
-    if (collapse == CollapseSelection::Yes && (m_text_control_core.selection_start != m_text_control_core.selection_end)) {
-        collapse_selection_to_offset(max(m_text_control_core.selection_start, m_text_control_core.selection_end));
-    }
-    // Otherwise, move forward if possible
-    else if (auto new_position = location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), DOM::RustFFI::SelectionDirection::Forward); new_position.has_value()) {
-        move_selection_end_to(new_position->offset, new_position->downstream ? TextAffinity::Downstream : TextAffinity::Upstream, collapse);
-    }
-    selection_was_changed(SelectionSource::UI);
-}
-
-void FormAssociatedTextControlElement::decrement_cursor_position_offset(CollapseSelection collapse)
-{
-    auto const text_node = form_associated_element_to_text_node();
-    if (!text_node)
-        return;
-    // If there is a selection range, collapse to the start (min) of that range without moving backward
-    if (collapse == CollapseSelection::Yes && (m_text_control_core.selection_start != m_text_control_core.selection_end)) {
-        collapse_selection_to_offset(min(m_text_control_core.selection_start, m_text_control_core.selection_end));
-    }
-    // Otherwise, move backward if possible
-    else if (auto new_position = location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), DOM::RustFFI::SelectionDirection::Backward); new_position.has_value()) {
-        move_selection_end_to(new_position->offset, new_position->downstream ? TextAffinity::Downstream : TextAffinity::Upstream, collapse);
-    }
-    selection_was_changed(SelectionSource::UI);
-}
-
-void FormAssociatedTextControlElement::increment_cursor_position_to_next_word(CollapseSelection collapse)
-{
-    move_cursor(DOM::RustFFI::TextControlCaretMovement::NextWord, collapse);
-}
-
-void FormAssociatedTextControlElement::decrement_cursor_position_to_previous_word(CollapseSelection collapse)
-{
-    move_cursor(DOM::RustFFI::TextControlCaretMovement::PreviousWord, collapse);
-}
-
-void FormAssociatedTextControlElement::increment_cursor_position_to_next_line(CollapseSelection collapse)
-{
-    move_cursor_on_lines(Layout::RustFFI::FfiTextCaretMovement::NextLine, collapse);
-}
-
-void FormAssociatedTextControlElement::decrement_cursor_position_to_previous_line(CollapseSelection collapse)
-{
-    move_cursor_on_lines(Layout::RustFFI::FfiTextCaretMovement::PreviousLine, collapse);
+    DOM::RustFFI::rust_html_text_control_move_cursor_by_page(&element, forward, collapse, CSSPixels(distance).raw_value());
 }
 
 GC::Ptr<DOM::Position> FormAssociatedTextControlElement::cursor_position() const
@@ -666,11 +453,6 @@ GC::Ptr<DOM::Position> FormAssociatedTextControlElement::cursor_position() const
     if (m_text_control_core.selection_start != m_text_control_core.selection_end)
         return nullptr;
     return DOM::Position::create(const_cast<DOM::Text&>(*node), m_text_control_core.selection_start, selection_end_affinity());
-}
-
-GC::Ref<GC::Cell> FormAssociatedTextControlElement::as_cell()
-{
-    return text_control_to_html_element();
 }
 
 void set_associated_shadow_host_pseudo_element(DOM::Node* element, DOM::RustFFI::ShadowHostPseudoElement pseudo_element)

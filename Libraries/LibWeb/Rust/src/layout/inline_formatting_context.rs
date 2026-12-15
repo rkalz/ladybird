@@ -885,7 +885,7 @@ pub(crate) fn apply_to_fragments(
     let mut excess_inline_space_including_whitespace = excess_inline_space;
     let mut whitespace_count = 0usize;
     for fragment in &line.fragments {
-        if !fragment.is_fully_truncated && fragment.is_justifiable_whitespace() {
+        if !fragment.is_fully_truncated && !fragment.is_ruby_annotation && fragment.is_justifiable_whitespace() {
             whitespace_count += 1;
             excess_inline_space_including_whitespace += fragment.inline_length;
         }
@@ -917,7 +917,10 @@ pub(crate) fn apply_to_fragments(
             continue;
         }
         fragment.inline_offset += running_diff;
-        if fragment.is_justifiable_whitespace() && fragment.inline_length != justified_space_inline_size {
+        if !fragment.is_ruby_annotation
+            && fragment.is_justifiable_whitespace()
+            && fragment.inline_length != justified_space_inline_size
+        {
             let diff = justified_space_inline_size - fragment.inline_length;
             running_diff += diff;
             for marker in &mut line.static_position_markers {
@@ -2081,32 +2084,41 @@ impl<'context> InlineFormattingContext<'context> {
         self.hide_placed_atomic_inline_for_line_clamp(node);
     }
 
+    #[inline]
     fn stops_at_line_clamp_point<'builder>(
         &'builder self,
         line_builder: &line_builder::LineBuilder<'builder, 'context>,
         state_at_clamp_point: &mut Option<LineBuildingState<'builder, 'context>>,
     ) -> bool {
-        if line_builder.only_finds_line_breaks() || state_at_clamp_point.is_some() || !self.parent.line_clamp_reached()
+        if !self.parent.line_clamp_reached() || line_builder.only_finds_line_breaks() || state_at_clamp_point.is_some()
         {
             return false;
         }
         if !self.parent.clamped_content_is_scrollable_overflow() || self.run.fragments.is_none() {
             return true;
         }
+        *state_at_clamp_point = Some(self.state_at_line_clamp_point(line_builder));
+        false
+    }
+
+    #[cold]
+    fn state_at_line_clamp_point<'builder>(
+        &'builder self,
+        line_builder: &line_builder::LineBuilder<'builder, 'context>,
+    ) -> LineBuildingState<'builder, 'context> {
         let data = self.line_data();
         let current_line_index = data
             .line_boxes
             .len()
             .checked_sub(1)
             .expect("a clamp point follows a line");
-        *state_at_clamp_point = Some(LineBuildingState {
+        LineBuildingState {
             line_builder: line_builder.clone(),
             current_line_index,
             current_line: data.line_boxes[current_line_index].clone(),
             floating_box_count: self.parent.floating_box_count(),
             text_box_trim_end_of_latest_formatted_line: self.text_box_trim_end_of_latest_formatted_line.get(),
-        });
-        false
+        }
     }
 
     pub(crate) fn prepare_line_for_line_clamp(
@@ -2740,12 +2752,19 @@ impl<'context> InlineFormattingContext<'context> {
         let containing_style = self.style(self.containing_block);
         let text_indentation =
             TextIndentation::of(containing_style, self.input.containing_block_constraints.inline_basis());
-        let mut max_content_lines =
-            ContentSizingLines::new(LinesWithoutLineBoxes::indented_by(false, text_indentation));
-        let mut min_content_lines = ContentSizingLines::new(LinesWithoutLineBoxes::indented_by(true, text_indentation));
-        for index in 0..items.len() {
-            max_content_lines.append(self, items, prepared, index);
-            min_content_lines.append(self, items, prepared, index);
+        let mut max_content_lines = ContentSizingLines::<false>::new(text_indentation);
+        let mut min_content_lines = ContentSizingLines::<true>::new(text_indentation);
+        // A text node can give us an item for every word and space. Both measurements
+        // read the same parent style for all of them.
+        let mut index = 0;
+        for run in items.chunk_by(|a, b| a.type_ == b.type_ && a.node == b.node) {
+            let text_style = (run[0].type_ == inline_level_iterator::ItemType::Text)
+                .then(|| self.style(self.parent_node(run[0].node)));
+            for _ in run {
+                max_content_lines.append(self, items, prepared, index, text_style.as_ref());
+                min_content_lines.append(self, items, prepared, index, text_style.as_ref());
+                index += 1;
+            }
         }
         max_content_lines.append_pending_start_edges();
         min_content_lines.append_pending_start_edges();
@@ -2880,6 +2899,7 @@ impl<'context> InlineFormattingContext<'context> {
         line_builder: &mut line_builder::LineBuilder<'builder, 'context>,
         iterator: &inline_level_iterator::InlineLevelIterator,
         item: &mut inline_level_iterator::Item,
+        style: StyleValues<'_>,
         item_index: usize,
         can_break_before: bool,
         mut line_limit: Option<&mut FragmentainerLineLimit>,
@@ -2901,7 +2921,6 @@ impl<'context> InlineFormattingContext<'context> {
         {
             return false;
         }
-        let style = self.style(self.parent_node(item.node));
         let text_content = self.pass.text_content(item.node);
         let letter_spacing = style.letter_spacing().to_double() as f32;
         let word_spacing = style.word_spacing().to_double() as f32;
@@ -2999,6 +3018,7 @@ impl<'context> InlineFormattingContext<'context> {
         line_builder: &mut line_builder::LineBuilder<'builder, 'context>,
         iterator: &inline_level_iterator::InlineLevelIterator,
         item: &mut inline_level_iterator::Item,
+        style: StyleValues<'_>,
         item_index: usize,
         can_break_before: bool,
         mut line_limit: Option<&mut FragmentainerLineLimit>,
@@ -3010,13 +3030,14 @@ impl<'context> InlineFormattingContext<'context> {
                 line_builder,
                 iterator,
                 item,
+                style,
                 item_index,
                 can_break_before,
                 line_limit,
                 state_at_clamp_point,
             );
         }
-        let style = self.style(self.parent_node(item.node));
+        debug_assert!(self.overflow_break_applies_to_style(style));
         loop {
             // NB: Splitting one text item can create several lines. Observe the clamp point before creating more,
             //     preserving the first clamped line while laying out legacy scrollable overflow.
@@ -3044,9 +3065,6 @@ impl<'context> InlineFormattingContext<'context> {
                 }
                 _ => CssPixels::default(),
             };
-            if !self.overflow_break_applies_to_style(style) {
-                return false;
-            }
             let needed_inline_size =
                 item.border_box_inline_size() + hyphen + iterator.grapheme_continuation_inline_size(self, item);
             if needed_inline_size <= remaining_inline_size {
@@ -3138,6 +3156,7 @@ impl<'context> InlineFormattingContext<'context> {
         //     stretch inline size avoids those floats.
         iterator.items().iter().all(|item| {
             item.type_.stays_on_lines()
+                || item.type_ == inline_level_iterator::ItemType::Ruby
                 || (item.type_ == inline_level_iterator::ItemType::FloatingElement
                     && !self.style(item.node).width().is_stretch())
         })
@@ -3440,6 +3459,8 @@ impl<'context> InlineFormattingContext<'context> {
         let mut items_after_clamp_point = Vec::new();
         let mut stopped_at_line_limit = false;
         let mut needs_float_fitting = !float_fit_trial;
+        let has_tabs = !iterator.prepared_content().tab_stops.is_empty();
+        let mut last_text_style = None;
         loop {
             if float_fit_trial && line_builder.float_refit().is_some() {
                 break;
@@ -3473,16 +3494,18 @@ impl<'context> InlineFormattingContext<'context> {
             let start_edges_before_transfer =
                 pending_leading_edges + item.margin_start + item.border_start + item.padding_start;
             line_builder.note_next_content(iterator.prepared_content(), &item);
-            item.place_tabs_at_line_position(iterator.prepared_content(), || {
-                line_builder.inline_position_of_next_content() + start_edges_before_transfer
-            });
+            if has_tabs {
+                item.place_tabs_at_line_position(iterator.prepared_content(), || {
+                    line_builder.inline_position_of_next_content() + start_edges_before_transfer
+                });
+            }
             if iterator.has_empty_inline_boxes() {
                 for empty_box in iterator.empty_inline_boxes_before_last_item() {
                     line_builder
                         .add_strut_of_empty_inline_box(empty_box.node, pending_leading_edges + empty_box.leading_edges);
                 }
-                if item.is_collapsible_whitespace
-                    || (item.type_ == inline_level_iterator::ItemType::Text && item.is_ascii_whitespace(self))
+                if item.type_ == inline_level_iterator::ItemType::Text
+                    && item.is_whitespace(self, iterator.prepared_content())
                 {
                     // NB: Preserved white space stays on the line, hanging off its end if it has to, so a box after
                     //     it comes after it on the line too.
@@ -3656,6 +3679,32 @@ impl<'context> InlineFormattingContext<'context> {
                         self.reset_parent_margin_state();
                     }
                 }
+                inline_level_iterator::ItemType::Ruby => {
+                    line_builder.prepare_to_append_inline_content();
+                    // https://drafts.csswg.org/css-ruby-1/#line-breaks
+                    // Whenever ruby breaks across lines, ruby annotations must stay with their respective ruby bases.
+                    // AD-HOC: Keep each pair intact until both levels can be fragmented at matching break points.
+                    if item.can_break_before
+                        || self
+                            .line_data()
+                            .line_boxes
+                            .last()
+                            .is_none_or(|line| self.line_is_empty_or_ends_in_whitespace_that_wraps(line))
+                    {
+                        line_builder.break_if_needed(iterator.unbreakable_run_inline_size(self, &item, false));
+                        line_builder.note_soft_wrap_opportunity();
+                    }
+                    if self.stops_at_line_clamp_point(line_builder, &mut state_at_clamp_point) {
+                        break;
+                    }
+                    if !line_builder.only_finds_line_breaks() {
+                        item.for_each_atomic_inline(&mut |node| {
+                            let insets = self.compute_inset(node);
+                            self.update_placed_atomic_inline(node, |placed| placed.with_in_flow_box_insets(insets));
+                        });
+                    }
+                    line_builder.append_ruby(item.take_ruby_column(), &item, iterator.prepared_content());
+                }
                 inline_level_iterator::ItemType::Element => {
                     line_builder.prepare_to_append_inline_content();
                     if shares_items || float_fit_trial {
@@ -3783,12 +3832,21 @@ impl<'context> InlineFormattingContext<'context> {
                     //     the measurements that decide where the line breaks, and then on the line it does join.
                     // NB: The item's start edges took the leading edges that collapsed whitespace left for it.
                     let start_edges = item.margin_start + item.border_start + item.padding_start;
-                    item.place_tabs_at_line_position(iterator.prepared_content(), || {
-                        line_builder.inline_position_of_next_content() + start_edges
-                    });
-                    let style = self.style(self.parent_node(item.node));
+                    if has_tabs {
+                        item.place_tabs_at_line_position(iterator.prepared_content(), || {
+                            line_builder.inline_position_of_next_content() + start_edges
+                        });
+                    }
+                    let style = match last_text_style {
+                        Some((node, style)) if node == item.node => style,
+                        _ => {
+                            let style = self.style(self.parent_node(item.node));
+                            last_text_style = Some((item.node, style));
+                            style
+                        }
+                    };
                     if style.text_wrap_mode() == text_wrap_mode::WRAP {
-                        let is_whitespace = item.is_collapsible_whitespace || item.is_ascii_whitespace(self);
+                        let is_whitespace = item.is_whitespace(self, iterator.prepared_content());
                         let line_ends_in_whitespace = self
                             .line_data()
                             .line_boxes
@@ -3881,6 +3939,7 @@ impl<'context> InlineFormattingContext<'context> {
                                 line_builder,
                                 iterator,
                                 &mut item,
+                                style,
                                 item_index,
                                 opportunity != TextItemWrapOpportunity::None,
                                 line_limit.as_mut(),
@@ -3906,9 +3965,11 @@ impl<'context> InlineFormattingContext<'context> {
                     if self.stops_at_line_clamp_point(line_builder, &mut state_at_clamp_point) {
                         break;
                     }
-                    item.place_tabs_at_line_position(iterator.prepared_content(), || {
-                        line_builder.inline_position_of_next_content() + start_edges
-                    });
+                    if has_tabs {
+                        item.place_tabs_at_line_position(iterator.prepared_content(), || {
+                            line_builder.inline_position_of_next_content() + start_edges
+                        });
+                    }
                     line_builder.append_text_item(&mut item, iterator.prepared_content(), style);
                 }
             }
@@ -4052,12 +4113,15 @@ impl<'context> InlineFormattingContext<'context> {
         let item_count = iterator.items().len();
         let start_item_index = resume.map_or(reused_item_count, |resume| resume.item_index.min(item_count));
         let shares_items = iterator.shares_items();
-        let skipped_atomic_inlines: Vec<Node> = if resume.is_some() && !shares_items {
-            iterator.items()[..start_item_index]
-                .iter()
-                .filter(|item| item.type_ == inline_level_iterator::ItemType::Element)
-                .map(|item| item.node)
-                .collect()
+        let atomic_inlines = |items: &[inline_level_iterator::Item]| {
+            let mut nodes = Vec::new();
+            for item in items {
+                item.for_each_atomic_inline(&mut |node| nodes.push(node));
+            }
+            nodes
+        };
+        let skipped_atomic_inlines = if resume.is_some() && !shares_items {
+            atomic_inlines(&iterator.items()[..start_item_index])
         } else {
             Vec::new()
         };
@@ -4333,12 +4397,7 @@ impl<'context> InlineFormattingContext<'context> {
                 Vec::new()
             };
             let unconsumed_atomic_inlines: Vec<Node> = if stopped_at_line_limit && !shares_items {
-                iterator
-                    .items()
-                    .iter()
-                    .filter(|item| item.type_ == inline_level_iterator::ItemType::Element)
-                    .map(|item| item.node)
-                    .collect()
+                atomic_inlines(iterator.items())
             } else {
                 Vec::new()
             };
@@ -5038,8 +5097,7 @@ impl FloatsBesideLine {
 }
 
 #[derive(Default)]
-pub(super) struct LinesWithoutLineBoxes {
-    breaks_at_every_opportunity: bool,
+struct LinesWithoutLineBoxes<const MIN_CONTENT: bool> {
     text_indentation: TextIndentation,
     greatest_inline_size: CssPixels,
     first_line: Option<FirstLineMaxContent>,
@@ -5053,10 +5111,9 @@ pub(super) struct LinesWithoutLineBoxes {
     floats_beside_line: FloatsBesideLine,
 }
 
-impl LinesWithoutLineBoxes {
-    fn indented_by(breaks_at_every_opportunity: bool, text_indentation: TextIndentation) -> Self {
+impl<const MIN_CONTENT: bool> LinesWithoutLineBoxes<MIN_CONTENT> {
+    fn indented_by(text_indentation: TextIndentation) -> Self {
         Self {
-            breaks_at_every_opportunity,
             text_indentation,
             ..Self::default()
         }
@@ -5092,7 +5149,7 @@ impl LinesWithoutLineBoxes {
     }
 
     fn breaks_before_next_fragment(&self) -> bool {
-        self.breaks_at_every_opportunity && self.has_fragments
+        MIN_CONTENT && self.has_fragments
     }
 
     fn start_line_if_empty(&mut self) {
@@ -5181,27 +5238,23 @@ impl LinesWithoutLineBoxes {
     }
 }
 
-struct ContentSizingLines {
-    lines: LinesWithoutLineBoxes,
+struct ContentSizingLines<const MIN_CONTENT: bool> {
+    lines: LinesWithoutLineBoxes<MIN_CONTENT>,
     pending_start_margin: CssPixels,
     pending_start_border: CssPixels,
     pending_start_padding: CssPixels,
     previous_text_item_breaks_between_graphemes: bool,
 }
 
-impl ContentSizingLines {
-    fn new(lines: LinesWithoutLineBoxes) -> Self {
+impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
+    fn new(text_indentation: TextIndentation) -> Self {
         Self {
-            lines,
+            lines: LinesWithoutLineBoxes::indented_by(text_indentation),
             pending_start_margin: CssPixels::default(),
             pending_start_border: CssPixels::default(),
             pending_start_padding: CssPixels::default(),
             previous_text_item_breaks_between_graphemes: false,
         }
-    }
-
-    fn measures_min_content(&self) -> bool {
-        self.lines.breaks_at_every_opportunity
     }
 
     fn append(
@@ -5210,6 +5263,7 @@ impl ContentSizingLines {
         items: &[inline_level_iterator::Item],
         prepared: &prepared_inline_content::PreparedInlineContent,
         index: usize,
+        text_style: Option<&StyleValues<'_>>,
     ) {
         let item = &items[index];
         if item.type_ == inline_level_iterator::ItemType::FloatingElement {
@@ -5230,7 +5284,7 @@ impl ContentSizingLines {
                     context.text_item_wrap_opportunity(
                         prepared,
                         item,
-                        context.style(context.parent_node(item.node)),
+                        *text_style.expect("a text item has a style"),
                         true,
                         remaining_items,
                         line_is_empty_or_ends_in_whitespace,
@@ -5246,7 +5300,7 @@ impl ContentSizingLines {
             self.pending_start_padding += item.padding_start;
             return;
         }
-        let content_inline_size = if self.measures_min_content() {
+        let content_inline_size = if MIN_CONTENT {
             item.min_content_inline_size().unwrap_or(item.inline_size)
         } else {
             item.inline_size
@@ -5284,7 +5338,7 @@ impl ContentSizingLines {
                     self.lines.append(border_box_inline_size, false, CssPixels::default());
                 }
             }
-            inline_level_iterator::ItemType::Element => {
+            inline_level_iterator::ItemType::Element | inline_level_iterator::ItemType::Ruby => {
                 self.lines
                     .append_atomic_inline(border_box_inline_size, item.can_break_before);
             }
@@ -5299,7 +5353,7 @@ impl ContentSizingLines {
                 )
             }
             inline_level_iterator::ItemType::Text => {
-                let style = context.style(context.parent_node(item.node));
+                let style = *text_style.expect("a text item has a style");
                 // https://drafts.csswg.org/css-text-3/#hanging
                 // Glyphs that conditionally hang are not taken into account when computing min-content sizes
                 // and any sizes derived thereof, but they are taken into account for max-content sizes and any sizes
@@ -5307,7 +5361,7 @@ impl ContentSizingLines {
                 let trailing_whitespace_inline_size = if matches!(
                     style.white_space_collapse(),
                     white_space_collapse::COLLAPSE | white_space_collapse::PRESERVE_BREAKS
-                ) || (self.measures_min_content()
+                ) || (MIN_CONTENT
                     && style.white_space_collapse() == white_space_collapse::PRESERVE
                     && style.text_wrap_mode() == text_wrap_mode::WRAP)
                 {
@@ -5316,25 +5370,24 @@ impl ContentSizingLines {
                 } else {
                     CssPixels::default()
                 };
-                // NB: Min-content breaks at every soft wrap opportunity, so content that ends in a soft hyphen ends
-                //     its line in a hyphen wherever the content after it can start a line. And min-content breaks
-                //     before every atomic inline that a line can break before, as append_atomic_inline() does.
-                let next_content = remaining_items.iter().find(|next| {
-                    !matches!(
-                        next.type_,
-                        inline_level_iterator::ItemType::InlineEdge
-                            | inline_level_iterator::ItemType::AbsolutelyPositionedElement
-                            | inline_level_iterator::ItemType::FloatingElement
-                    )
-                });
-                let breaks_after_item = next_content.is_some_and(|next| match next.type_ {
-                    inline_level_iterator::ItemType::Text | inline_level_iterator::ItemType::Element => {
-                        next.can_break_before
-                    }
-                    _ => false,
-                });
+                // Max-content never takes a soft wrap. Whether the text ends in space matters only
+                // when the entire advance can join a preceding sequence of trailing whitespace.
+                if !MIN_CONTENT {
+                    let joins_trailing_whitespace = border_box_inline_size == trailing_whitespace_inline_size
+                        && ((style.text_wrap_mode() == text_wrap_mode::WRAP && item.is_whitespace(context, prepared))
+                            || item.ends_in_ascii_space(context));
+                    self.lines.append(
+                        border_box_inline_size,
+                        joins_trailing_whitespace,
+                        trailing_whitespace_inline_size,
+                    );
+                    return;
+                }
+                // Min-content breaks at every soft wrap opportunity. Where the next content can
+                // start a line, a soft hyphen at the end of this item adds a visible hyphen.
+                let breaks_after_item = || inline_level_iterator::starts_line_content(remaining_items.iter());
                 if style.text_wrap_mode() == text_wrap_mode::WRAP {
-                    let is_whitespace = item.is_collapsible_whitespace || item.is_ascii_whitespace(context);
+                    let is_whitespace = item.is_whitespace(context, prepared);
                     let breaks_between_graphemes = !is_whitespace && breaks_between_graphemes(style);
                     let opportunity = if self.lines.breaks_before_next_fragment() {
                         let can_break_after_previous_grapheme_broken_item =
@@ -5364,7 +5417,7 @@ impl ContentSizingLines {
                             .append(border_box_inline_size, true, trailing_whitespace_inline_size);
                         return;
                     }
-                    if breaks_between_graphemes && self.measures_min_content() {
+                    if breaks_between_graphemes {
                         self.previous_text_item_breaks_between_graphemes = true;
                         self.append_text_broken_between_graphemes(
                             context,
@@ -5380,7 +5433,7 @@ impl ContentSizingLines {
                     if opportunity == TextItemWrapOpportunity::BeforeText {
                         self.lines.finish();
                     }
-                    if self.measures_min_content() && item.has_soft_wraps(prepared) {
+                    if item.has_soft_wraps(prepared) {
                         let text = context.pass.text_content(item.node);
                         let sizes = item.soft_wrap_segment_inline_sizes(
                             prepared,
@@ -5388,7 +5441,7 @@ impl ContentSizingLines {
                             style.letter_spacing().to_double() as f32,
                             style.word_spacing().to_double() as f32,
                             inline_level_iterator::soft_hyphen_hyphenates(style),
-                            breaks_after_item,
+                            breaks_after_item(),
                         );
                         let last_index = sizes.len() - 1;
                         for (index, size) in sizes.into_iter().enumerate() {
@@ -5415,7 +5468,7 @@ impl ContentSizingLines {
                 {
                     self.lines.finish();
                 }
-                let hyphen = if self.measures_min_content() && breaks_after_item {
+                let hyphen = if breaks_after_item() {
                     inline_level_iterator::hyphen_inline_size_after(context, prepared, item)
                 } else {
                     CssPixels::default()
@@ -5450,7 +5503,7 @@ impl ContentSizingLines {
                 item.margin_end,
             )
         };
-        if self.measures_min_content() {
+        if MIN_CONTENT {
             self.lines.note_float_on_line_of_its_own(margin_box_inline_size(
                 item.min_content_inline_size().unwrap_or(item.inline_size),
             ));

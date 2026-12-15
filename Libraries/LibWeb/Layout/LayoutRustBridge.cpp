@@ -37,9 +37,8 @@ static_assert(to_underlying(CSS::StyleGroupIndex::BoxValues) == RustFFI::STYLE_G
 
 // The element a reference that a graphics element's style carries names, as the style mirror's id index can answer for
 // it: the URL's decoded fragment, interned as the atom the element's id is indexed under.
-// `SVGGraphicsElement::resolve_url_to_element(CSS::URL const&)` takes the text after the first `#` of the URL as
-// written, with no base-URL resolution, so `url(other.svg#shape)` names `#shape` in this document. Reproduced here as
-// written.
+// The fragment is the text after the first `#` of the URL as written, with no base-URL resolution, so
+// `url(other.svg#shape)` names `#shape` in this document.
 // FIXME: Complete and use the entire URL, not just the fragment.
 static Optional<Utf16FlyString> svg_style_reference_fragment(Optional<CSS::URL> const& url)
 {
@@ -120,18 +119,6 @@ static RustFFI::FfiSvgAttributeFacts build_svg_attribute_facts(DOM::Element& dom
         facts.active_view_box = *active_view_box;
     }
     return facts;
-}
-
-void publish_element_scroll_offset(DOM::Element const& element)
-{
-    if (element.style_node_id().value() == 0)
-        return;
-    auto& document = const_cast<DOM::Document&>(element.document());
-    auto offset = element.scroll_offset({});
-    // Nothing has scrolled anything before a layout tree exists, so there is no offset to forget.
-    if (!document.layout_node_arena_if_created() && offset.is_zero())
-        return;
-    RustFFI::render_state_set_element_scroll_offset(document.layout_node_arena().host(), element.style_node_id().value(), offset);
 }
 
 // The publication is keyed by the element's style node rather than by a row, because an element that draws nothing

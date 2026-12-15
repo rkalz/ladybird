@@ -321,6 +321,28 @@ impl ReplacedIntrinsicSize {
         }
     }
 
+    fn for_marker(self, marker: ComputedValuesView<'_>) -> Self {
+        use super::replaced_sizing::{Fraction, SizeWithAspectRatio, run_default_sizing_algorithm};
+        let natural = if generated_content::marker_gradient(marker).is_some() {
+            SizeWithAspectRatio::default()
+        } else if self.width.is_some() && self.height.is_some() {
+            return self;
+        } else {
+            SizeWithAspectRatio {
+                width: self.width,
+                height: self.height,
+                aspect_ratio: self
+                    .aspect_ratio
+                    .map(|ratio| Fraction::of(ratio.numerator, ratio.denominator)),
+            }
+        };
+        // https://drafts.csswg.org/css-lists-3/#image-markers
+        // AD-HOC: CSS Lists specifies a 1em square. For compatibility, use half the marker font's ascent instead.
+        let side = CssPixels::nearest_value_for_f32(marker.font_ascent() / 2.0);
+        let concrete = run_default_sizing_algorithm(None, None, &natural, CssPixelSize::new(side, side));
+        Self::of_size((concrete.width, concrete.height))
+    }
+
     fn natural(natural_size: NaturalSize) -> Self {
         Self {
             width: natural_size.width.map(CssPixels::from_raw),
@@ -779,11 +801,14 @@ pub(crate) fn construction_facts_name_replaced_element(construction_facts: u32) 
 /// The [`ElementFact`]s of the principal box of an element whose published construction facts are `construction_facts`.
 pub(crate) fn construction_element_facts(construction_facts: u32) -> u8 {
     use crate::css::style::bridge::element_construction_fact as fact;
+    let mut facts = 0;
     if construction_facts & fact::IS_HTML_SELECT_ELEMENT != 0 {
-        ElementFact::IsHtmlSelectElement as u8
-    } else {
-        0
+        facts |= ElementFact::IsHtmlSelectElement as u8;
     }
+    if construction_facts & fact::IS_DROP_DOWN_SELECT_ELEMENT != 0 {
+        facts |= ElementFact::IsDropDownSelectElement as u8;
+    }
+    facts
 }
 
 pub(crate) fn has_element_fact(data: &NodeData, fact: ElementFact) -> bool {
@@ -1109,6 +1134,15 @@ impl<'pass> NodeFacts<'pass> {
 
     fn physical_replaced_content(&self) -> ReplacedContentFacts {
         let mut facts = self.zoomed_physical_replaced_content();
+        if self.data().kind.get() == NodeKind::ImageBox
+            && self.is_anonymous()
+            && let Some(parent) = self.parent_data()
+            && parent.kind.get() == NodeKind::ListItemMarkerBox
+            && let Some(marker) = self.parent_computed_values_view_if_styled()
+            && marker.content_keyword_is_normal()
+        {
+            facts.auto_content_size = facts.auto_content_size.for_marker(marker);
+        }
         // NB: The explicit intrinsic inner inline size already resolves against computed lengths, so it replaces the
         //     natural inline size after zoom, including the natural size that an <svg> root negotiates.
         if node_may_have_replaced_content_facts(self.data())
@@ -1299,6 +1333,11 @@ impl<'pass> NodeFacts<'pass> {
     /// Whether the box is a select element's own box.
     pub(crate) fn is_select_box(&self) -> bool {
         has_element_fact(self.data(), ElementFact::IsHtmlSelectElement)
+    }
+
+    /// A select box that renders as a drop-down box, showing its selected option's label next to a chevron icon.
+    pub(crate) fn is_drop_down_select_box(&self) -> bool {
+        has_element_fact(self.data(), ElementFact::IsDropDownSelectElement)
     }
 
     pub(crate) fn is_range_input_box(&self) -> bool {

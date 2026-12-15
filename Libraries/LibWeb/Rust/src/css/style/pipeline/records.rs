@@ -16,7 +16,7 @@ use super::super::*;
 use super::drive::DriveRecords;
 use super::traversal::InitialStyle;
 use super::write_once::WriteOnce;
-use crate::css::computed_values::{GroupSeed, GroupValueFacts, GroupValueLayout, LonghandID};
+use crate::css::computed_values::{GroupSeed, GroupValueFacts, LonghandID};
 use crate::css::style::installed_records::InstalledRecordID;
 use crate::css::style::memory_report::{MemoryOwner, MemoryReport};
 use crate::css::style_compute::RootFontReads;
@@ -47,7 +47,7 @@ const _: () = assert!((InstalledRecordID::MAX_SLOT as u64) < RecordHeader::SLOT_
 const _: () = assert!((InstalledRecordID::MAX_GENERATION as u64) <= u64::MAX >> RecordHeader::GENERATION_SHIFT);
 
 impl RecordHeader {
-    const DISPLAY_MASK: u64 = (1 << 13) - 1;
+    const DISPLAY_MASK: u64 = (1 << 14) - 1;
     const IMAGE_VALUES_SETTLED: u64 = 1 << 14;
     const HOLDS_IMAGE_VALUES: u64 = 1 << 15;
     const FLAGS_SHIFT: u32 = 16;
@@ -525,6 +525,16 @@ fn unpack_display(packed: u16) -> crate::css::display::FfiDisplay {
 }
 
 impl RecordFacts {
+    const IN_RUBY_CONTEXT: u16 = 1 << 13;
+
+    pub(super) fn in_ruby_context(&self) -> bool {
+        self.display & Self::IN_RUBY_CONTEXT != 0
+    }
+
+    pub(super) fn set_in_ruby_context(&mut self) {
+        self.display |= Self::IN_RUBY_CONTEXT;
+    }
+
     /// Whether the computed `animation-name` names any animation.
     const DECLARES_CSS_ANIMATIONS: u8 = 1 << 3;
     /// Whether the computed `transition-*` values make any longhand transitionable.
@@ -789,17 +799,7 @@ impl Record {
 
     /// The computed value of `longhand`.
     pub(in super::super) fn longhand(&self, longhand: LonghandID) -> &RetainedStyleValueData {
-        let groups = self.value_groups();
-        let property =
-            GroupValueLayout::get().resolved(longhand.property(), |property| self.longhand(LonghandID::new(property)));
-        let place = GroupValueLayout::get().place(LonghandID::new(property));
-        if let Some(field) = place.bit_field() {
-            return groups.style_bits().value(field);
-        }
-        crate::css::computed_values::value_at(
-            groups.group(crate::css::computed_values::StyleGroupIndex::new(place.group())),
-            place,
-        )
+        self.value_groups().value(longhand.property())
     }
 
     /// The value a group build reads for `property`: its recorded currentcolor-dependent specified
@@ -1050,6 +1050,7 @@ impl Record {
     /// The record of a style holding `value_of(property)` for each longhand, as a test makes one.
     #[cfg(test)]
     pub(crate) fn of_test_values(value_of: impl Fn(u16) -> RetainedStyleValueData) -> Self {
+        use crate::css::computed_values::GroupValueLayout;
         use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
         let defaults = crate::css::computed_values::DefaultGroups::default();
         crate::css::computed_values::with_default_seed(&defaults, |seed| {

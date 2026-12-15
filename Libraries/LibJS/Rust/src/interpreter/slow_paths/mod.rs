@@ -773,7 +773,8 @@ impl RuntimeFunctions for Runtime {
         instruction: &op::GetPrivateById,
         values: &mut op::GetPrivateByIdValues,
     ) -> SlowPathControl {
-        property_access::get_private_by_id(vm, pc, instruction, values)
+        let control = property_access::get_private_by_id(vm, pc, instruction, values);
+        feedback::record_cache_value_after(vm, control, instruction.cache, || values.dst)
     }
 
     fn put_private_by_id(
@@ -810,15 +811,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::InitObjectLiteralPropertyValues,
     ) -> SlowPathControl {
         property_access::init_object_literal_property(vm, pc, instruction, values)
-    }
-
-    fn cache_object_shape(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::CacheObjectShape,
-        values: &mut op::CacheObjectShapeValues,
-    ) -> SlowPathControl {
-        property_access::cache_object_shape(vm, pc, instruction, values)
     }
 
     fn new_object(vm: &Vm, pc: u32, instruction: &op::NewObject, values: &mut op::NewObjectValues) -> SlowPathControl {
@@ -937,24 +929,6 @@ impl RuntimeFunctions for Runtime {
     }
 
     // Bindings and environments: bindings.rs.
-
-    fn create_mutable_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::CreateMutableBinding,
-        values: &mut op::CreateMutableBindingValues,
-    ) -> SlowPathControl {
-        bindings::create_mutable_binding(vm, pc, instruction, values)
-    }
-
-    fn create_immutable_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::CreateImmutableBinding,
-        values: &mut op::CreateImmutableBindingValues,
-    ) -> SlowPathControl {
-        bindings::create_immutable_binding(vm, pc, instruction, values)
-    }
 
     fn create_lexical_environment(
         vm: &Vm,
@@ -1250,24 +1224,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::DeleteVariableValues,
     ) -> SlowPathControl {
         bindings::delete_variable(vm, pc, instruction, values)
-    }
-
-    fn typeof_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::TypeofBinding,
-        values: &mut op::TypeofBindingValues,
-    ) -> SlowPathControl {
-        bindings::typeof_binding(vm, pc, instruction, values)
-    }
-
-    fn verify_environment_coordinate(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::VerifyEnvironmentCoordinate,
-        values: &mut op::VerifyEnvironmentCoordinateValues,
-    ) -> SlowPathControl {
-        bindings::verify_environment_coordinate(vm, pc, instruction, values)
     }
 
     // Calls, functions and classes: calls.rs.

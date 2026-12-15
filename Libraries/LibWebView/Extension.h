@@ -177,12 +177,20 @@ struct ExtensionWebRequest {
     i64 parent_frame_id { -1 };
     // Whether a document of the background page of an extension, or of a frame in it, made the request.
     bool is_of_background_page { false };
+    // The child process that made the request, as the Hub knows it from the connection, if any.
+    Optional<u64> child_id_of_requester {};
 };
 
 // What a blocking webRequest listener asked for.
 struct ExtensionBlockingResponse {
     bool cancel { false };
     Optional<URL::URL> redirect_url;
+    // The body and the MIME type of the data: URL that redirect_url is, which answer the request in its place.
+    Optional<ByteBuffer> response_body;
+    ByteString response_content_type;
+    // Why the Hub passed over each data: URL that a listener gave, as the JSON of what the extension is told: a reason
+    // that the Hub names, the URL of the request, and its type.
+    Vector<String> refused_data_redirects;
     // The headers that replace those of the request, for onBeforeSendHeaders, or of the response, for
     // onHeadersReceived.
     Optional<Vector<HTTP::Header>> headers;
@@ -338,6 +346,8 @@ public:
     ExtensionActionAnswer handle_action_request(StringView namespace_name, StringView function_name, StringView arguments_json, ReadonlySpan<u64> tab_ids);
     // The name of the API of the extension's toolbar button, if it has one: action, browserAction or pageAction.
     Optional<String> action_namespace() const;
+    // The URL that runtime.setUninstallURL() set, which opens once the user removes the extension.
+    Optional<String> uninstall_url() const;
     // What the extension's toolbar button shows for the tab, or for any tab without values of its own.
     Optional<ExtensionActionState> action_state(Optional<u64> tab_id) const;
     Vector<u64> action_tabs() const;
@@ -418,7 +428,7 @@ public:
     void for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const&, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const&);
     // What the JSON answer of a blocking webRequest listener of the extension to the event of the request with the URL
     // asks for.
-    ExtensionBlockingResponse parse_blocking_response(StringView json, StringView event_name, URL::URL const& request_url) const;
+    ExtensionBlockingResponse parse_blocking_response(StringView json, StringView event_name, URL::URL const& request_url, StringView resource_type, Optional<URL::URL> const& document_url) const;
     bool uses_web_navigation() const { return m_uses_web_navigation; }
     // Whether the profile had no UUID for the extension before it loaded, so that runtime.onInstalled fires.
     bool is_new_to_profile() const { return m_is_new_to_profile; }
@@ -428,6 +438,10 @@ public:
     // the JSON of the event's arguments. The documents are those of the extension that are active, and it forgets the
     // listeners of any other.
     void for_each_web_navigation_recipient(StringView event_name, ExtensionNavigation const&, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, String arguments_json)> const&);
+    // Whether the parser start of the document of a navigation of the tab to the URL, which inherits its origin from the
+    // document with the principal URL if there is one, waits for the onCommitted listeners of the extension's documents,
+    // which are its active ones.
+    bool holds_parser_start(URL::URL const&, Optional<URL::URL> const& principal_url, u64 tab_id, ReadonlySpan<Web::HTML::CrossProcessId> documents);
     // Runs webNavigation.getFrame() or webNavigation.getAllFrames() for a document of the extension, with its arguments
     // as a JSON array, on the frames of all tabs. Gives the JSON of the result, or the error.
     ExtensionAPIAnswer handle_web_navigation_frames_request(StringView function_name, StringView arguments_json, ReadonlySpan<ExtensionFrame>) const;

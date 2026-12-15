@@ -1449,7 +1449,7 @@ pub struct Executable {
 }
 
 // NB: Every function that was called has these bytes.
-const _: () = assert!(size_of::<Executable>() == 200);
+const _: () = assert!(size_of::<Executable>() == 208);
 
 define_cell!(Executable, Other, external_memory_size: external_memory_size);
 
@@ -1640,6 +1640,7 @@ impl Executable {
             call_caches: Cell::new(core::ptr::null()),
             call_metadata: Cell::new(0),
             object_shape_caches: tables.slice((0..cache_counts.object_shape).map(|_| ObjectShapeCache::default())),
+            identifier_table: Cell::new(code.identifier_table.as_ptr().cast()),
         };
         Self {
             head,
@@ -1959,6 +1960,10 @@ impl Executable {
 
     pub fn identifier_table(&self) -> &[Utf16FlyString] {
         &self.code.identifier_table
+    }
+
+    pub fn binding_names(&self) -> &[crate::bytecode::operand::IdentifierTableIndex] {
+        self.code.binding_names()
     }
 
     pub fn string_table(&self) -> &[Utf16FlyString] {
@@ -2430,36 +2435,41 @@ fn dump_metadata(output: &mut Vec<u8>, executable: &Executable) {
             output.extend_from_slice(b"    ");
             let _ = write!(output, "{YELLOW}[{i}]{RESET} = ");
             output.extend_from_slice(CYAN.as_bytes());
-            if value.is_empty() {
-                output.extend_from_slice(b"<Empty>");
-            } else if value.is_boolean() {
-                let _ = write!(output, "Bool({})", value.as_bool());
-            } else if value.is_int32() {
-                let _ = write!(output, "Int32({})", value.as_i32());
-            } else if value.is_double() {
-                output.extend_from_slice(b"Double(");
-                append_double_formatted_like_ak(output, value.as_f64());
-                output.push(b')');
-            } else if value.is_bigint() {
-                output.extend_from_slice(b"BigInt(");
-                Utf16View::of_string(&value.as_bigint().to_utf16_string()).append_as_wtf8_to(output);
-                output.push(b')');
-            } else if value.is_string() {
-                output.extend_from_slice(b"String(\"");
-                Utf16View::of_string(&value.as_string().utf16_string()).append_as_wtf8_to(output);
-                output.extend_from_slice(b"\")");
-            } else if value.is_undefined() {
-                output.extend_from_slice(b"Undefined");
-            } else if value.is_null() {
-                output.extend_from_slice(b"Null");
-            } else {
-                output.extend_from_slice(b"Value(");
-                append_value_formatted_like_ak(output, value);
-                output.push(b')');
-            }
+            append_constant(output, value);
             output.extend_from_slice(RESET.as_bytes());
             output.push(b'\n');
         }
+    }
+}
+
+/// A constant with the name of its type, as dumps show it.
+pub(crate) fn append_constant(output: &mut Vec<u8>, value: Value) {
+    if value.is_empty() {
+        output.extend_from_slice(b"<Empty>");
+    } else if value.is_boolean() {
+        let _ = write!(output, "Bool({})", value.as_bool());
+    } else if value.is_int32() {
+        let _ = write!(output, "Int32({})", value.as_i32());
+    } else if value.is_double() {
+        output.extend_from_slice(b"Double(");
+        append_double_formatted_like_ak(output, value.as_f64());
+        output.push(b')');
+    } else if value.is_bigint() {
+        output.extend_from_slice(b"BigInt(");
+        Utf16View::of_string(&value.as_bigint().to_utf16_string()).append_as_wtf8_to(output);
+        output.push(b')');
+    } else if value.is_string() {
+        output.extend_from_slice(b"String(\"");
+        Utf16View::of_string(&value.as_string().utf16_string()).append_as_wtf8_to(output);
+        output.extend_from_slice(b"\")");
+    } else if value.is_undefined() {
+        output.extend_from_slice(b"Undefined");
+    } else if value.is_null() {
+        output.extend_from_slice(b"Null");
+    } else {
+        output.extend_from_slice(b"Value(");
+        append_value_formatted_like_ak(output, value);
+        output.push(b')');
     }
 }
 

@@ -38,7 +38,7 @@ use crate::html::focus::{
 };
 use crate::html::hyperlink::{creates_a_hyperlink, publish_image_map_areas_if_needed};
 use crate::html::input_state::{self, INPUT_FACT_HAS_SELECTABLE_TEXT};
-use crate::html::key_input::{InputEventsTarget, InputEventsTargetKind, is_text_entry_control};
+use crate::html::key_input::{InputEventsTarget, InputEventsTargetKind, active_input_events_target};
 use crate::html::press_targets::{PressTargetQuery, context_menu_url_token, press_target_query};
 use crate::html::text_control::{is_text_control, text_control_core, text_node};
 use crate::html::text_control_editing;
@@ -134,6 +134,9 @@ pub enum MouseSelectionStep {
     /// The default actions of a press of the primary button: focuses what it lands on and starts a selection there,
     /// by the characters, words or paragraphs of its click count. Answers whether a selection started.
     Press,
+    /// Focuses what a press of a touch or a pen lands on, as a press of the primary button of a mouse does, without
+    /// starting a selection.
+    FocusPress,
     /// Focuses what a press that opens a context menu lands on, and moves the caret there. Answers whether the
     /// document is still active and rendered.
     ContextMenuPress,
@@ -453,39 +456,15 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         );
     }
 
-    /// The focus candidate of the press at `point`, as EventHandler::focus_candidate_for_position() finds it.
+    /// The focus candidate of the press at `point`, see focus_candidate_inclusive_ancestor().
     fn focus_candidate_at(&mut self, point: CssPixelPoint) -> Option<NodeRef> {
         let hit_node = self.hit_node(point)?;
         focus_candidate_inclusive_ancestor(self.main_thread, hit_node)
     }
 
-    /// The InputEventsTarget of the document for `for_node`, as Document::active_input_events_target() gives it.
+    /// The InputEventsTarget of the document for `for_node`.
     fn active_input_events_target(&mut self, for_node: NodeRef) -> Option<InputEventsTarget> {
-        let focused_area = focused_area(self.document)?;
-        let is_within_focused_area = is_shadow_including_inclusive_descendant_of(for_node, focused_area);
-        let text_control = InputEventsTarget {
-            kind: InputEventsTargetKind::TextControl,
-            node: focused_area,
-        };
-        // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
-        //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
-        //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
-        if is_text_entry_control(focused_area) && is_within_focused_area {
-            return Some(text_control);
-        }
-        if is_editable_or_editing_host(self.main_thread, focused_area) {
-            let editing_host = InputEventsTarget {
-                kind: InputEventsTargetKind::EditingHost,
-                node: self.document,
-            };
-            if editing_host
-                .mouse_selection_scope(self.main_thread)
-                .is_some_and(|active| is_shadow_including_inclusive_descendant_of(for_node, active))
-            {
-                return Some(editing_host);
-            }
-        }
-        (is_text_control(&focused_area) && is_within_focused_area).then_some(text_control)
+        active_input_events_target(self.main_thread, self.document, Some(for_node))
     }
 
     fn set_user_selection(&mut self, anchor: (NodeRef, u32), focus: (NodeRef, u32), user_select: u8) {
@@ -653,6 +632,13 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
     }
 
     fn prepare_mouse_selection(&mut self, point: CssPixelPoint) -> Option<Caret> {
+        let (editable_hit_node_before_focus, editing_host_before_focus) = self.focus_for_press(point)?;
+        self.caret_position_for_mouse_selection(point, editable_hit_node_before_focus, editing_host_before_focus)
+    }
+
+    /// Focuses what a press at `point` lands on, or the viewport if nothing there takes the focus. Answers the node that
+    /// the press hit and its editing host, as they were before the focus moved, or None if the document has no layout.
+    fn focus_for_press(&mut self, point: CssPixelPoint) -> Option<(Option<NodeRef>, Option<NodeRef>)> {
         if !self.update_layout() {
             return None;
         }
@@ -704,7 +690,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
                 editable_hit_node_before_focus.filter(|_| focus_is_on_viewport),
             );
 
-        self.caret_position_for_mouse_selection(point, editable_hit_node_before_focus, editing_host_before_focus)
+        Some((editable_hit_node_before_focus, editing_host_before_focus))
     }
 
     fn caret_position_for_mouse_selection(
@@ -1238,7 +1224,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         // Selection driven through an input events target (a text control or editing host) is constrained to that
         // target's scope, so the selection keeps tracking the mouse after it leaves the target.
         let target = self.state.target();
-        let constraint_scope = target.and_then(|target| target.mouse_selection_scope(self.main_thread));
+        let constraint_scope = target.and_then(|target| target.mouse_selection_scope());
 
         // AD-HOC: The spec ends a selection that a user drags into a user-select: none element at that element's boundary.
         //         But over the empty part of an absolutely positioned user-select: none box, the selection stays as it is:
@@ -1824,6 +1810,10 @@ pub unsafe extern "C" fn rust_html_mouse_selection_step(
     let mut selector = MouseSelector::new(&mut main_thread, state, document);
     let answer = match step {
         MouseSelectionStep::Press => selector.press(input),
+        MouseSelectionStep::FocusPress => {
+            selector.focus_for_press(CssPixelPoint::from(input.point));
+            false
+        }
         MouseSelectionStep::ContextMenuPress => selector.context_menu_press(input),
         MouseSelectionStep::PreservedPressDragged => selector.preserved_press_dragged(input),
         MouseSelectionStep::PreservedPressReleased => {

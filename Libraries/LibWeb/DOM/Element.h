@@ -480,8 +480,6 @@ public:
     GC::Ref<CSS::CSSStyleProperties> style();
     GC::Ref<CSS::StylePropertyMap> attribute_style_map();
 
-    CSS::StyleScope& document_or_shadow_root_style_scope();
-
     [[nodiscard]] GC::Ptr<Element const> element_to_inherit_style_from(Optional<CSS::PseudoElement>) const;
 
     // NB: Empty if the steps threw.
@@ -714,9 +712,8 @@ public:
     void set_resize_observer_registrations(GC::Ref<GC::ForeignCell>);
 
     CSSPixelPoint scroll_offset(Optional<CSS::PseudoElement> type) const;
-    void store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
-    u8 last_relative_scroll_direction() const;
-    void set_last_relative_scroll_direction(u8);
+    // Returns whether the offset changed.
+    bool store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
 
     // https://html.spec.whatwg.org/multipage/dom.html#translation-mode
     // NB: libweb_rust works out the translation mode, see Rust/src/html/html_element.rs.
