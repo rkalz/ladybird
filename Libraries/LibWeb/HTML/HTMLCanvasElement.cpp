@@ -210,9 +210,9 @@ void HTMLCanvasElement::did_change_canvas_content()
     set_canvas_content_dirty();
     notify_capture_sources_about_changed_content();
 
-    // NB: The output bitmap of an ImageBitmapRenderingContext or GPUCanvasContext reaches the Compositor in the paint
+    // NB: The output bitmap of an ImageBitmapRenderingContext reaches the Compositor in the paint
     //     facts of the canvas, so the display list has to record the canvas again.
-    if (canvas_bitmap_renderer_context() || canvas_webgpu_context()) {
+    if (canvas_bitmap_renderer_context()) {
         Painting::push_canvas_paint_facts(*this);
         set_needs_repaint(InvalidateDisplayList::PaintCommands);
         return;
@@ -429,6 +429,13 @@ void HTMLCanvasElement::prepare_for_compositing()
 bool HTMLCanvasElement::has_webgpu_context() const
 {
     return m_context.has<GC::Ref<WebGPU::GPUCanvasContext>>();
+}
+
+void HTMLCanvasElement::did_present_webgpu_frame()
+{
+    notify_capture_sources_about_changed_content();
+    Painting::push_canvas_paint_facts(*this);
+    set_needs_repaint(InvalidateDisplayList::PaintCommands);
 }
 
 // Defined in Bindings/Rust/src/canvas_2d/exports.rs.

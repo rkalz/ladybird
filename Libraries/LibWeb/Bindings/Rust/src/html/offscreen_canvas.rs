@@ -687,7 +687,7 @@ impl OffscreenCanvas {
                 }
             }
             Some(Context::WebGPU(context)) => {
-                context.prepare_for_compositing();
+                crate::web_gpu::gpu_canvas_context::GPUCanvasContext::prepare_for_compositing(context);
                 None
             }
             None => None,

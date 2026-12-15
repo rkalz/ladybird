@@ -13,14 +13,14 @@ use ak::Utf16String;
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libgfx_rust::IntSize;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, Trace};
+use libjs_rust::api::{CellRoot, DeferGc, EmbedderCell, ForeignCellSlot, Gc, GcRefCell, Realm, Trace};
 use libwebgpu_wire::{
     Extent3D, SharedSurfaceId, TextureDesc, TextureDimension as WireTextureDimension,
     TextureFormat as WireTextureFormat, texture_usage,
 };
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::interface::{InterfaceCell, Ref};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrapped};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::Canvas;
@@ -31,7 +31,7 @@ use crate::web_gpu::gpu::GPUTextureFormat;
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_texture::{GPUTexture, GPUTextureDimension};
 
-const SWAPCHAIN_SLOT_COUNT: usize = 3;
+const SWAPCHAIN_SLOT_COUNT: usize = 4;
 
 unsafe extern "C" {
     fn web_gpu_create_iosurface_backing(
@@ -54,6 +54,8 @@ unsafe extern "C" {
     ) -> *mut c_void;
 
     fn web_gpu_refresh_frame_id(frame: *const c_void) -> *mut c_void;
+
+    fn web_gpu_canvas_did_present_frame(canvas_node: *mut c_void);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,6 +105,13 @@ impl CanvasTarget {
             Self::Offscreen(oc) => OffscreenCanvas::did_change_canvas_content(*oc),
         }
     }
+
+    fn did_present_frame(&self) {
+        match self {
+            Self::Element(canvas) => unsafe { web_gpu_canvas_did_present_frame(canvas.cell().as_ptr()) },
+            Self::Offscreen(oc) => OffscreenCanvas::did_change_canvas_content(*oc),
+        }
+    }
 }
 
 #[derive(Trace)]
@@ -140,6 +149,12 @@ struct CanvasContextState {
     next_slot: usize,
     #[gc(untraced)]
     presented_slot: Option<usize>,
+    #[gc(untraced)]
+    pending_present: Option<(usize, libwebgpu_wire::TextureId)>,
+    #[gc(untraced)]
+    in_flight_presents: u32,
+    #[gc(untraced)]
+    present_generation: u64,
     current_texture: Option<Ref<GPUTexture>>,
     current_slot: Option<usize>,
 }
@@ -273,6 +288,9 @@ impl GPUCanvasContext {
                 slots: Vec::new(),
                 next_slot: 0,
                 presented_slot: None,
+                pending_present: None,
+                in_flight_presents: 0,
+                present_generation: 0,
                 current_texture: None,
                 current_slot: None,
             }),
@@ -290,6 +308,9 @@ impl GPUCanvasContext {
                 slots: Vec::new(),
                 next_slot: 0,
                 presented_slot: None,
+                pending_present: None,
+                in_flight_presents: 0,
+                present_generation: 0,
                 current_texture: None,
                 current_slot: None,
             }),
@@ -346,15 +367,17 @@ impl GPUCanvasContext {
         st.slots = slots;
         st.next_slot = 0;
         st.presented_slot = None;
+        st.pending_present = None;
+        st.present_generation = st.present_generation.wrapping_add(1);
         drop(st);
 
-        self.canvas.did_change_content();
+        self.canvas.did_present_frame();
         Ok(())
     }
 
     pub(crate) fn unconfigure(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         self.unconfigure_internal(cx.vm());
-        self.canvas.did_change_content();
+        self.canvas.did_present_frame();
         Ok(())
     }
 
@@ -365,6 +388,8 @@ impl GPUCanvasContext {
         }
         st.current_slot = None;
         st.presented_slot = None;
+        st.pending_present = None;
+        st.present_generation = st.present_generation.wrapping_add(1);
         if let Some(ref cfg) = st.config
             && let Some(client) = cfg.device.live_client()
         {
@@ -436,8 +461,17 @@ impl GPUCanvasContext {
             );
             (libwebgpu_wire::TextureId::INVALID, None, true)
         } else if let Some(client) = dev.live_client() {
-            let idx = st.next_slot % st.slots.len();
-            st.next_slot = (idx + 1) % st.slots.len();
+            let slot_count = st.slots.len();
+            let pending_idx = st.pending_present.map(|(p, _)| p);
+            let mut idx = st.next_slot % slot_count;
+            for offset in 0..slot_count {
+                let cand = (st.next_slot + offset) % slot_count;
+                if Some(cand) != st.presented_slot && pending_idx != Some(cand) {
+                    idx = cand;
+                    break;
+                }
+            }
+            st.next_slot = (idx + 1) % slot_count;
             let surface_id = st.slots[idx].surface_id;
             let tid = client.create_canvas_texture(dev.id(), surface_id, &desc);
             (tid, Some(idx), !tid.is_valid())
@@ -464,21 +498,79 @@ impl GPUCanvasContext {
         Ok(texture)
     }
 
-    fn present_current_slot(&self, expire: bool, wait_for_gpu: bool) {
+    pub(crate) fn prepare_for_compositing(this: Ref<Self>) {
         let vm = libjs_rust::api::Vm::of_this_thread();
-        let mut st = self.state.borrow_mut(vm);
-        let Some(tex) = (if expire {
-            st.current_texture.take()
-        } else {
-            st.current_texture
-        }) else {
+        let mut st = this.state.borrow_mut(vm);
+        let Some(tex) = st.current_texture.take() else {
             return;
         };
-        let slot_idx = if expire {
-            st.current_slot.take()
+        let slot_idx = st.current_slot.take();
+        let async_job = if let (Some(idx), Some(cfg)) = (slot_idx, st.config.as_ref())
+            && idx < st.slots.len()
+            && tex.id().is_valid()
+            && !tex.is_destroyed()
+            && let Some(client) = cfg.device.live_client()
+        {
+            let device_id = cfg.device.id();
+            let realm = cfg.device.realm();
+            let tex_id = tex.id();
+            let surface_id = st.slots[idx].surface_id;
+            let expected_gen = st.present_generation;
+            st.pending_present = Some((idx, tex_id));
+            st.in_flight_presents += 1;
+            Some((client, device_id, realm, idx, tex_id, surface_id, expected_gen))
         } else {
-            st.current_slot
+            None
         };
+        drop(st);
+
+        if let Some((client, device_id, realm, idx, tex_id, surface_id, expected_gen)) = async_job {
+            let ctx_root: CellRoot<EmbedderCell<Wrapped<Self>>> = CellRoot::new(this);
+            client.present_canvas_texture(
+                device_id,
+                tex_id,
+                surface_id,
+                Box::new(move |ok| {
+                    let ctx = ctx_root.cell();
+                    crate::web_gpu::settle_in_webgpu_realm(realm, |vm| {
+                        let notify_canvas = {
+                            let mut st = ctx.state.borrow_mut(vm);
+                            st.in_flight_presents = st.in_flight_presents.saturating_sub(1);
+                            if ok && st.present_generation == expected_gen && idx < st.slots.len() {
+                                if st.pending_present == Some((idx, tex_id)) {
+                                    st.pending_present = None;
+                                }
+                                st.slots[idx].needs_cpu_sync = st.slots[idx].is_iosurface;
+                                // SAFETY: `st.slots[idx].frame` is a live `ImageFrameHandle`; `web_gpu_refresh_frame_id` returns a new
+                                // `DecodedImageFrame` with a fresh compositor cache ID sharing the same backing.
+                                let refreshed = unsafe { web_gpu_refresh_frame_id(st.slots[idx].frame.as_raw()) };
+                                if !refreshed.is_null() {
+                                    st.slots[idx].frame = unsafe { ImageFrameHandle::adopt(refreshed) };
+                                }
+                                st.presented_slot = Some(idx);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if notify_canvas {
+                            ctx.canvas.did_present_frame();
+                        }
+                    });
+                }),
+            );
+        }
+        tex.expire_canvas_texture();
+    }
+
+    fn sync_current_slot_for_readback(&self) {
+        let vm = libjs_rust::api::Vm::of_this_thread();
+        let mut st = self.state.borrow_mut(vm);
+        let Some(tex) = st.current_texture else {
+            return;
+        };
+        let slot_idx = st.current_slot;
+        let mut presented_updated = false;
         if let (Some(idx), Some(cfg)) = (slot_idx, st.config.as_ref())
             && idx < st.slots.len()
             && tex.id().is_valid()
@@ -486,9 +578,8 @@ impl GPUCanvasContext {
             && let Some(client) = cfg.device.live_client()
         {
             let surface_id = st.slots[idx].surface_id;
-            let effective_wait = wait_for_gpu || !st.slots[idx].is_iosurface;
-            if client.present_canvas_texture(cfg.device.id(), tex.id(), surface_id, effective_wait) {
-                st.slots[idx].needs_cpu_sync = !effective_wait;
+            if client.sync_canvas_surface_for_readback(cfg.device.id(), tex.id(), surface_id) {
+                st.slots[idx].needs_cpu_sync = false;
                 // SAFETY: `st.slots[idx].frame` is a live `ImageFrameHandle`; `web_gpu_refresh_frame_id` returns a new
                 // `DecodedImageFrame` with a fresh compositor cache ID sharing the same backing.
                 let refreshed = unsafe { web_gpu_refresh_frame_id(st.slots[idx].frame.as_raw()) };
@@ -496,31 +587,64 @@ impl GPUCanvasContext {
                     st.slots[idx].frame = unsafe { ImageFrameHandle::adopt(refreshed) };
                 }
                 st.presented_slot = Some(idx);
+                if st.pending_present.is_some_and(|(p, _)| p == idx) {
+                    st.pending_present = None;
+                }
+                presented_updated = true;
             }
         }
-        if expire {
-            tex.expire_canvas_texture();
+        drop(st);
+        if presented_updated {
+            self.canvas.did_present_frame();
         }
-    }
-
-    pub(crate) fn prepare_for_compositing(&self) {
-        self.present_current_slot(true, false);
     }
 
     pub(crate) fn snapshot_frame(&self) -> Option<ImageFrameHandle> {
-        self.present_current_slot(false, true);
+        self.sync_current_slot_for_readback();
         let vm = libjs_rust::api::Vm::of_this_thread();
-        let mut st = self.state.borrow_mut(vm);
-        let idx = st.presented_slot?;
-        if let Some(slot) = st.slots.get(idx)
-            && slot.needs_cpu_sync
-            && let Some(ref cfg) = st.config
-            && let Some(client) = cfg.device.live_client()
-            && client.present_canvas_texture(cfg.device.id(), libwebgpu_wire::TextureId::INVALID, slot.surface_id, true)
-        {
-            st.slots[idx].needs_cpu_sync = false;
+        let (frame, notify_canvas) = {
+            let mut st = self.state.borrow_mut(vm);
+            let mut notify_canvas = false;
+            if let Some((pending_idx, _pending_tex_id)) = st.pending_present.take() {
+                st.present_generation = st.present_generation.wrapping_add(1);
+                if pending_idx < st.slots.len()
+                    && let Some(ref cfg) = st.config
+                    && let Some(client) = cfg.device.live_client()
+                    && client.sync_canvas_surface_for_readback(
+                        cfg.device.id(),
+                        libwebgpu_wire::TextureId::INVALID,
+                        st.slots[pending_idx].surface_id,
+                    )
+                {
+                    st.slots[pending_idx].needs_cpu_sync = false;
+                    // SAFETY: `st.slots[pending_idx].frame` is a live `ImageFrameHandle`.
+                    let refreshed = unsafe { web_gpu_refresh_frame_id(st.slots[pending_idx].frame.as_raw()) };
+                    if !refreshed.is_null() {
+                        st.slots[pending_idx].frame = unsafe { ImageFrameHandle::adopt(refreshed) };
+                    }
+                    st.presented_slot = Some(pending_idx);
+                    notify_canvas = true;
+                }
+            }
+            let idx = st.presented_slot?;
+            if let Some(slot) = st.slots.get(idx)
+                && slot.needs_cpu_sync
+                && let Some(ref cfg) = st.config
+                && let Some(client) = cfg.device.live_client()
+                && client.sync_canvas_surface_for_readback(
+                    cfg.device.id(),
+                    libwebgpu_wire::TextureId::INVALID,
+                    slot.surface_id,
+                )
+            {
+                st.slots[idx].needs_cpu_sync = false;
+            }
+            (st.slots.get(idx).map(|s| s.frame.clone()), notify_canvas)
+        };
+        if notify_canvas {
+            self.canvas.did_present_frame();
         }
-        st.slots.get(idx).map(|s| s.frame.clone())
+        frame
     }
 
     pub(crate) fn raw_frame(&self) -> *const c_void {
@@ -539,6 +663,8 @@ impl GPUCanvasContext {
         }
         st.current_slot = None;
         st.presented_slot = None;
+        st.pending_present = None;
+        st.present_generation = st.present_generation.wrapping_add(1);
     }
 
     pub(crate) fn set_size(&self, new_size: IntSize) {
@@ -549,6 +675,8 @@ impl GPUCanvasContext {
         }
         st.current_slot = None;
         st.presented_slot = None;
+        st.pending_present = None;
+        st.present_generation = st.present_generation.wrapping_add(1);
         if st.size == new_size {
             return;
         }
@@ -584,7 +712,7 @@ pub extern "C" fn web_gpu_canvas_context_prepare_snapshot(context: &InterfaceCel
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_gpu_canvas_context_prepare_for_compositing(context: &InterfaceCell) {
-    context.object::<GPUCanvasContext>().prepare_for_compositing();
+    GPUCanvasContext::prepare_for_compositing(context.object::<GPUCanvasContext>());
 }
 
 #[unsafe(no_mangle)]

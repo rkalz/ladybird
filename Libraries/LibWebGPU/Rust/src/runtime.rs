@@ -146,6 +146,7 @@ enum CommandBufferRecord {
     Valid {
         device_id: DeviceId,
         encoded: EncodedCommandBuffer,
+        validated_submit_epoch: Option<u64>,
     },
     Invalid {
         device_id: DeviceId,
@@ -365,6 +366,7 @@ struct ClientTable {
     query_sets: HashMap<QuerySetId, QuerySetRecord>,
     slabs: HashMap<SlabId, Arc<Mutex<SharedSlabMapping>>>,
     shared_surfaces: HashMap<SharedSurfaceId, SharedSurfaceRecord>,
+    submit_state_epoch: u64,
 }
 
 struct RuntimeInner {
@@ -1198,21 +1200,42 @@ fn wgpu_error_to_payload(err: wgpu::Error) -> GpuErrorPayload {
     }
 }
 
-/// Run a synchronous `wgpu::Device` closure inside temporary `wgpu` error scopes so any
-/// `wgpu-core` validation/OOM/internal error is returned directly as `Err(GpuErrorPayload)`.
-fn run_scoped_wgpu_op<T>(device: &wgpu::Device, op: impl FnOnce() -> T) -> Result<T, GpuErrorPayload> {
-    let int_guard = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let oom_guard = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let val_guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+thread_local! {
+    static SCOPED_WGPU_ERROR: std::cell::RefCell<Option<Option<GpuErrorPayload>>> = const { std::cell::RefCell::new(None) };
+    static SLAB_COPY_SCRATCH: std::cell::RefCell<[u8; 65536]> = const { std::cell::RefCell::new([0u8; 65536]) };
+}
 
+struct ScopedErrorGuard {
+    prev: Option<Option<GpuErrorPayload>>,
+}
+
+impl ScopedErrorGuard {
+    fn enter() -> Self {
+        let prev = SCOPED_WGPU_ERROR.with(|slot| slot.borrow_mut().replace(None));
+        Self { prev }
+    }
+
+    fn take_error(&self) -> Option<GpuErrorPayload> {
+        SCOPED_WGPU_ERROR.with(|slot| slot.borrow_mut().as_mut().and_then(Option::take))
+    }
+}
+
+impl Drop for ScopedErrorGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        SCOPED_WGPU_ERROR.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Run a synchronous `wgpu::Device` closure while intercepting synchronous `wgpu-core` errors via
+/// thread-local scoped capture on `on_uncaptured_error`, avoiding per-op `push_error_scope` + `block_on`.
+fn run_scoped_wgpu_op<T>(_device: &wgpu::Device, op: impl FnOnce() -> T) -> Result<T, GpuErrorPayload> {
+    let guard = ScopedErrorGuard::enter();
     let value = op();
-
-    let val_err = pollster::block_on(val_guard.pop());
-    let oom_err = pollster::block_on(oom_guard.pop());
-    let int_err = pollster::block_on(int_guard.pop());
-
-    if let Some(err) = val_err.or(oom_err).or(int_err) {
-        return Err(wgpu_error_to_payload(err));
+    if let Some(err) = guard.take_error() {
+        return Err(err);
     }
     Ok(value)
 }
@@ -1663,6 +1686,20 @@ impl WebGpuRuntime {
         let inner_for_err = Arc::clone(&self.inner);
         device.on_uncaptured_error(Arc::new(move |err| {
             let payload = wgpu_error_to_payload(err);
+            let uncaptured = SCOPED_WGPU_ERROR.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                if let Some(ref mut target) = *borrow {
+                    if target.is_none() {
+                        *target = Some(payload);
+                    }
+                    None
+                } else {
+                    Some(payload)
+                }
+            });
+            let Some(payload) = uncaptured else {
+                return;
+            };
             let (ev, sink) = {
                 let mut guard = inner_for_err.lock().unwrap();
                 let ev = guard.record_device_error(client_id, device_id, payload);
@@ -1779,7 +1816,11 @@ impl WebGpuRuntime {
                 return;
             };
             if dev.is_lost {
-                guard.clients.entry(client_id).or_default().buffers.insert(
+                let client = guard.clients.entry(client_id).or_default();
+                if mapped_at_creation {
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                }
+                client.buffers.insert(
                     buffer_id,
                     BufferRecord::Invalid {
                         device_id,
@@ -1798,7 +1839,11 @@ impl WebGpuRuntime {
         if mapped_at_creation && !size.is_multiple_of(4) {
             let ev = {
                 let mut guard = self.inner.lock().unwrap();
-                guard.clients.entry(client_id).or_default().buffers.insert(
+                let client = guard.clients.entry(client_id).or_default();
+                if mapped_at_creation {
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                }
+                client.buffers.insert(
                     buffer_id,
                     BufferRecord::Invalid {
                         device_id,
@@ -1821,7 +1866,11 @@ impl WebGpuRuntime {
         if let Err(reason) = validate_buffer_usage_flags(usage) {
             let ev = {
                 let mut guard = self.inner.lock().unwrap();
-                guard.clients.entry(client_id).or_default().buffers.insert(
+                let client = guard.clients.entry(client_id).or_default();
+                if mapped_at_creation {
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                }
+                client.buffers.insert(
                     buffer_id,
                     BufferRecord::Invalid {
                         device_id,
@@ -1845,7 +1894,11 @@ impl WebGpuRuntime {
             let msg = format!("Buffer size ({size}) exceeds device maxBufferSize ({max_buffer_size})");
             let ev = {
                 let mut guard = self.inner.lock().unwrap();
-                guard.clients.entry(client_id).or_default().buffers.insert(
+                let client = guard.clients.entry(client_id).or_default();
+                if mapped_at_creation {
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                }
+                client.buffers.insert(
                     buffer_id,
                     BufferRecord::Invalid {
                         device_id,
@@ -1870,7 +1923,11 @@ impl WebGpuRuntime {
             let mut guard = self.inner.lock().unwrap();
             if let Err(quota_err) = guard.quotas.try_reserve_gpu_bytes(client_id, device_id, size) {
                 let msg = quota_err.describe();
-                guard.clients.entry(client_id).or_default().buffers.insert(
+                let client = guard.clients.entry(client_id).or_default();
+                if mapped_at_creation {
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                }
+                client.buffers.insert(
                     buffer_id,
                     BufferRecord::Invalid {
                         device_id,
@@ -1914,7 +1971,11 @@ impl WebGpuRuntime {
                 } else {
                     ServerBufferMapState::Unmapped
                 };
-                guard.clients.entry(client_id).or_default().buffers.insert(
+                let client = guard.clients.entry(client_id).or_default();
+                if mapped_at_creation {
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                }
+                client.buffers.insert(
                     buffer_id,
                     BufferRecord::Valid(ValidBuffer {
                         device_id,
@@ -1931,7 +1992,11 @@ impl WebGpuRuntime {
                 let ev = {
                     let mut guard = self.inner.lock().unwrap();
                     guard.quotas.release_gpu_bytes(client_id, device_id, size);
-                    guard.clients.entry(client_id).or_default().buffers.insert(
+                    let client = guard.clients.entry(client_id).or_default();
+                if mapped_at_creation {
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                }
+                client.buffers.insert(
                         buffer_id,
                         BufferRecord::Invalid {
                             device_id,
@@ -2115,18 +2180,17 @@ impl WebGpuRuntime {
                             ))
                         } else {
                             let generation = map_gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
-                            if let Some(BufferRecord::Valid(vb_mut)) = guard
-                                .clients
-                                .get_mut(&client_id)
-                                .and_then(|c| c.buffers.get_mut(&buffer_id))
-                            {
-                                vb_mut.map_state = ServerBufferMapState::Pending {
-                                    request_id,
-                                    generation,
-                                    mode,
-                                    offset,
-                                    size,
-                                };
+                            if let Some(client) = guard.clients.get_mut(&client_id) {
+                                client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                                if let Some(BufferRecord::Valid(vb_mut)) = client.buffers.get_mut(&buffer_id) {
+                                    vb_mut.map_state = ServerBufferMapState::Pending {
+                                        request_id,
+                                        generation,
+                                        mode,
+                                        offset,
+                                        size,
+                                    };
+                                }
                             }
                             Ok((
                                 dev_id,
@@ -2318,6 +2382,7 @@ impl WebGpuRuntime {
                 ServerBufferMapState::Pending { request_id, .. } => {
                     vb.map_generation.fetch_add(1, Ordering::SeqCst);
                     vb.map_state = ServerBufferMapState::Unmapped;
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
                     wgpu_to_unmap = Some(PendingUnmap {
                         buffer: vb.buffer.clone(),
                         mode: 0,
@@ -2337,6 +2402,7 @@ impl WebGpuRuntime {
                 ServerBufferMapState::Mapped { mode, offset, size } => {
                     vb.map_generation.fetch_add(1, Ordering::SeqCst);
                     vb.map_state = ServerBufferMapState::Unmapped;
+                    client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
                     let was_mapped_at_creation = vb.mapped_at_creation_pending_unmap;
                     vb.mapped_at_creation_pending_unmap = false;
                     let needs_queue_flush = was_mapped_at_creation && (buf_usage & buffer_usage::MAP_WRITE) == 0;
@@ -2417,6 +2483,7 @@ impl WebGpuRuntime {
                 && let Some(rec) = client.buffers.get_mut(&buffer_id)
                 && let BufferRecord::Valid(vb) = rec
             {
+                client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
                 let dev_id = vb.device_id;
                 if let ServerBufferMapState::Pending { request_id, .. } = vb.map_state {
                     vb.map_generation.fetch_add(1, Ordering::SeqCst);
@@ -4054,6 +4121,7 @@ impl WebGpuRuntime {
         if let Some(rec) = client.textures.get_mut(&texture_id)
             && let TextureRecord::Valid(vt) = rec
         {
+            client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
             let device_id = vt.device_id;
             let bytes = vt.byte_size;
             vt.texture.destroy();
@@ -5391,12 +5459,11 @@ impl WebGpuRuntime {
 
     pub fn destroy_query_set(&self, client_id: ClientId, query_set_id: QuerySetId) {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(rec) = guard
-            .clients
-            .get_mut(&client_id)
-            .and_then(|c| c.query_sets.get_mut(&query_set_id))
+        if let Some(client) = guard.clients.get_mut(&client_id)
+            && let Some(rec) = client.query_sets.get_mut(&query_set_id)
             && matches!(rec, QuerySetRecord::Valid { .. })
         {
+            client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
             *rec = QuerySetRecord::Destroyed;
         }
     }
@@ -5410,7 +5477,7 @@ impl WebGpuRuntime {
     ) {
         let ev = {
             let mut guard = self.inner.lock().unwrap();
-            let validation_err = {
+            let (validation_err, validated_submit_epoch) = {
                 let Some(client) = guard.clients.get(&client_id) else {
                     return;
                 };
@@ -5418,21 +5485,37 @@ impl WebGpuRuntime {
                     return;
                 };
                 if dev.is_lost {
-                    None
+                    (None, None)
                 } else if let Some(ref enc_err) = encoded.encoder_validation_error {
-                    Some(GpuErrorPayload {
-                        kind: GpuErrorKind::Validation,
-                        message: enc_err.clone(),
-                    })
-                } else {
-                    Self::prevalidate_command_buffer(
-                        client,
-                        device_id,
-                        &encoded,
-                        dev.limits.max_compute_workgroups_per_dimension,
-                        false,
+                    (
+                        Some(GpuErrorPayload {
+                            kind: GpuErrorKind::Validation,
+                            message: enc_err.clone(),
+                        }),
+                        None,
                     )
-                    .err()
+                } else if Self::prevalidate_command_buffer(
+                    client,
+                    device_id,
+                    &encoded,
+                    dev.limits.max_compute_workgroups_per_dimension,
+                    true,
+                )
+                .is_ok()
+                {
+                    (None, Some(client.submit_state_epoch))
+                } else {
+                    (
+                        Self::prevalidate_command_buffer(
+                            client,
+                            device_id,
+                            &encoded,
+                            dev.limits.max_compute_workgroups_per_dimension,
+                            false,
+                        )
+                        .err(),
+                        None,
+                    )
                 }
             };
 
@@ -5447,9 +5530,14 @@ impl WebGpuRuntime {
                 );
                 guard.record_device_error(client_id, device_id, err)
             } else {
-                client
-                    .command_buffers
-                    .insert(command_buffer_id, CommandBufferRecord::Valid { device_id, encoded });
+                client.command_buffers.insert(
+                    command_buffer_id,
+                    CommandBufferRecord::Valid {
+                        device_id,
+                        encoded,
+                        validated_submit_epoch,
+                    },
+                );
                 None
             }
         };
@@ -5519,17 +5607,20 @@ impl WebGpuRuntime {
                             let nz_size = NonZeroU64::new(*size).unwrap();
                             if let Some(mut view) = wgpu_queue.write_buffer_with(&vb.buffer, *buffer_offset, nz_size) {
                                 let slab_guard = slab.lock().unwrap();
-                                let mut scratch = [0u8; 65536];
-                                let mut written = 0usize;
-                                let total = *size as usize;
-                                while written < total {
-                                    let n = (total - written).min(scratch.len());
-                                    slab_guard
-                                        .copy_to(*slab_offset as usize + written, &mut scratch[..n])
-                                        .map_err(str::to_owned)?;
-                                    view.slice(written..written + n).copy_from_slice(&scratch[..n]);
-                                    written += n;
-                                }
+                                SLAB_COPY_SCRATCH.with(|scratch_cell| {
+                                    let mut scratch = scratch_cell.borrow_mut();
+                                    let mut written = 0usize;
+                                    let total = *size as usize;
+                                    while written < total {
+                                        let n = (total - written).min(scratch.len());
+                                        slab_guard
+                                            .copy_to(*slab_offset as usize + written, &mut scratch[..n])
+                                            .map_err(str::to_owned)?;
+                                        view.slice(written..written + n).copy_from_slice(&scratch[..n]);
+                                        written += n;
+                                    }
+                                    Ok::<(), String>(())
+                                })?;
                             } else {
                                 let mut tmp = vec![0u8; *size as usize];
                                 slab.lock()
@@ -5624,7 +5715,7 @@ impl WebGpuRuntime {
             // Per W3C WebGPU §16.1: if ANY command buffer in `submit(commandBuffers)` fails validation,
             // the ENTIRE `submit()` call is a no-op and records a validation error, while ALL passed
             // command buffers become consumed.
-            let mut resolved_cbs: Vec<EncodedCommandBuffer> =
+            let mut resolved_cbs: Vec<(EncodedCommandBuffer, Option<u64>)> =
                 Vec::with_capacity(batch.command_buffers.len() + batch.command_buffer_ids.len());
             let mut submit_validation_err: Option<GpuErrorPayload> = None;
 
@@ -5639,8 +5730,9 @@ impl WebGpuRuntime {
                         Some(CommandBufferRecord::Valid {
                             device_id: cb_dev,
                             encoded,
+                            validated_submit_epoch,
                         }) if cb_dev == device_id => {
-                            resolved_cbs.push(encoded);
+                            resolved_cbs.push((encoded, validated_submit_epoch));
                         }
                         Some(CommandBufferRecord::Valid { .. }) => {
                             if submit_validation_err.is_none() {
@@ -5686,19 +5778,23 @@ impl WebGpuRuntime {
                 }
             }
             for cb in &batch.command_buffers {
-                resolved_cbs.push(cb.clone());
+                resolved_cbs.push((cb.clone(), None));
             }
 
             if !resolved_cbs.is_empty() || submit_validation_err.is_some() {
                 if submit_validation_err.is_none() {
                     let client = guard.clients.get(&client_id).unwrap();
-                    for cb in &resolved_cbs {
+                    let current_epoch = client.submit_state_epoch;
+                    for (cb, validated_epoch) in &resolved_cbs {
                         if let Some(enc_err) = &cb.encoder_validation_error {
                             submit_validation_err = Some(GpuErrorPayload {
                                 kind: GpuErrorKind::Validation,
                                 message: enc_err.clone(),
                             });
                             break;
+                        }
+                        if *validated_epoch == Some(current_epoch) {
+                            continue;
                         }
                         if let Err(err) =
                             Self::prevalidate_command_buffer(client, device_id, cb, max_workgroups_per_dim, true)
@@ -5716,15 +5812,15 @@ impl WebGpuRuntime {
                 } else {
                     // Apple Metal enforces a 1,024-slot semaphore on uncommitted MTLCommandBuffers per queue, and
                     // `wgpu-core` opens one MTLCommandBuffer per pass. Chunking at 512 commands keeps normal batches
-                    // single-submit while preventing multi-thousand-pass batches from deadlocking Metal's queue.
+                    // single-submit while pipelining multi-chunk batches so at most 1 chunk is in flight at a time.
                     const MAX_COMMANDS_PER_HAL_ENCODER: usize = 512;
-                    let total_cmds: usize = resolved_cbs.iter().map(|cb| cb.commands.len()).sum();
+                    let total_cmds: usize = resolved_cbs.iter().map(|(cb, _)| cb.commands.len()).sum();
                     let client = guard.clients.get(&client_id).unwrap();
 
                     let sub_res = run_scoped_wgpu_op(&wgpu_dev, || {
                         if total_cmds <= MAX_COMMANDS_PER_HAL_ENCODER {
                             let mut compiled_cbs = Vec::with_capacity(resolved_cbs.len());
-                            for cb in &resolved_cbs {
+                            for (cb, _) in &resolved_cbs {
                                 compiled_cbs.push(Self::encode_command_slice(
                                     client,
                                     &wgpu_dev,
@@ -5734,27 +5830,29 @@ impl WebGpuRuntime {
                             }
                             wgpu_queue.submit(compiled_cbs);
                         } else {
-                            let total_chunks: usize = resolved_cbs
-                                .iter()
-                                .map(|cb| cb.commands.len().div_ceil(MAX_COMMANDS_PER_HAL_ENCODER).max(1))
-                                .sum();
-                            let mut chunk_idx = 0usize;
-                            for cb in &resolved_cbs {
+                            let mut prev_sub: Option<wgpu::SubmissionIndex> = None;
+                            for (cb, _) in &resolved_cbs {
                                 if cb.commands.is_empty() {
                                     let wgpu_cb = Self::encode_command_slice(client, &wgpu_dev, &cb.label, &[]);
-                                    wgpu_queue.submit(std::iter::once(wgpu_cb));
-                                    chunk_idx += 1;
-                                    if chunk_idx < total_chunks {
-                                        let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
+                                    if let Some(sub) = prev_sub.take() {
+                                        let _ = wgpu_dev.poll(wgpu::PollType::Wait {
+                                            submission_index: Some(sub),
+                                            timeout: None,
+                                        });
                                     }
+                                    prev_sub = wgpu_queue.submit(std::iter::once(wgpu_cb));
+                                    let _ = wgpu_dev.poll(wgpu::PollType::Poll);
                                 } else {
                                     for chunk in cb.commands.chunks(MAX_COMMANDS_PER_HAL_ENCODER) {
                                         let wgpu_cb = Self::encode_command_slice(client, &wgpu_dev, &cb.label, chunk);
-                                        wgpu_queue.submit(std::iter::once(wgpu_cb));
-                                        chunk_idx += 1;
-                                        if chunk_idx < total_chunks {
-                                            let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
+                                        if let Some(sub) = prev_sub.take() {
+                                            let _ = wgpu_dev.poll(wgpu::PollType::Wait {
+                                                submission_index: Some(sub),
+                                                timeout: None,
+                                            });
                                         }
+                                        prev_sub = wgpu_queue.submit(std::iter::once(wgpu_cb));
+                                        let _ = wgpu_dev.poll(wgpu::PollType::Poll);
                                     }
                                 }
                             }

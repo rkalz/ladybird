@@ -8,6 +8,7 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
+#include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/WebGPU/GPUCanvasContext.h>
 #include <unistd.h>
 
@@ -27,6 +28,7 @@ void web_gpu_canvas_context_set_size(void* context, i32 width, i32 height);
 Gfx::DecodedImageFrame* web_gpu_create_iosurface_backing(i32 width, i32 height, bool is_bgra, bool premultiplied, u32* out_mach_port, u32* out_bytes_per_row);
 Gfx::DecodedImageFrame* web_gpu_create_shm_backing(i32 width, i32 height, bool is_bgra, bool premultiplied, i32* out_fd, size_t* out_byte_len, u32* out_bytes_per_row);
 Gfx::DecodedImageFrame* web_gpu_refresh_frame_id(Gfx::DecodedImageFrame const* frame);
+void web_gpu_canvas_did_present_frame(Web::DOM::Node* canvas_node);
 }
 
 Gfx::DecodedImageFrame const* GPUCanvasContext::frame() const
@@ -125,6 +127,13 @@ Gfx::DecodedImageFrame* web_gpu_refresh_frame_id(Gfx::DecodedImageFrame const* f
     if (!frame)
         return nullptr;
     return new Gfx::DecodedImageFrame { frame->with_new_id() };
+}
+
+extern "C" void web_gpu_canvas_did_present_frame(Web::DOM::Node* canvas_node)
+{
+    if (!canvas_node)
+        return;
+    static_cast<Web::HTML::HTMLCanvasElement&>(*canvas_node).did_present_webgpu_frame();
 }
 
 }
