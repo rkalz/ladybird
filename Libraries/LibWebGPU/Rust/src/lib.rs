@@ -1258,4 +1258,128 @@ mod tests {
         rt.destroy_texture(client, tex_id);
         rt.remove_client(client);
     }
+
+    #[test]
+    fn submit_batch_does_not_deadlock_when_firing_user_closures() {
+        let collector = Arc::new(EventCollector::default());
+        let rt = WebGpuRuntime::new(collector.sink());
+        let client = ClientId(203);
+        let adapter_id = AdapterId(1);
+        if rt
+            .request_adapter(client, adapter_id, PowerPreference::HighPerformance, false)
+            .is_none()
+        {
+            return;
+        }
+        let dev_id = DeviceId(1);
+        let q_id = QueueId(1);
+        rt.request_device(client, adapter_id, dev_id, q_id, "submit_deadlock", &[], &[])
+            .unwrap();
+
+        let src_buf = BufferId(1);
+        let dst_buf = BufferId(2);
+        rt.create_buffer(
+            client,
+            dev_id,
+            src_buf,
+            "src",
+            64,
+            buffer_usage::COPY_SRC | buffer_usage::COPY_DST,
+            false,
+        );
+        rt.create_buffer(
+            client,
+            dev_id,
+            dst_buf,
+            "dst",
+            64,
+            buffer_usage::COPY_DST | buffer_usage::MAP_READ,
+            false,
+        );
+
+        let slab_id = SlabId(1);
+        let write_slab = AnonymousBuffer::create(64).unwrap();
+        write_slab.map_read_write().unwrap().copy_from(0, &[9u8; 64]).unwrap();
+        rt.register_shared_slab(client, slab_id, &write_slab, false).unwrap();
+
+        rt.submit_batch(
+            client,
+            q_id,
+            &SubmitBatch {
+                writes: vec![QueuedWriteOp::FromSlab {
+                    buffer_id: src_buf,
+                    buffer_offset: 0,
+                    slab_id,
+                    slab_offset: 0,
+                    size: 64,
+                }],
+                command_buffers: vec![EncodedCommandBuffer {
+                    label: "copy".to_owned(),
+                    encoder_validation_error: None,
+                    commands: vec![EncodedGpuCmd::CopyBufferToBuffer {
+                        src: src_buf,
+                        src_offset: 0,
+                        dst: dst_buf,
+                        dst_offset: 0,
+                        size: 64,
+                    }],
+                }],
+                command_buffer_ids: Vec::new(),
+            },
+        );
+        rt.on_submitted_work_done(client, 9101, q_id);
+        rt.map_buffer_async(client, 9102, dst_buf, map_mode::READ, 0, 64, None);
+
+        // Give the GPU a moment to finish so the next `Queue::submit` fires pending `UserClosures` inline.
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Submit both a command buffer and a write-only batch; neither must deadlock on `self.inner`.
+        rt.submit_batch(
+            client,
+            q_id,
+            &SubmitBatch {
+                writes: Vec::new(),
+                command_buffers: vec![EncodedCommandBuffer {
+                    label: "followup".to_owned(),
+                    encoder_validation_error: None,
+                    commands: Vec::new(),
+                }],
+                command_buffer_ids: Vec::new(),
+            },
+        );
+        rt.submit_batch(
+            client,
+            q_id,
+            &SubmitBatch {
+                writes: vec![QueuedWriteOp::FromSlab {
+                    buffer_id: src_buf,
+                    buffer_offset: 0,
+                    slab_id,
+                    slab_offset: 0,
+                    size: 16,
+                }],
+                command_buffers: Vec::new(),
+                command_buffer_ids: Vec::new(),
+            },
+        );
+
+        collector.wait_for(|evs| {
+            evs.iter().find_map(|e| match e {
+                RuntimeEvent::SubmittedWorkDone { request_id: 9101, .. } => Some(()),
+                _ => None,
+            })
+        });
+        let map_status = collector.wait_for(|evs| {
+            evs.iter().find_map(|e| match e {
+                RuntimeEvent::MapAsyncComplete {
+                    request_id: 9102,
+                    status,
+                    ..
+                } => Some(*status),
+                _ => None,
+            })
+        });
+        assert_eq!(map_status, MapAsyncStatus::Success);
+        rt.remove_client(client);
+    }
 }
