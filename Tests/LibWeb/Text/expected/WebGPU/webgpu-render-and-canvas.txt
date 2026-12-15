@@ -9,6 +9,8 @@ canvas.getContext('webgpu') instanceof GPUCanvasContext: true
 gpuCtx.canvas === gpuCanvas: true
 getConfiguration format match: true
 16x16 canvas drawImage pixel: 0,255,0,255
+rAF expired previous canvas texture: true
+after async present pixel: 255,0,0,255
 8x8 shm canvas pixel: 0,0,255,255
 rgba16float canvas pixel: 255,255,0,255
 after unconfigure: null

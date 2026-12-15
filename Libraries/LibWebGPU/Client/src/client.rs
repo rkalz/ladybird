@@ -60,6 +60,7 @@ pub type CompilationInfoCallback = Box<dyn FnOnce(Vec<CompilationMessageRecord>)
 pub type ComputePipelineAsyncCallback = Box<dyn FnOnce(Result<(), PipelineAsyncError>)>;
 pub type MapAsyncCallback = Box<dyn FnOnce(MapAsyncStatus, String)>;
 pub type WorkDoneCallback = Box<dyn FnOnce()>;
+pub type PresentCallback = Box<dyn FnOnce(bool)>;
 pub type UncapturedErrorHandler = Box<dyn Fn(GpuErrorPayload)>;
 pub type DeviceLostHandler = Box<dyn FnOnce(DeviceLostReason, String)>;
 
@@ -95,6 +96,7 @@ pub struct WebGpuClient {
     pending_pipelines: RefCell<HashMap<u64, ComputePipelineAsyncCallback>>,
     pending_maps: RefCell<HashMap<u64, (BufferId, MapAsyncCallback)>>,
     pending_work_done: RefCell<HashMap<u64, WorkDoneCallback>>,
+    pending_presents: RefCell<HashMap<u64, PresentCallback>>,
 
     idle_timer: RefCell<Option<Timer>>,
 }
@@ -159,6 +161,7 @@ impl WebGpuClient {
                 pending_pipelines: RefCell::new(HashMap::new()),
                 pending_maps: RefCell::new(HashMap::new()),
                 pending_work_done: RefCell::new(HashMap::new()),
+                pending_presents: RefCell::new(HashMap::new()),
                 idle_timer: RefCell::new(None),
             }
         })
@@ -253,6 +256,9 @@ impl WebGpuClient {
         for (_, cb) in std::mem::take(&mut *self.pending_work_done.borrow_mut()) {
             cb();
         }
+        for (_, cb) in std::mem::take(&mut *self.pending_presents.borrow_mut()) {
+            cb(false);
+        }
 
         // 5. Resolve every live `device.lost` promise with `DeviceLostReason::Unknown` without crashing the tab/worker!
         let live_devices = std::mem::take(&mut *self.devices.borrow_mut());
@@ -271,7 +277,8 @@ impl WebGpuClient {
             && self.pending_compilations.borrow().is_empty()
             && self.pending_pipelines.borrow().is_empty()
             && self.pending_maps.borrow().is_empty()
-            && self.pending_work_done.borrow().is_empty();
+            && self.pending_work_done.borrow().is_empty()
+            && self.pending_presents.borrow().is_empty();
 
         if !is_idle {
             if let Some(timer) = self.idle_timer.borrow().as_ref() {
@@ -764,8 +771,28 @@ impl WebGpuClient {
         }
     }
 
+    /// Flush queued `writeBuffer` operations on queues that reference `buffer_id`.
+    fn flush_pending_writes_for_buffer(&self, buffer_id: BufferId) {
+        let queue_ids: Vec<QueueId> = self
+            .pending_queue_writes
+            .borrow()
+            .iter()
+            .filter_map(|(&qid, ops)| {
+                let matches = ops.iter().any(|op| match op {
+                    QueuedWriteOp::Inline { buffer_id: bid, .. }
+                    | QueuedWriteOp::FromSlab { buffer_id: bid, .. } => *bid == buffer_id,
+                    _ => false,
+                });
+                matches.then_some(qid)
+            })
+            .collect();
+        for qid in queue_ids {
+            self.flush_pending_writes(qid);
+        }
+    }
+
     pub fn destroy_buffer(&self, buffer_id: BufferId) {
-        self.flush_all_pending_writes();
+        self.flush_pending_writes_for_buffer(buffer_id);
         self.cancel_pending_map_callbacks_for_buffer(buffer_id);
         self.slabs
             .borrow_mut()
@@ -1136,18 +1163,39 @@ impl WebGpuClient {
         device_id: DeviceId,
         texture_id: TextureId,
         surface_id: SharedSurfaceId,
-        wait_for_gpu: bool,
+        callback: PresentCallback,
+    ) {
+        if !self.is_open() {
+            callback(false);
+            return;
+        }
+        self.flush_all_pending_writes();
+        let request_id = self.allocate_id();
+        self.pending_presents.borrow_mut().insert(request_id, callback);
+        self.update_idle_timer();
+        self.post(web_gpu_server::messages::PresentCanvasTexture {
+            request_id,
+            device_id: device_id.0,
+            texture_id: texture_id.0,
+            surface_id: surface_id.0,
+        });
+    }
+
+    pub fn sync_canvas_surface_for_readback(
+        &self,
+        device_id: DeviceId,
+        texture_id: TextureId,
+        surface_id: SharedSurfaceId,
     ) -> bool {
         if !self.is_open() {
             return false;
         }
         self.flush_all_pending_writes();
         self.connection
-            .request(web_gpu_server::messages::PresentCanvasTexture {
+            .request(web_gpu_server::messages::SyncCanvasSurfaceForReadback {
                 device_id: device_id.0,
                 texture_id: texture_id.0,
                 surface_id: surface_id.0,
-                wait_for_gpu,
             })
             .is_ok_and(|reply| reply.ok)
     }
@@ -1314,6 +1362,18 @@ impl web_gpu_client::Handler for MessagesFromServer {
         };
         self.client.update_idle_timer();
         cb();
+        Ok(())
+    }
+
+    fn canvas_texture_presented(
+        &mut self,
+        msg: web_gpu_client::messages::CanvasTexturePresented,
+    ) -> Result<(), Misbehavior> {
+        let Some(cb) = self.client.pending_presents.borrow_mut().remove(&msg.request_id) else {
+            return Ok(());
+        };
+        self.client.update_idle_timer();
+        cb(msg.ok);
         Ok(())
     }
 

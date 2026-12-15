@@ -685,18 +685,35 @@ impl web_gpu_server::Handler for Rc<WebGpuServerClientConnection> {
         Ok(())
     }
 
-    fn present_canvas_texture(
-        &mut self,
-        msg: web_gpu_server::messages::PresentCanvasTexture,
-    ) -> Result<web_gpu_server::messages::PresentCanvasTextureResponse, Misbehavior> {
+    fn present_canvas_texture(&mut self, msg: web_gpu_server::messages::PresentCanvasTexture) -> Result<(), Misbehavior> {
         let ok = self.runtime.present_canvas_texture(
             self.client_id,
             DeviceId(msg.device_id),
             TextureId(msg.texture_id),
             SharedSurfaceId(msg.surface_id),
-            msg.wait_for_gpu,
+            false,
         );
-        Ok(web_gpu_server::messages::PresentCanvasTextureResponse { ok })
+        let _ = self
+            .connection
+            .post(web_gpu_client::messages::CanvasTexturePresented {
+                request_id: msg.request_id,
+                ok,
+            });
+        Ok(())
+    }
+
+    fn sync_canvas_surface_for_readback(
+        &mut self,
+        msg: web_gpu_server::messages::SyncCanvasSurfaceForReadback,
+    ) -> Result<web_gpu_server::messages::SyncCanvasSurfaceForReadbackResponse, Misbehavior> {
+        let ok = self.runtime.present_canvas_texture(
+            self.client_id,
+            DeviceId(msg.device_id),
+            TextureId(msg.texture_id),
+            SharedSurfaceId(msg.surface_id),
+            true,
+        );
+        Ok(web_gpu_server::messages::SyncCanvasSurfaceForReadbackResponse { ok })
     }
 
     fn submit_batch(&mut self, msg: web_gpu_server::messages::SubmitBatch) -> Result<(), Misbehavior> {

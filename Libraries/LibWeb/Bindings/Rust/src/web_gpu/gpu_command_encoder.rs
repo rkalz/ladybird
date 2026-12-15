@@ -81,6 +81,8 @@ pub(crate) struct GPUCommandEncoder {
     device: Ref<GPUDevice>,
     referenced_buffers: GcRefCell<Vec<Ref<GPUBuffer>>>,
     #[gc(untraced)]
+    seen_buffers: RefCell<std::collections::HashSet<usize>>,
+    #[gc(untraced)]
     state: RefCell<CommandEncoderState>,
     #[gc(untraced)]
     label: LabelSlot,
@@ -93,6 +95,7 @@ impl GPUCommandEncoder {
         allocate(vm, |_| Self {
             device,
             referenced_buffers: GcRefCell::new(Vec::new()),
+            seen_buffers: RefCell::new(std::collections::HashSet::new()),
             state: RefCell::new(CommandEncoderState {
                 status: EncoderStatus::Open,
                 validation_error: None,
@@ -108,9 +111,9 @@ impl GPUCommandEncoder {
     }
 
     pub(crate) fn track_buffer(&self, vm: &Vm, buffer: Ref<GPUBuffer>) {
-        let mut refs = self.referenced_buffers.borrow_mut(vm);
-        if !refs.contains(&buffer) {
-            refs.push(buffer);
+        let key = core::ptr::from_ref::<GPUBuffer>(&*buffer) as usize;
+        if self.seen_buffers.borrow_mut().insert(key) {
+            self.referenced_buffers.borrow_mut(vm).push(buffer);
         }
     }
 
@@ -772,7 +775,8 @@ impl GPUCommandEncoder {
             CommandBufferId::INVALID
         };
 
-        let refs = self.referenced_buffers.borrow().clone();
+        self.seen_buffers.borrow_mut().clear();
+        let refs = core::mem::take(&mut *self.referenced_buffers.borrow_mut(vm));
         Ok(GPUCommandBuffer::create(
             vm,
             self.device,

@@ -69,6 +69,7 @@ public:
 
     void prepare_for_compositing();
     bool has_webgpu_context() const;
+    void did_present_webgpu_frame();
     bool has_unpresented_content() const { return m_canvas_content_dirty; }
     void notify_compositor_backing_storage_lost();
     void set_canvas_content_dirty();

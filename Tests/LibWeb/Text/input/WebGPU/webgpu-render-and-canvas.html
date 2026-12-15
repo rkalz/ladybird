@@ -255,6 +255,27 @@
             const rbData = rbCtx.getImageData(4, 4, 1, 1).data;
             println(`16x16 canvas drawImage pixel: ${rbData[0]},${rbData[1]},${rbData[2]},${rbData[3]}`);
 
+            // Multi-frame async presentation via requestAnimationFrame
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const nextTex = gpuCtx.getCurrentTexture();
+            println(`rAF expired previous canvas texture: ${nextTex !== curTex}`);
+            const encNext = device.createCommandEncoder();
+            const passNext = encNext.beginRenderPass({
+                colorAttachments: [{
+                    view: nextTex.createView(),
+                    clearValue: { r: 1, g: 0, b: 0, a: 1 },
+                    loadOp: "clear",
+                    storeOp: "store",
+                }],
+            });
+            passNext.end();
+            device.queue.submit([encNext.finish()]);
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            rbCtx.clearRect(0, 0, 16, 16);
+            rbCtx.drawImage(gpuCanvas, 0, 0);
+            const asyncData = rbCtx.getImageData(4, 4, 1, 1).data;
+            println(`after async present pixel: ${asyncData[0]},${asyncData[1]},${asyncData[2]},${asyncData[3]}`);
+
             // Resize triggers swapchain reallocation
             gpuCanvas.width = 8;
             gpuCanvas.height = 8;

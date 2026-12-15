@@ -8,6 +8,7 @@ endpoint WebGPUClient
     render_pipeline_async_response(u64 request_id, u8 status, String error_message) =|
     map_buffer_complete(u64 request_id, u64 buffer_id, u8 status, String error_message) =|
     submitted_work_done(u64 request_id) =|
+    canvas_texture_presented(u64 request_id, bool ok) =|
     uncaptured_error(u64 device_id, u8 error_kind, String error_message) =|
     device_lost(u64 device_id, u8 reason, String message) =|
 }
