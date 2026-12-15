@@ -455,6 +455,7 @@ struct PresenterControl {
 pub struct WebGpuRuntime {
     instance: wgpu::Instance,
     inner: Arc<Mutex<RuntimeInner>>,
+    event_sink: RuntimeEventSink,
     poller: Arc<PollerControl>,
     poller_thread: Option<JoinHandle<()>>,
     presenter: Arc<PresenterControl>,
@@ -1432,6 +1433,7 @@ impl WebGpuRuntime {
         instance_desc.flags = wgpu::InstanceFlags::empty();
         let instance = wgpu::Instance::new(instance_desc);
 
+        let runtime_sink = Arc::clone(&event_sink);
         let presenter_sink = Arc::clone(&event_sink);
         let inner = Arc::new(Mutex::new(RuntimeInner {
             clients: HashMap::new(),
@@ -1517,6 +1519,7 @@ impl WebGpuRuntime {
         Self {
             instance,
             inner,
+            event_sink: runtime_sink,
             poller,
             poller_thread,
             presenter,
@@ -5913,7 +5916,14 @@ impl WebGpuRuntime {
         let mut events = Vec::new();
         let mut dev_to_poll: Option<(wgpu::Device, Arc<AtomicU32>)> = None;
 
-        {
+        enum SubmitAction {
+            None,
+            EmptyFlush,
+            SingleSubmit(Vec<wgpu::CommandBuffer>),
+            ChunkedSubmit(Vec<EncodedCommandBuffer>),
+        }
+
+        let (device_id, wgpu_dev, wgpu_queue, active_waiters, submit_action) = {
             let mut guard = self.inner.lock().unwrap();
             let Some(device_id) = guard
                 .clients
@@ -5940,6 +5950,8 @@ impl WebGpuRuntime {
                     Arc::clone(&dev.active_waiters),
                 )
             };
+
+            let mut submit_action = SubmitAction::None;
 
             // 1. Validate & execute batched `queue.writeBuffer` operations in strict timeline order.
             //    Pre-validated writes run directly without per-write `run_scoped_wgpu_op` overhead.
@@ -6174,15 +6186,11 @@ impl WebGpuRuntime {
                         events.push(ev);
                     }
                 } else {
-                    // Apple Metal enforces a 1,024-slot semaphore on uncommitted MTLCommandBuffers per queue, and
-                    // `wgpu-core` opens one MTLCommandBuffer per pass. Chunking at 512 commands keeps normal batches
-                    // single-submit while pipelining multi-chunk batches so at most 1 chunk is in flight at a time.
                     const MAX_COMMANDS_PER_HAL_ENCODER: usize = 512;
                     let total_cmds: usize = resolved_cbs.iter().map(|(cb, _)| cb.commands.len()).sum();
-                    let client = guard.clients.get(&client_id).unwrap();
-
-                    let sub_res = run_scoped_wgpu_op(&wgpu_dev, || {
-                        if total_cmds <= MAX_COMMANDS_PER_HAL_ENCODER {
+                    if total_cmds <= MAX_COMMANDS_PER_HAL_ENCODER {
+                        let client = guard.clients.get(&client_id).unwrap();
+                        let enc_res = run_scoped_wgpu_op(&wgpu_dev, || {
                             let mut compiled_cbs = Vec::with_capacity(resolved_cbs.len());
                             for (cb, _) in &resolved_cbs {
                                 compiled_cbs.push(Self::encode_command_slice(
@@ -6192,49 +6200,112 @@ impl WebGpuRuntime {
                                     &cb.commands,
                                 ));
                             }
-                            wgpu_queue.submit(compiled_cbs);
-                        } else {
-                            let mut prev_sub: Option<wgpu::SubmissionIndex> = None;
-                            for (cb, _) in &resolved_cbs {
-                                if cb.commands.is_empty() {
-                                    let wgpu_cb = Self::encode_command_slice(client, &wgpu_dev, &cb.label, &[]);
-                                    if let Some(sub) = prev_sub.take() {
-                                        let _ = wgpu_dev.poll(wgpu::PollType::Wait {
-                                            submission_index: Some(sub),
-                                            timeout: None,
-                                        });
-                                    }
-                                    prev_sub = wgpu_queue.submit(std::iter::once(wgpu_cb));
-                                    let _ = wgpu_dev.poll(wgpu::PollType::Poll);
-                                } else {
-                                    for chunk in cb.commands.chunks(MAX_COMMANDS_PER_HAL_ENCODER) {
-                                        let wgpu_cb = Self::encode_command_slice(client, &wgpu_dev, &cb.label, chunk);
-                                        if let Some(sub) = prev_sub.take() {
-                                            let _ = wgpu_dev.poll(wgpu::PollType::Wait {
-                                                submission_index: Some(sub),
-                                                timeout: None,
-                                            });
-                                        }
-                                        prev_sub = wgpu_queue.submit(std::iter::once(wgpu_cb));
-                                        let _ = wgpu_dev.poll(wgpu::PollType::Poll);
-                                    }
+                            compiled_cbs
+                        });
+                        match enc_res {
+                            Ok(compiled_cbs) => submit_action = SubmitAction::SingleSubmit(compiled_cbs),
+                            Err(err) => {
+                                if let Some(ev) = guard.record_device_error(client_id, device_id, err) {
+                                    events.push(ev);
                                 }
                             }
                         }
-                    });
-                    match sub_res {
-                        Ok(()) => dev_to_poll = Some((wgpu_dev, active_waiters)),
-                        Err(err) => {
-                            if let Some(ev) = guard.record_device_error(client_id, device_id, err) {
-                                events.push(ev);
-                            }
-                        }
+                    } else {
+                        submit_action = SubmitAction::ChunkedSubmit(
+                            resolved_cbs.into_iter().map(|(cb, _)| cb).collect(),
+                        );
                     }
                 }
             } else if !batch.writes.is_empty() {
+                submit_action = SubmitAction::EmptyFlush;
+            }
+
+            (device_id, wgpu_dev, wgpu_queue, active_waiters, submit_action)
+        };
+
+        // Never hold `self.inner` across `wgpu_queue.submit(...)` or `wgpu_dev.poll(...)`:
+        // `wgpu-core` can synchronously fire `on_submitted_work_done` / `map_async` closures inside `Queue::submit`.
+        match submit_action {
+            SubmitAction::None => {}
+            SubmitAction::EmptyFlush => {
                 // Ensure empty submit or write-only flush still wakes pending GPU waiters.
                 let _ = wgpu_queue.submit(std::iter::empty());
                 dev_to_poll = Some((wgpu_dev, active_waiters));
+            }
+            SubmitAction::SingleSubmit(compiled_cbs) => {
+                let sub_res = run_scoped_wgpu_op(&wgpu_dev, || {
+                    wgpu_queue.submit(compiled_cbs);
+                });
+                match sub_res {
+                    Ok(()) => dev_to_poll = Some((wgpu_dev, active_waiters)),
+                    Err(err) => {
+                        let mut guard = self.inner.lock().unwrap();
+                        if let Some(ev) = guard.record_device_error(client_id, device_id, err) {
+                            events.push(ev);
+                        }
+                    }
+                }
+            }
+            SubmitAction::ChunkedSubmit(cbs) => {
+                // Apple Metal enforces a 1,024-slot semaphore on uncommitted MTLCommandBuffers per queue, and
+                // `wgpu-core` opens one MTLCommandBuffer per pass. Chunking at 512 commands keeps normal batches
+                // single-submit while pipelining multi-chunk batches so at most 1 chunk is in flight at a time.
+                const MAX_COMMANDS_PER_HAL_ENCODER: usize = 512;
+                let mut prev_sub: Option<wgpu::SubmissionIndex> = None;
+                let mut chunk_err: Option<GpuErrorPayload> = None;
+                for cb in &cbs {
+                    let chunks: Vec<&[EncodedGpuCmd]> = if cb.commands.is_empty() {
+                        vec![&[]]
+                    } else {
+                        cb.commands.chunks(MAX_COMMANDS_PER_HAL_ENCODER).collect()
+                    };
+                    for chunk in chunks {
+                        let encoded = {
+                            let guard = self.inner.lock().unwrap();
+                            let Some(client) = guard.clients.get(&client_id) else {
+                                break;
+                            };
+                            run_scoped_wgpu_op(&wgpu_dev, || {
+                                Self::encode_command_slice(client, &wgpu_dev, &cb.label, chunk)
+                            })
+                        };
+                        let wgpu_cb = match encoded {
+                            Ok(c) => c,
+                            Err(err) => {
+                                chunk_err = Some(err);
+                                break;
+                            }
+                        };
+                        if let Some(sub) = prev_sub.take() {
+                            let _ = wgpu_dev.poll(wgpu::PollType::Wait {
+                                submission_index: Some(sub),
+                                timeout: None,
+                            });
+                        }
+                        match run_scoped_wgpu_op(&wgpu_dev, || wgpu_queue.submit(std::iter::once(wgpu_cb))) {
+                            Ok(sub) => {
+                                prev_sub = sub;
+                                let _ = wgpu_dev.poll(wgpu::PollType::Poll);
+                            }
+                            Err(err) => {
+                                chunk_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if chunk_err.is_some() {
+                        break;
+                    }
+                }
+                match chunk_err {
+                    None => dev_to_poll = Some((wgpu_dev, active_waiters)),
+                    Some(err) => {
+                        let mut guard = self.inner.lock().unwrap();
+                        if let Some(ev) = guard.record_device_error(client_id, device_id, err) {
+                            events.push(ev);
+                        }
+                    }
+                }
             }
         }
 
@@ -7857,7 +7928,7 @@ impl WebGpuRuntime {
             return;
         };
 
-        let inner_cb = Arc::clone(&self.inner);
+        let sink_cb = Arc::clone(&self.event_sink);
         let completed_inline = Arc::new(AtomicBool::new(false));
         let completed_inline_cb = Arc::clone(&completed_inline);
         let active_waiters_cb = Arc::clone(&active_waiters);
@@ -7865,8 +7936,7 @@ impl WebGpuRuntime {
         wgpu_queue.on_submitted_work_done(move || {
             active_waiters_cb.fetch_sub(1, Ordering::AcqRel);
             completed_inline_cb.store(true, Ordering::Release);
-            let sink = Arc::clone(&inner_cb.lock().unwrap().event_sink);
-            sink(RuntimeEvent::SubmittedWorkDone { client_id, request_id });
+            sink_cb(RuntimeEvent::SubmittedWorkDone { client_id, request_id });
         });
         let _ = wgpu_dev.poll(wgpu::PollType::Poll);
         if !completed_inline.load(Ordering::Acquire) {
