@@ -66,7 +66,7 @@ size_t PrimitiveStorage::Allocator::page_size()
 
 ErrorOr<void> PrimitiveStorage::Allocator::ensure_cage()
 {
-    if (m_cage_base)
+    if (m_cage_base.load(AK::memory_order_relaxed))
         return {};
 
     if constexpr (sizeof(FlatPtr) < sizeof(u64))
@@ -85,9 +85,10 @@ ErrorOr<void> PrimitiveStorage::Allocator::ensure_cage()
                 return mapping.release_error();
             continue;
         }
-        m_cage_size = cage_size;
-        m_cage_base = static_cast<u8*>(mapping.value());
-        js_primitive_storage_cage_base = bit_cast<FlatPtr>(m_cage_base);
+        auto* base = static_cast<u8*>(mapping.value());
+        m_cage_size.store(cage_size, AK::memory_order_relaxed);
+        m_cage_base.store(base, AK::memory_order_release);
+        js_primitive_storage_cage_base = bit_cast<FlatPtr>(base);
         return {};
     }
 }
@@ -120,7 +121,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
     ++slab.used_slot_count;
     auto offset = slab.offset + slot_index * slot_size;
     if (zero_fill_new_bytes == ZeroFillNewBytes::Yes)
-        __builtin_memset(m_cage_base + offset, 0, size);
+        __builtin_memset(cage_base() + offset, 0, size);
     return Allocation {
         .offset = offset,
         .capacity = slot_size,
@@ -154,7 +155,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
         slab.free_slots.unchecked_append(slot);
 
     auto slab_offset = TRY(allocate_cage_range(small_slab_size));
-    auto commit_result = Core::System::commit_memory(m_cage_base + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollector);
+    auto commit_result = Core::System::commit_memory(cage_base() + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollector);
     if (commit_result.is_error()) {
         release_cage_range(slab_offset, small_slab_size);
         return commit_result.release_error();
@@ -167,7 +168,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
         slabs[slab_index] = move(slab);
     } else {
         auto release_slab_on_error = ArmedScopeGuard([&] {
-            MUST(Core::System::decommit_memory(m_cage_base + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollector));
+            MUST(Core::System::decommit_memory(cage_base() + slab_offset, small_slab_size, Core::System::MemoryTag::GarbageCollector));
             release_cage_range(slab_offset, small_slab_size);
         });
         slab_index = static_cast<u16>(slabs.size());
@@ -201,7 +202,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
     auto offset = TRY(allocate_cage_range(reservation_size.value()));
     auto committed_size = round_up_to_page(size);
     if (committed_size > 0) {
-        auto commit_result = Core::System::commit_memory(m_cage_base + offset, committed_size, Core::System::MemoryTag::GarbageCollector);
+        auto commit_result = Core::System::commit_memory(cage_base() + offset, committed_size, Core::System::MemoryTag::GarbageCollector);
         if (commit_result.is_error()) {
             release_cage_range(offset, reservation_size.value());
             return commit_result.release_error();
@@ -219,7 +220,7 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
 
 ErrorOr<size_t> PrimitiveStorage::Allocator::allocate_cage_range(size_t reservation_size)
 {
-    VERIFY(m_cage_base);
+    VERIFY(cage_base());
     reservation_size = round_up_to_page(reservation_size);
     if (reservation_size == 0)
         return m_next_offset;
@@ -240,7 +241,7 @@ ErrorOr<size_t> PrimitiveStorage::Allocator::allocate_cage_range(size_t reservat
     auto next_offset = align_up_to(m_next_offset, page_size());
     Checked<size_t> new_next_offset = next_offset;
     new_next_offset += reservation_size;
-    if (new_next_offset.has_overflow() || new_next_offset.value() > m_cage_size)
+    if (new_next_offset.has_overflow() || new_next_offset.value() > cage_size())
         return Error::from_errno(ENOMEM);
 
     m_next_offset = new_next_offset.value();
@@ -269,7 +270,7 @@ ErrorOr<void> PrimitiveStorage::Allocator::commit_large_storage(Allocation& allo
 
     auto new_committed_size = round_up_to_page(new_size);
     if (new_committed_size > allocation.committed_size) {
-        TRY(Core::System::commit_memory(m_cage_base + allocation.offset + allocation.committed_size, new_committed_size - allocation.committed_size, Core::System::MemoryTag::GarbageCollector));
+        TRY(Core::System::commit_memory(cage_base() + allocation.offset + allocation.committed_size, new_committed_size - allocation.committed_size, Core::System::MemoryTag::GarbageCollector));
         allocation.committed_size = new_committed_size;
     }
 
@@ -281,7 +282,7 @@ void PrimitiveStorage::Allocator::decommit_large_storage(Allocation const& alloc
     VERIFY(!allocation.small_allocation.has_value());
     if (allocation.committed_size == 0)
         return;
-    MUST(Core::System::decommit_memory(m_cage_base + allocation.offset, allocation.committed_size, Core::System::MemoryTag::GarbageCollector));
+    MUST(Core::System::decommit_memory(cage_base() + allocation.offset, allocation.committed_size, Core::System::MemoryTag::GarbageCollector));
 }
 
 ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::reallocate(Allocation const& old_allocation, size_t old_size, size_t new_size, size_t new_capacity, ZeroFillNewBytes zero_fill_new_bytes, bool force_large)
@@ -290,10 +291,11 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::re
 
     auto allocation = TRY(allocate(new_size, new_capacity, ZeroFillNewBytes::No, 0, force_large));
     auto bytes_to_copy = min(old_size, new_size);
+    auto* base = cage_base();
     if (bytes_to_copy > 0)
-        __builtin_memcpy(m_cage_base + allocation.offset, m_cage_base + old_allocation.offset, bytes_to_copy);
+        __builtin_memcpy(base + allocation.offset, base + old_allocation.offset, bytes_to_copy);
     if (zero_fill_new_bytes == ZeroFillNewBytes::Yes && new_size > old_size && allocation.small_allocation.has_value())
-        __builtin_memset(m_cage_base + allocation.offset + old_size, 0, new_size - old_size);
+        __builtin_memset(base + allocation.offset + old_size, 0, new_size - old_size);
 
     return allocation;
 }
@@ -319,7 +321,7 @@ void PrimitiveStorage::Allocator::deallocate(Allocation& allocation)
                 auto removed = slabs_with_free_slots.remove_first_matching([slab_index](u16 index) { return index == slab_index; });
                 VERIFY(removed);
             }
-            MUST(Core::System::decommit_memory(m_cage_base + slab.offset, small_slab_size, Core::System::MemoryTag::GarbageCollector));
+            MUST(Core::System::decommit_memory(cage_base() + slab.offset, small_slab_size, Core::System::MemoryTag::GarbageCollector));
             release_cage_range(slab.offset, small_slab_size);
             slab = {};
             m_reusable_small_slab_indices[size_class_index].unchecked_append(slab_index);
@@ -404,23 +406,26 @@ void PrimitiveStorage::Allocator::reclaim_free_ranges_at_top()
 
 bool PrimitiveStorage::Allocator::contains(void const* address, size_t size) const
 {
-    if (!m_cage_base || !address)
+    auto* cage_ptr = cage_base();
+    if (!cage_ptr || !address)
         return false;
     auto address_value = bit_cast<FlatPtr>(address);
-    auto base = bit_cast<FlatPtr>(m_cage_base);
+    auto base = bit_cast<FlatPtr>(cage_ptr);
     if (address_value < base)
         return false;
     auto offset = address_value - base;
-    return offset <= m_cage_size && size <= m_cage_size - offset;
+    auto current_cage_size = cage_size();
+    return offset <= current_cage_size && size <= current_cage_size - offset;
 }
 
 bool PrimitiveStorage::Allocator::contains(Allocation const& allocation, void const* address, size_t size) const
 {
     if (!address || allocation.offset == invalid_offset)
         return false;
+    auto* cage_ptr = cage_base();
     auto address_value = bit_cast<FlatPtr>(address);
-    auto base = bit_cast<FlatPtr>(m_cage_base);
-    if (!m_cage_base || address_value < base)
+    auto base = bit_cast<FlatPtr>(cage_ptr);
+    if (!cage_ptr || address_value < base)
         return false;
     auto offset = address_value - base;
     if (offset < allocation.offset)
@@ -431,9 +436,10 @@ bool PrimitiveStorage::Allocator::contains(Allocation const& allocation, void co
 
 u8* PrimitiveStorage::Allocator::data(Allocation const& allocation, size_t byte_offset) const
 {
-    VERIFY(m_cage_base);
+    auto* cage_ptr = m_cage_base.load(AK::memory_order_acquire);
+    VERIFY(cage_ptr);
     VERIFY(allocation.offset != invalid_offset);
-    return m_cage_base + PrimitiveStorage::mask_offset(allocation.offset + byte_offset);
+    return cage_ptr + PrimitiveStorage::mask_offset(allocation.offset + byte_offset);
 }
 
 ErrorOr<PrimitiveStorageHandle> PrimitiveStorage::try_allocate(size_t size, ZeroFillNewBytes zero_fill_new_bytes)
@@ -456,70 +462,142 @@ ErrorOr<PrimitiveStorageHandle> PrimitiveStorage::try_reserve(size_t size, size_
 PrimitiveStorageHandle PrimitiveStorage::install_allocation(Allocator::Allocation allocation, size_t size)
 {
     auto handle = allocate_entry(primitive_storage_tag);
-    if (handle.index == m_entries.size())
-        m_entries.append({});
-
-    auto& entry = m_entries[handle.index];
-    entry.size = size;
+    auto& entry = ensure_entry_slot(handle.index);
+    entry.writer_size = size;
     entry.allocation = move(allocation);
+    publish_entry(entry, handle.generation, entry.allocation.offset, entry.writer_size, entry.allocation.capacity, entry.allocation.reservation_size);
 
     return handle;
 }
 
+PrimitiveStorage::Entry& PrimitiveStorage::ensure_entry_slot(u32 index)
+{
+    size_t chunk_index = index >> entries_per_chunk_shift;
+    VERIFY(chunk_index < max_chunks);
+    auto* chunk = m_chunks[chunk_index].load(AK::memory_order_relaxed);
+    if (!chunk) {
+        chunk = new EntryChunk();
+        m_chunks[chunk_index].store(chunk, AK::memory_order_release);
+    }
+    return chunk->entries[index & (entries_per_chunk - 1)];
+}
+
+void PrimitiveStorage::publish_entry(Entry& entry, u32 generation, size_t offset, size_t size, size_t capacity, size_t reservation_size)
+{
+    u32 seq = entry.seq.load(AK::memory_order_relaxed);
+    entry.seq.store(seq + 1, AK::memory_order_relaxed);
+    AK::atomic_thread_fence(AK::memory_order_release);
+    entry.generation.store(generation, AK::memory_order_relaxed);
+    entry.offset.store(offset, AK::memory_order_relaxed);
+    entry.size.store(size, AK::memory_order_relaxed);
+    entry.capacity.store(capacity, AK::memory_order_relaxed);
+    entry.reservation_size.store(reservation_size, AK::memory_order_relaxed);
+    entry.seq.store(seq + 2, AK::memory_order_release);
+}
+
+bool PrimitiveStorage::read_snapshot(PrimitiveStorageHandle handle, EntrySnapshot& out) const
+{
+    if (!handle.is_valid())
+        return false;
+
+    size_t chunk_index = handle.index >> entries_per_chunk_shift;
+    if (chunk_index >= max_chunks)
+        return false;
+
+    auto const* chunk = m_chunks[chunk_index].load(AK::memory_order_acquire);
+    if (!chunk)
+        return false;
+
+    auto const& entry = chunk->entries[handle.index & (entries_per_chunk - 1)];
+    for (;;) {
+        u32 seq1 = entry.seq.load(AK::memory_order_acquire);
+        if (seq1 & 1u)
+            continue;
+
+        u32 generation = entry.generation.load(AK::memory_order_relaxed);
+        size_t offset = entry.offset.load(AK::memory_order_relaxed);
+        size_t size = entry.size.load(AK::memory_order_relaxed);
+        size_t capacity = entry.capacity.load(AK::memory_order_relaxed);
+        size_t reservation_size = entry.reservation_size.load(AK::memory_order_relaxed);
+        AK::atomic_thread_fence(AK::memory_order_acquire);
+        u32 seq2 = entry.seq.load(AK::memory_order_relaxed);
+        if (seq1 != seq2)
+            continue;
+
+        if (generation == 0 || generation != handle.generation)
+            return false;
+
+        out = {
+            .offset = offset,
+            .size = size,
+            .capacity = capacity,
+            .reservation_size = reservation_size,
+        };
+        return true;
+    }
+}
+
 bool PrimitiveStorage::is_valid(PrimitiveStorageHandle handle) const
 {
-    MutexLocker locker { m_mutex };
-    return ExternalEntityTable::is_valid(handle, primitive_storage_tag);
+    EntrySnapshot snapshot;
+    return read_snapshot(handle, snapshot);
 }
 
 bool PrimitiveStorage::contains(void const* address, size_t size) const
 {
-    MutexLocker locker { m_mutex };
     return m_allocator.contains(address, size);
 }
 
 bool PrimitiveStorage::contains(PrimitiveStorageHandle handle, void const* address, size_t size) const
 {
-    MutexLocker locker { m_mutex };
-    auto const* entry = entry_for(handle);
-    return entry && m_allocator.contains(entry->allocation, address, size);
+    if (!address)
+        return false;
+    EntrySnapshot snapshot;
+    if (!read_snapshot(handle, snapshot) || snapshot.offset == invalid_offset)
+        return false;
+    auto* cage_ptr = m_allocator.cage_base();
+    if (!cage_ptr)
+        return false;
+    auto address_value = bit_cast<FlatPtr>(address);
+    auto base = bit_cast<FlatPtr>(cage_ptr);
+    if (address_value < base)
+        return false;
+    auto offset = address_value - base;
+    if (offset < snapshot.offset)
+        return false;
+    auto allocation_offset = offset - snapshot.offset;
+    return allocation_offset <= snapshot.reservation_size && size <= snapshot.reservation_size - allocation_offset;
 }
 
 size_t PrimitiveStorage::offset(PrimitiveStorageHandle handle) const
 {
-    MutexLocker locker { m_mutex };
-    auto const* entry = entry_for(handle);
-    return entry ? entry->allocation.offset : invalid_offset;
+    EntrySnapshot snapshot;
+    return read_snapshot(handle, snapshot) ? snapshot.offset : invalid_offset;
 }
 
 size_t PrimitiveStorage::size(PrimitiveStorageHandle handle) const
 {
-    MutexLocker locker { m_mutex };
-    auto const* entry = entry_for(handle);
-    return entry ? entry->size : 0;
+    EntrySnapshot snapshot;
+    return read_snapshot(handle, snapshot) ? snapshot.size : 0;
 }
 
 size_t PrimitiveStorage::capacity(PrimitiveStorageHandle handle) const
 {
-    MutexLocker locker { m_mutex };
-    auto const* entry = entry_for(handle);
-    return entry ? entry->allocation.capacity : 0;
+    EntrySnapshot snapshot;
+    return read_snapshot(handle, snapshot) ? snapshot.capacity : 0;
 }
 
 PrimitiveStorage::Layout PrimitiveStorage::layout(PrimitiveStorageHandle handle) const
 {
-    MutexLocker locker { m_mutex };
-    auto const* entry = entry_for(handle);
-    if (!entry)
+    EntrySnapshot snapshot;
+    if (!read_snapshot(handle, snapshot))
         return {};
-    return { .offset = entry->allocation.offset, .size = entry->size, .capacity = entry->allocation.capacity };
+    return { .offset = snapshot.offset, .size = snapshot.size, .capacity = snapshot.capacity };
 }
 
 u8* PrimitiveStorage::data(PrimitiveStorageHandle handle)
 {
-    MutexLocker locker { m_mutex };
-    auto* entry = entry_for(handle);
-    return entry ? data_unchecked(*entry) : nullptr;
+    return data(handle, 0);
 }
 
 u8 const* PrimitiveStorage::data(PrimitiveStorageHandle handle) const
@@ -529,9 +607,13 @@ u8 const* PrimitiveStorage::data(PrimitiveStorageHandle handle) const
 
 u8* PrimitiveStorage::data(PrimitiveStorageHandle handle, size_t byte_offset)
 {
-    MutexLocker locker { m_mutex };
-    auto* entry = entry_for(handle);
-    return entry ? m_allocator.data(entry->allocation, byte_offset) : nullptr;
+    EntrySnapshot snapshot;
+    if (!read_snapshot(handle, snapshot))
+        return nullptr;
+    auto* cage_ptr = m_allocator.cage_base();
+    VERIFY(cage_ptr);
+    VERIFY(snapshot.offset != invalid_offset);
+    return cage_ptr + mask_offset(snapshot.offset + byte_offset);
 }
 
 u8 const* PrimitiveStorage::data(PrimitiveStorageHandle handle, size_t byte_offset) const
@@ -547,12 +629,13 @@ ErrorOr<void> PrimitiveStorage::try_resize(PrimitiveStorageHandle handle, size_t
         return Error::from_errno(EINVAL);
 
     if (new_size <= entry->allocation.capacity) {
-        TRY(m_allocator.resize(entry->allocation, entry->size, new_size, zero_fill_new_bytes));
-        entry->size = new_size;
+        TRY(m_allocator.resize(entry->allocation, entry->writer_size, new_size, zero_fill_new_bytes));
+        entry->writer_size = new_size;
+        publish_entry(*entry, handle.generation, entry->allocation.offset, entry->writer_size, entry->allocation.capacity, entry->allocation.reservation_size);
         return {};
     }
 
-    return reallocate_entry(*entry, new_size, new_size, zero_fill_new_bytes, false);
+    return reallocate_entry(*entry, handle.generation, new_size, new_size, zero_fill_new_bytes, false);
 }
 
 ErrorOr<void> PrimitiveStorage::try_reserve(PrimitiveStorageHandle handle, size_t new_capacity)
@@ -564,7 +647,7 @@ ErrorOr<void> PrimitiveStorage::try_reserve(PrimitiveStorageHandle handle, size_
     if (new_capacity <= entry->allocation.capacity)
         return {};
 
-    return reallocate_entry(*entry, entry->size, new_capacity, ZeroFillNewBytes::No, true);
+    return reallocate_entry(*entry, handle.generation, entry->writer_size, new_capacity, ZeroFillNewBytes::No, true);
 }
 
 ErrorOr<void> PrimitiveStorage::try_resize_and_reserve(PrimitiveStorageHandle handle, size_t new_size, size_t new_capacity, ZeroFillNewBytes zero_fill_new_bytes)
@@ -578,21 +661,24 @@ ErrorOr<void> PrimitiveStorage::try_resize_and_reserve(PrimitiveStorageHandle ha
         return Error::from_errno(EINVAL);
 
     if (new_capacity <= entry->allocation.capacity) {
-        TRY(m_allocator.resize(entry->allocation, entry->size, new_size, zero_fill_new_bytes));
-        entry->size = new_size;
+        TRY(m_allocator.resize(entry->allocation, entry->writer_size, new_size, zero_fill_new_bytes));
+        entry->writer_size = new_size;
+        publish_entry(*entry, handle.generation, entry->allocation.offset, entry->writer_size, entry->allocation.capacity, entry->allocation.reservation_size);
         return {};
     }
 
-    return reallocate_entry(*entry, new_size, new_capacity, zero_fill_new_bytes, true);
+    return reallocate_entry(*entry, handle.generation, new_size, new_capacity, zero_fill_new_bytes, true);
 }
 
-ErrorOr<void> PrimitiveStorage::reallocate_entry(Entry& entry, size_t new_size, size_t new_capacity, ZeroFillNewBytes zero_fill_new_bytes, bool force_large)
+ErrorOr<void> PrimitiveStorage::reallocate_entry(Entry& entry, u32 generation, size_t new_size, size_t new_capacity, ZeroFillNewBytes zero_fill_new_bytes, bool force_large)
 {
     VERIFY(new_size <= new_capacity);
-    auto allocation = TRY(m_allocator.reallocate(entry.allocation, entry.size, new_size, new_capacity, zero_fill_new_bytes, force_large));
-    m_allocator.deallocate(entry.allocation);
+    auto allocation = TRY(m_allocator.reallocate(entry.allocation, entry.writer_size, new_size, new_capacity, zero_fill_new_bytes, force_large));
+    auto old_allocation = move(entry.allocation);
     entry.allocation = move(allocation);
-    entry.size = new_size;
+    entry.writer_size = new_size;
+    publish_entry(entry, generation, entry.allocation.offset, entry.writer_size, entry.allocation.capacity, entry.allocation.reservation_size);
+    m_allocator.deallocate(old_allocation);
     return {};
 }
 
@@ -603,8 +689,9 @@ void PrimitiveStorage::free(PrimitiveStorageHandle handle)
     if (!entry)
         return;
 
+    publish_entry(*entry, 0, invalid_offset, 0, 0, 0);
     m_allocator.deallocate(entry->allocation);
-    entry->size = 0;
+    entry->writer_size = 0;
     free_entry(handle, primitive_storage_tag);
 }
 
@@ -612,18 +699,11 @@ PrimitiveStorage::Entry* PrimitiveStorage::entry_for(PrimitiveStorageHandle hand
 {
     if (!ExternalEntityTable::is_valid(handle, primitive_storage_tag))
         return nullptr;
-    VERIFY(handle.index < m_entries.size());
-    return &m_entries[handle.index];
-}
-
-PrimitiveStorage::Entry const* PrimitiveStorage::entry_for(PrimitiveStorageHandle handle) const
-{
-    return const_cast<PrimitiveStorage&>(*this).entry_for(handle);
-}
-
-u8* PrimitiveStorage::data_unchecked(Entry const& entry) const
-{
-    return m_allocator.data(entry.allocation);
+    size_t chunk_index = handle.index >> entries_per_chunk_shift;
+    VERIFY(chunk_index < max_chunks);
+    auto* chunk = m_chunks[chunk_index].load(AK::memory_order_relaxed);
+    VERIFY(chunk);
+    return &chunk->entries[handle.index & (entries_per_chunk - 1)];
 }
 
 }

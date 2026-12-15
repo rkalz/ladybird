@@ -6,6 +6,9 @@
 
 #include <LibGC/PrimitiveStorage.h>
 #include <LibTest/TestCase.h>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <AK/Platform.h>
@@ -299,4 +302,90 @@ TEST_CASE(out_of_cage_rejection)
     EXPECT(!storage.contains(handle, storage.data(handle), storage.capacity(handle) + 1));
 
     storage.free(handle);
+}
+
+TEST_CASE(concurrent_readers_and_writers)
+{
+    auto& storage = GC::PrimitiveStorage::the();
+    constexpr size_t stable_count = 600;
+    constexpr size_t churn_count = 600; // 1200 total crosses the 1024-entry chunk boundary.
+
+    Vector<GC::PrimitiveStorageHandle> stable_handles;
+    stable_handles.ensure_capacity(stable_count);
+    for (size_t i = 0; i < stable_count; ++i)
+        stable_handles.unchecked_append(MUST(storage.try_allocate(32)));
+
+    auto pack_handle = [](GC::PrimitiveStorageHandle handle) -> u64 {
+        return (static_cast<u64>(handle.generation) << 32) | handle.index;
+    };
+    auto unpack_handle = [](u64 packed) -> GC::PrimitiveStorageHandle {
+        return { static_cast<u32>(packed & 0xffffffffu), static_cast<u32>(packed >> 32) };
+    };
+
+    std::vector<std::atomic<u64>> churn_handles(churn_count);
+    for (size_t i = 0; i < churn_count; ++i)
+        churn_handles[i].store(pack_handle(MUST(storage.try_allocate(32))), std::memory_order_relaxed);
+
+    std::atomic<bool> stop { false };
+    std::atomic<bool> saw_mismatch { false };
+
+    Vector<std::thread> readers;
+    for (size_t t = 0; t < 4; ++t) {
+        readers.append(std::thread([&, t]() {
+            size_t idx = t * 17;
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto stable = stable_handles[idx % stable_count];
+                auto stable_layout = storage.layout(stable);
+                if (!storage.is_valid(stable)
+                    || storage.offset(stable) == GC::PrimitiveStorage::invalid_offset
+                    || storage.data(stable) == nullptr
+                    || stable_layout.offset == GC::PrimitiveStorage::invalid_offset
+                    || stable_layout.size > stable_layout.capacity
+                    || !storage.contains(storage.cage_base() + stable_layout.offset, stable_layout.size)) {
+                    saw_mismatch.store(true, std::memory_order_relaxed);
+                    break;
+                }
+
+                auto churn = unpack_handle(churn_handles[idx % churn_count].load(std::memory_order_acquire));
+                auto churn_layout = storage.layout(churn);
+                if (churn_layout.offset != GC::PrimitiveStorage::invalid_offset) {
+                    if (churn_layout.size > churn_layout.capacity
+                        || !storage.contains(storage.cage_base() + churn_layout.offset, churn_layout.size)) {
+                        saw_mismatch.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                (void)storage.is_valid(churn);
+                (void)storage.size(churn);
+                (void)storage.capacity(churn);
+                (void)storage.data(churn);
+                idx += 7;
+            }
+        }));
+    }
+
+    for (size_t iter = 0; iter < 500; ++iter) {
+        size_t i = (iter * 13) % stable_count;
+        if (iter % 2 == 0)
+            MUST(storage.try_resize(stable_handles[i], 128, GC::PrimitiveStorage::ZeroFillNewBytes::Yes));
+        else
+            MUST(storage.try_resize(stable_handles[i], 24, GC::PrimitiveStorage::ZeroFillNewBytes::No));
+
+        size_t j = (iter * 19) % churn_count;
+        auto old_handle = unpack_handle(churn_handles[j].load(std::memory_order_relaxed));
+        auto new_handle = MUST(storage.try_allocate(64));
+        churn_handles[j].store(pack_handle(new_handle), std::memory_order_release);
+        storage.free(old_handle);
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& reader : readers)
+        reader.join();
+
+    EXPECT(!saw_mismatch.load(std::memory_order_relaxed));
+
+    for (auto handle : stable_handles)
+        storage.free(handle);
+    for (size_t i = 0; i < churn_count; ++i)
+        storage.free(unpack_handle(churn_handles[i].load(std::memory_order_relaxed)));
 }

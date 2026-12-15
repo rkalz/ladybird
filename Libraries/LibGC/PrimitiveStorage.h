@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <AK/ByteBuffer.h>
 #include <AK/Error.h>
 #include <AK/Mutex.h>
@@ -108,9 +109,9 @@ private:
         bool contains(Allocation const&, void const* address, size_t size = 1) const;
         u8* data(Allocation const&, size_t byte_offset = 0) const;
 
-        u8* cage_base() { return m_cage_base; }
-        u8 const* cage_base() const { return m_cage_base; }
-        size_t cage_size() const { return m_cage_size; }
+        u8* cage_base() { return m_cage_base.load(AK::memory_order_acquire); }
+        u8 const* cage_base() const { return m_cage_base.load(AK::memory_order_acquire); }
+        size_t cage_size() const { return m_cage_size.load(AK::memory_order_relaxed); }
 
     private:
         struct FreeRange {
@@ -138,8 +139,8 @@ private:
 
         static size_t page_size();
 
-        u8* m_cage_base { nullptr };
-        size_t m_cage_size { 0 };
+        Atomic<u8*> m_cage_base { nullptr };
+        Atomic<size_t> m_cage_size { 0 };
         size_t m_next_offset { 0 };
         Vector<FreeRange> m_free_ranges;
         Vector<Slab> m_small_slabs[13];
@@ -149,22 +150,45 @@ private:
         Vector<u16> m_reusable_small_slab_indices[13];
     };
 
+    static constexpr size_t entries_per_chunk_shift = 10;
+    static constexpr size_t entries_per_chunk = 1u << entries_per_chunk_shift;
+    static constexpr size_t max_chunks = 8192;
+
     struct Entry {
-        size_t size { 0 };
+        Atomic<u32> seq { 0 };
+        Atomic<u32> generation { 0 };
+        Atomic<size_t> offset { invalid_offset };
+        Atomic<size_t> size { 0 };
+        Atomic<size_t> capacity { 0 };
+        Atomic<size_t> reservation_size { 0 };
+
+        size_t writer_size { 0 };
         Allocator::Allocation allocation;
     };
 
-    PrimitiveStorageHandle install_allocation(Allocator::Allocation, size_t size);
-    Entry* entry_for(PrimitiveStorageHandle);
-    Entry const* entry_for(PrimitiveStorageHandle) const;
-    u8* data_unchecked(Entry const&) const;
-    ErrorOr<void> reallocate_entry(Entry&, size_t new_size, size_t new_capacity, ZeroFillNewBytes, bool force_large);
+    struct EntryChunk {
+        Entry entries[entries_per_chunk];
+    };
 
-    // All threads share the storage, so that a SharedArrayBuffer can be in several VMs. This guards the table of entries
-    // and the allocator, not the bytes of the storage.
+    struct EntrySnapshot {
+        size_t offset { invalid_offset };
+        size_t size { 0 };
+        size_t capacity { 0 };
+        size_t reservation_size { 0 };
+    };
+
+    PrimitiveStorageHandle install_allocation(Allocator::Allocation, size_t size);
+    Entry& ensure_entry_slot(u32 index);
+    Entry* entry_for(PrimitiveStorageHandle);
+    static void publish_entry(Entry&, u32 generation, size_t offset, size_t size, size_t capacity, size_t reservation_size);
+    bool read_snapshot(PrimitiveStorageHandle, EntrySnapshot&) const;
+    ErrorOr<void> reallocate_entry(Entry&, u32 generation, size_t new_size, size_t new_capacity, ZeroFillNewBytes, bool force_large);
+
+    // All threads share the storage, so that a SharedArrayBuffer can be in several VMs. This guards mutations to the
+    // table of entries and the allocator; read queries use the per-entry seqlock and lock-free chunk table.
     mutable Mutex m_mutex;
     Allocator m_allocator;
-    Vector<Entry> m_entries;
+    Atomic<EntryChunk*> m_chunks[max_chunks] {};
 };
 
 }
