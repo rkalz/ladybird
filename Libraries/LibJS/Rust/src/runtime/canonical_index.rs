@@ -16,15 +16,15 @@ pub enum CanonicalIndexType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanonicalIndex {
     index_type: CanonicalIndexType,
-    index: u32,
+    index: u64,
 }
 
 impl CanonicalIndex {
-    pub fn new(index_type: CanonicalIndexType, index: u32) -> Self {
+    pub fn new(index_type: CanonicalIndexType, index: u64) -> Self {
         Self { index_type, index }
     }
 
-    pub fn as_index(self) -> u32 {
+    pub fn as_index(self) -> u64 {
         assert!(self.is_index());
         self.index
     }

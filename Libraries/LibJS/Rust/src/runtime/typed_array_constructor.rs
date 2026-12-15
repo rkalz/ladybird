@@ -167,7 +167,7 @@ impl TypedArrayConstructor {
             for k in 0..length {
                 // i. Let Pk be ! ToString(𝔽(k)).
                 // NB: TypedArrayCreate made targetObj at least len elements long, which fits an index.
-                let index = CanonicalIndex::new(CanonicalIndexType::Index, k as u32);
+                let index = CanonicalIndex::new(CanonicalIndexType::Index, k as u64);
 
                 // ii. Let kValue be the first element of values.
                 // iii. Remove the first element from values.
@@ -229,7 +229,7 @@ impl TypedArrayConstructor {
 
             // e. Perform ? Set(targetObj, Pk, mappedValue, true).
             // NB: See step 6.e.vi; len fits an index too.
-            let index = CanonicalIndex::new(CanonicalIndexType::Index, k as u32);
+            let index = CanonicalIndex::new(CanonicalIndexType::Index, k as u64);
             typed_array_set_element(vm, &target_object, index, mapped_value)?;
 
             // f. Set k to k + 1.

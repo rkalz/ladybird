@@ -1,0 +1,9 @@
+byteLength: 4295032832
+u8.length: 4295032832
+idx=4294967295: u8[i]=65 at=65 dv=65 sub=[65]
+idx=4294967296: u8[i]=65 at=65 dv=65 sub=[65]
+idx=4294967301: u8[i]=65 at=65 dv=65 sub=[65]
+decode: hi
+findStringEnd len: 2
+u32: deadbeef u8: 239
+fill u8[+41]: 7

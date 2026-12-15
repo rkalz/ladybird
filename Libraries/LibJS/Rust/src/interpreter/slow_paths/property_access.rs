@@ -1685,7 +1685,7 @@ pub fn try_get_by_value_typed_array(vm: &Vm, values: &mut op::GetByValueValues) 
         return true;
     }
 
-    if !is_valid_integer_index(typed_array, CanonicalIndex::new(CanonicalIndexType::Index, index)) {
+    if !is_valid_integer_index(typed_array, CanonicalIndex::new(CanonicalIndexType::Index, u64::from(index))) {
         values.dst = Value::UNDEFINED;
         return true;
     }
@@ -1747,7 +1747,7 @@ pub fn try_put_by_value_typed_array(vm: &Vm, values: &op::PutByValueValues) -> b
         return false;
     }
 
-    if !is_valid_integer_index(typed_array, CanonicalIndex::new(CanonicalIndexType::Index, index)) {
+    if !is_valid_integer_index(typed_array, CanonicalIndex::new(CanonicalIndexType::Index, u64::from(index))) {
         return false;
     }
 

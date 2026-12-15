@@ -1358,7 +1358,7 @@ pub(crate) fn set_elements_to_numbers_if_unobservable(typed_array: &TypedArrayBa
     };
     // NB: Valid integer indices are those below the length of a typed array whose buffer is not detached.
     let buffer = typed_array.viewed_array_buffer();
-    if !is_valid_integer_index(typed_array, CanonicalIndex::new(CanonicalIndexType::Index, last_index))
+    if !is_valid_integer_index(typed_array, CanonicalIndex::new(CanonicalIndexType::Index, u64::from(last_index)))
         || buffer.is_shared_array_buffer()
     {
         return false;
@@ -1421,7 +1421,7 @@ fn initialize_typed_array_from_array_like(
         typed_array_set_element(
             vm,
             typed_array,
-            CanonicalIndex::new(CanonicalIndexType::Index, k as u32),
+            CanonicalIndex::new(CanonicalIndexType::Index, k as u64),
             k_value,
         )?;
 
@@ -1460,7 +1460,7 @@ fn initialize_typed_array_from_list(
         typed_array_set_element(
             vm,
             typed_array,
-            CanonicalIndex::new(CanonicalIndexType::Index, k as u32),
+            CanonicalIndex::new(CanonicalIndexType::Index, k as u64),
             value,
         )?;
 
@@ -1622,20 +1622,20 @@ pub fn compare_typed_array_elements(
     Ok(0.0)
 }
 
-/// CanonicalIndex::from_double(): the index of a double, or a RangeError if it does not fit in a u32.
+/// CanonicalIndex::from_double(): the index of a double, or a RangeError if it does not fit in 0..=2^53 - 1.
 pub fn canonical_index_from_double(
     vm: &Vm,
     index_type: CanonicalIndexType,
     index: f64,
 ) -> ThrowCompletionOr<CanonicalIndex> {
-    if index < f64::from(u32::MIN) || index > f64::from(u32::MAX) {
+    if !(0.0..=9007199254740991.0).contains(&index) {
         return vm.throw_completion(
             ErrorKind::RangeError,
             ErrorType::TypedArrayInvalidIntegerIndex,
             &[&AkDouble(index)],
         );
     }
-    Ok(CanonicalIndex::new(index_type, index as u32))
+    Ok(CanonicalIndex::new(index_type, index as u64))
 }
 
 /// Generates the class of each kind of typed array, of its prototype and of its constructor, and the functions that

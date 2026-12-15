@@ -1120,12 +1120,7 @@ impl TypedArrayPrototype {
         while k < final_ {
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Perform ! Set(O, Pk, value, true).
-            // NB: A CanonicalIndex holds a u32, which indexes every element except those of a view over a wasm
-            //     memory64 buffer larger than 4 GiB.
-            let Ok(index) = u32::try_from(k) else {
-                break;
-            };
-            let canonical_index = CanonicalIndex::new(CanonicalIndexType::Index, index);
+            let canonical_index = CanonicalIndex::new(CanonicalIndexType::Index, k as u64);
             let _ = typed_array_set_element(vm, &typed_array, canonical_index, value);
 
             // c. Set k to k + 1.

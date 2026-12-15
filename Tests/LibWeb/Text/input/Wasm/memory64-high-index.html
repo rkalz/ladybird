@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        const lines = [];
+        try {
+            const m = new WebAssembly.Memory({ initial: 65537n, maximum: 65600n, address: "i64" });
+            lines.push(`byteLength: ${m.buffer.byteLength}`);
+            const u8 = new Uint8Array(m.buffer);
+            lines.push(`u8.length: ${u8.length}`);
+
+            const dv = new DataView(m.buffer);
+            for (const i of [2**32 - 1, 2**32, 2**32 + 5]) {
+                u8[i] = 65;
+                lines.push(`idx=${i}: u8[i]=${u8[i]} at=${u8.at(i)} dv=${dv.getUint8(i)} sub=${JSON.stringify(Array.from(u8.subarray(i, i + 1)))}`);
+            }
+
+            u8.set([104, 105, 0], 2**32 + 16);
+            lines.push(`decode: ${new TextDecoder().decode(u8.slice(2**32 + 16, 2**32 + 18))}`);
+            let j = 2**32 + 16;
+            while (u8[j]) ++j;
+            lines.push(`findStringEnd len: ${j - (2**32 + 16)}`);
+
+            const u32 = new Uint32Array(m.buffer);
+            u32[(2**32 + 32) / 4] = 0xdeadbeef;
+            lines.push(`u32: ${u32[(2**32 + 32) / 4].toString(16)} u8: ${u8[2**32 + 32]}`);
+
+            u8.fill(7, 2**32 + 40, 2**32 + 42);
+            lines.push(`fill u8[+41]: ${u8[2**32 + 41]}`);
+        } catch (e) {
+            lines.push(`threw: ${e}`);
+        }
+        for (const line of lines) {
+            println(line);
+        }
+        done();
+    });
+</script>

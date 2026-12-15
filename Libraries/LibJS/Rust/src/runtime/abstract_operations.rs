@@ -2530,7 +2530,7 @@ pub fn canonical_numeric_index_string(property_key: &PropertyKey, mode: Canonica
     assert!(property_key.is_string() || property_key.is_number());
 
     if property_key.is_number() {
-        return CanonicalIndex::new(CanonicalIndexType::Index, property_key.as_number());
+        return CanonicalIndex::new(CanonicalIndexType::Index, u64::from(property_key.as_number()));
     }
 
     if mode != CanonicalIndexMode::DetectNumericRoundtrip {
@@ -2589,10 +2589,10 @@ pub fn canonical_numeric_index_string(property_key: &PropertyKey, mode: Canonica
 
     // 3. If SameValue(! ToString(n), argument) is true, return n.
     if Utf16View::Utf16(&number_to_utf16_string(number)) == argument {
-        // NB: Array index keys are numbers, so the only integer a u32 holds that reaches here is 2^32 - 1, the last
-        //     index of a typed array of 2^32 elements. Other numbers are never valid integer indices.
-        if number == f64::from(u32::MAX) {
-            return CanonicalIndex::new(CanonicalIndexType::Index, u32::MAX);
+        // NB: Array index keys are numbers, so integers here are >= 2^32 - 1; they are integer indices of
+        //     typed arrays over buffers larger than 4 GiB (e.g. wasm memory64).
+        if number >= 0.0 && number.fract() == 0.0 && number <= 9007199254740991.0 {
+            return CanonicalIndex::new(CanonicalIndexType::Index, number as u64);
         }
         return CanonicalIndex::new(CanonicalIndexType::Numeric, 0);
     }
