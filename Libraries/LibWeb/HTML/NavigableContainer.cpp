@@ -110,6 +110,7 @@ void NavigableContainer::create_new_child_navigable()
     m_reported_content_navigable_viewport = {};
     m_reported_stats_displayed = {};
     navigable->set_container({}, this);
+    this->document().invalidate_window_named_property_caches();
 
     publish_dom_paint_facts();
     set_needs_repaint();
@@ -459,6 +460,7 @@ void NavigableContainer::swap_content_navigable_to_remote(Badge<Page>, Replicate
         window_proxy->set_window(remote_navigable->active_window());
     }
     m_content_navigable = remote_navigable;
+    document().invalidate_window_named_property_caches();
     remote_navigable->give_natural_size_to_container();
     publish_dom_paint_facts();
     set_needs_repaint();
@@ -478,6 +480,7 @@ void NavigableContainer::swap_content_navigable_to_local(Badge<Page>, LocalNavig
     VERIFY(remote_navigable.provisional_navigable().ptr() == &navigable);
 
     m_content_navigable = navigable;
+    document().invalidate_window_named_property_caches();
     publish_dom_paint_facts();
     set_needs_repaint();
 

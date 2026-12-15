@@ -50,6 +50,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/MessagePort.h>
+#include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/PageTransitionEvent.h>
@@ -978,6 +979,10 @@ void Window::set_name(Utf16View name)
     auto navigable_target_name = Utf16String::from_utf16(name);
     auto active_session_history_entry = navigable->active_session_history_entry();
     active_session_history_entry->document_state()->set_navigable_target_name(navigable_target_name);
+    if (auto* local_parent = as_if<LocalNavigable>(navigable->parent().ptr())) {
+        if (auto parent_document = local_parent->active_document())
+            parent_document->invalidate_window_named_property_caches();
+    }
     navigable->page().client().page_did_update_session_history_entry_document_state_navigable_target_name(
         navigable->id(), session_history_entry_identity(*active_session_history_entry), navigable_target_name);
 }
@@ -2105,6 +2110,8 @@ bool Window::is_supported_property_name(Utf16FlyString const& name) const
         if (is_named_element_by_name(*element) && element->name() == name)
             return true;
     }
+    if (HTML::NavigableContainer::all_instances().is_empty())
+        return false;
     return const_cast<Window&>(*this).document_tree_child_navigable_target_name_property_set().contains(name);
 }
 

@@ -8290,6 +8290,8 @@ void Document::subtree_was_moved(Badge<DOM::Node>, DOM::Node& subtree, DOM::Node
 
     if (named_elements_changed)
         did_add_supported_property_name();
+    if (moved_ids || named_elements_changed)
+        invalidate_window_named_property_caches();
 
     // NB: Form owners and SVG references must observe all of the subtree's IDs in their final scopes and order.
     // NB: libweb_rust keeps the elements with a form attribute, see Rust/src/html/form_owner.rs.
@@ -8318,6 +8320,8 @@ void Document::element_id_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> ele
     } else {
         (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
     }
+    if (element->id().has_value() && element->root().is_document())
+        invalidate_window_named_property_caches();
 
     // NB: libweb_rust has moved the element between the entries of the map of elements by ID, see
     //     Rust/src/dom/id_map.rs.
@@ -8343,6 +8347,8 @@ void Document::element_with_id_was_added(Badge<DOM::Element>, GC::Ref<DOM::Eleme
         if (is_named_element_by_id(*element))
             did_add_supported_property_name();
     }
+    if (element->root().is_document())
+        invalidate_window_named_property_caches();
 
     // NB: libweb_rust has put the element in the map of elements by ID, see Rust/src/dom/id_map.rs.
     if (auto id = element->id(); id.has_value()) {
@@ -8376,6 +8382,8 @@ void Document::element_name_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> e
     } else {
         (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
     }
+    if (element->name().has_value() && element->root().is_document())
+        invalidate_window_named_property_caches();
 }
 
 void Document::element_with_name_was_added(Badge<DOM::Element>, GC::Ref<DOM::Element> element)
@@ -8384,11 +8392,19 @@ void Document::element_with_name_was_added(Badge<DOM::Element>, GC::Ref<DOM::Ele
         insert_in_tree_order(m_potentially_named_elements, element);
         did_add_supported_property_name();
     }
+    if (element->root().is_document())
+        invalidate_window_named_property_caches();
 }
 
 void Document::did_add_supported_property_name()
 {
     Bindings::web_bindings_invalidate_property_lookup_caches_of_main_world_wrapper(this);
+}
+
+void Document::invalidate_window_named_property_caches()
+{
+    if (auto window = this->window())
+        Bindings::web_bindings_invalidate_window_named_properties_caches(window.ptr());
 }
 
 void Document::element_with_name_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Element> element)

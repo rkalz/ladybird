@@ -1,0 +1,12 @@
+warm dynId sawDefined=false
+after insert div#dynId: true
+warm dynId2 sawDefined=false
+after set span.id=dynId2: true
+warm dynImg sawDefined=false
+after insert img[name=dynImg]: true
+warm dynFrame sawDefined=false
+after insert iframe[name=dynFrame]: true
+warm dynRenamedFrame sawDefined=false
+after iframe.contentWindow.name=dynRenamedFrame: true
+after remove div#dynId, warm sawDefined=false
+after re-insert div#dynId: true

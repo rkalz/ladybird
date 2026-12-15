@@ -411,6 +411,10 @@ RefPtr<SessionHistoryEntry> LocalNavigable::active_session_history_entry() const
 void LocalNavigable::set_active_session_history_entry(RefPtr<SessionHistoryEntry> entry)
 {
     m_active_session_history_entry = move(entry);
+    if (auto* local_parent = as_if<LocalNavigable>(this->parent().ptr())) {
+        if (auto parent_document = local_parent->active_document())
+            parent_document->invalidate_window_named_property_caches();
+    }
 }
 
 RefPtr<SessionHistoryEntry> LocalNavigable::current_session_history_entry() const
@@ -590,6 +594,10 @@ void LocalNavigable::initialize_navigable(NonnullRefPtr<DocumentState> document_
 
     // 5. Set navigable's parent to parent.
     set_parent(parent);
+    if (auto* local_parent = as_if<LocalNavigable>(parent.ptr())) {
+        if (auto parent_document = local_parent->active_document())
+            parent_document->invalidate_window_named_property_caches();
+    }
 
     // 6. Set the initial visibility state of documentState's document to navigable's traversable navigable's system visibility state.
     document->set_initial_visibility_state(system_visibility_state);
@@ -645,6 +653,10 @@ void LocalNavigable::activate_history_entry(NonnullRefPtr<SessionHistoryEntry> e
     //     a reconstructed entry only knows by ID.
     m_active_session_history_entry = entry;
     set_active_document(new_document);
+    if (auto* local_parent = as_if<LocalNavigable>(this->parent().ptr())) {
+        if (auto parent_document = local_parent->active_document())
+            parent_document->invalidate_window_named_property_caches();
+    }
 
     // 5. Make active newDocument.
     new_document->make_active();
@@ -2347,6 +2359,10 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
 
     // 14. Set navigable's active session history entry to historyEntry.
     m_active_session_history_entry = history_entry;
+    if (auto* local_parent = as_if<LocalNavigable>(this->parent().ptr())) {
+        if (auto parent_document = local_parent->active_document())
+            parent_document->invalidate_window_named_property_caches();
+    }
 
     // AD-HOC: The spec sets a document's latest entry only in "update document for history step application" and in the
     //         URL and history update steps, and an initial about:blank gets one only once something runs the latter on

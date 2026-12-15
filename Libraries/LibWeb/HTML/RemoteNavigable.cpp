@@ -162,8 +162,18 @@ void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
     auto was_delaying_the_load_event_of_its_container = m_replicated_state.delays_the_load_event_of_its_container;
     auto previous_compositor_context_id = m_replicated_state.compositor_context_id;
     auto previous_natural_size = m_replicated_state.natural_size_of_active_document;
+    auto previous_target_name = m_replicated_state.target_name;
+    auto previous_origin = m_replicated_state.active_document_origin;
     m_replicated_state = move(state);
     DOM::Document::invalidate_full_activity();
+
+    if (previous_target_name != m_replicated_state.target_name
+        || previous_origin != m_replicated_state.active_document_origin) {
+        if (auto* local_parent = as_if<LocalNavigable>(this->parent().ptr())) {
+            if (auto parent_document = local_parent->active_document())
+                parent_document->invalidate_window_named_property_caches();
+        }
+    }
 
     // The documents of the navigable's children hosted here composite into the context its document is painted
     // through, wherever that document is hosted.

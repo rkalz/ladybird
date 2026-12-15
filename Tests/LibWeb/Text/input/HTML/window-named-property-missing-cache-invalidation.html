@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+test(() => {
+    function warmMissing(reader) {
+        let sawDefined = false;
+        for (let i = 0; i < 2000; ++i) {
+            if (reader() !== undefined)
+                sawDefined = true;
+        }
+        return sawDefined;
+    }
+
+    const readDynId = () => window.dynId;
+    const readDynId2 = () => window.dynId2;
+    const readDynImg = () => window.dynImg;
+    const readDynFrame = () => window.dynFrame;
+    const readDynRenamedFrame = () => window.dynRenamedFrame;
+
+    println(`warm dynId sawDefined=${warmMissing(readDynId)}`);
+    const div = document.createElement("div");
+    div.id = "dynId";
+    document.body.appendChild(div);
+    println(`after insert div#dynId: ${readDynId() === div}`);
+
+    println(`warm dynId2 sawDefined=${warmMissing(readDynId2)}`);
+    const span = document.createElement("span");
+    document.body.appendChild(span);
+    span.id = "dynId2";
+    println(`after set span.id=dynId2: ${readDynId2() === span}`);
+
+    println(`warm dynImg sawDefined=${warmMissing(readDynImg)}`);
+    const img = document.createElement("img");
+    img.setAttribute("name", "dynImg");
+    document.body.appendChild(img);
+    println(`after insert img[name=dynImg]: ${readDynImg() === img}`);
+
+    println(`warm dynFrame sawDefined=${warmMissing(readDynFrame)}`);
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("name", "dynFrame");
+    document.body.appendChild(iframe);
+    println(`after insert iframe[name=dynFrame]: ${readDynFrame() === iframe.contentWindow}`);
+
+    println(`warm dynRenamedFrame sawDefined=${warmMissing(readDynRenamedFrame)}`);
+    iframe.contentWindow.name = "dynRenamedFrame";
+    println(`after iframe.contentWindow.name=dynRenamedFrame: ${readDynRenamedFrame() === iframe.contentWindow}`);
+
+    div.remove();
+    println(`after remove div#dynId, warm sawDefined=${warmMissing(readDynId)}`);
+    document.body.appendChild(div);
+    println(`after re-insert div#dynId: ${readDynId() === div}`);
+});
+</script>

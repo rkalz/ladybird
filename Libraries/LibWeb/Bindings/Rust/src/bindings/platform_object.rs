@@ -22,7 +22,8 @@ use std::borrow::Cow;
 use ak::Utf16FlyString;
 use libjs_rust::api::{
     ErrorKind, ErrorType, Gc, HostObject, JS_HOST_CLASS_IMMUTABLE_PROTOTYPE, JS_HOST_CLASS_IS_PLATFORM_OBJECT,
-    JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
+    JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS,
+    JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE,
     JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH, JS_HOST_CLASS_OBJECT,
     JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY, JSCompletion, JSHostClass, JSHostObjectHooks, JSObject,
     JSPropertyDescriptor, JSPropertyKey, JSSetCacheMetadata, JSValue, JSValueSink, Must, Object, PrimitiveString,
@@ -543,14 +544,14 @@ static WINDOW_PROPERTIES_HOOKS: JSHostObjectHooks = JSHostObjectHooks {
 // https://webidl.spec.whatwg.org/#named-properties-object-setprototypeof
 // NB: Only a ShadowRealm's global prototype chain is mutable, so [[SetPrototypeOf]] is always SetImmutablePrototype, which
 //     the class flag gives the object.
-static WINDOW_PROPERTIES_HOST_CLASS: JSHostClass = JSHostClass::new(
+pub(crate) static WINDOW_PROPERTIES_HOST_CLASS: JSHostClass = JSHostClass::new(
     JS_HOST_CLASS_OBJECT,
     "WindowProperties",
     None,
     (&raw const WINDOW_PROPERTIES_HOOKS).cast(),
     JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS
         | JS_HOST_CLASS_IMMUTABLE_PROTOTYPE
-        | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE
+        | JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE
         | JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH,
 );
 

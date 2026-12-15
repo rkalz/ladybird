@@ -2255,7 +2255,13 @@ impl Object {
         receiver: Value,
         metadata_for_caller: Option<&mut CacheableGetPropertyMetadata>,
     ) -> ThrowCompletionOr<Value> {
-        let mut metadata = CacheableGetPropertyMetadata::default();
+        let mut metadata = CacheableGetPropertyMetadata {
+            property_absence_is_cacheable: metadata_for_caller
+                .as_ref()
+                .is_some_and(|caller| caller.property_absence_is_cacheable)
+                && self.is_cacheable_for_absence_of(vm, property_key),
+            ..Default::default()
+        };
         let value = self.internal_get(
             vm,
             property_key,
@@ -2264,7 +2270,11 @@ impl Object {
             PropertyLookupPhase::PrototypeChain,
         )?;
         if let Some(metadata_for_caller) = metadata_for_caller
-            && metadata.r#type == CacheableGetPropertyMetadataType::GetPropertyInPrototypeChain
+            && matches!(
+                metadata.r#type,
+                CacheableGetPropertyMetadataType::GetPropertyInPrototypeChain
+                    | CacheableGetPropertyMetadataType::GetMissingProperty
+            )
         {
             *metadata_for_caller = metadata;
         }

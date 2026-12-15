@@ -482,6 +482,31 @@ pub unsafe extern "C" fn web_bindings_invalidate_property_lookup_caches_of_main_
     }
 }
 
+/// Invalidates the property lookup caches of `Window`'s `WindowProperties` named-properties object in the main world,
+/// if it has one, for C++.
+///
+/// # Safety
+///
+/// `window` must be the start of the cell of a live `HTML::Window`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_invalidate_window_named_properties_caches(window: NonNull<c_void>) {
+    // SAFETY: Guaranteed by the caller.
+    if let Some(wrapper) = unsafe { main_world_wrapper(window) } {
+        // SAFETY: The wrapper is live.
+        let vm = unsafe { vm_of_cell(wrapper.as_ptr().cast()) };
+        if let Some(window_properties) = wrapper.prototype().and_then(|prototype| prototype.prototype())
+            && host_class_of(&window_properties).is_some_and(|class| {
+                core::ptr::eq(
+                    class,
+                    &raw const crate::bindings::platform_object::WINDOW_PROPERTIES_HOST_CLASS,
+                )
+            })
+        {
+            window_properties.invalidate_property_lookup_caches(vm);
+        }
+    }
+}
+
 /// Clears the value that the wrapper of the wrappable in the main world, if it has one, cached for the accessor of
 /// the name, for C++.
 ///

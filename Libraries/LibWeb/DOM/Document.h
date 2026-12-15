@@ -1415,6 +1415,7 @@ public:
     void element_name_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> element);
     void element_with_name_was_added(Badge<DOM::Element>, GC::Ref<DOM::Element> element);
     void element_with_name_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Element> element);
+    void invalidate_window_named_property_caches();
 
     // https://drafts.csswg.org/css-anchor-position-1/#determining
     AnchorNameMap& anchor_name_map() { return m_anchor_name_map; }
