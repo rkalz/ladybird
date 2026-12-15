@@ -87,8 +87,9 @@ truncations, unless their flags say they cannot), and are neither removed nor mo
 | ReadField, WriteField | Fields of runtime data that change, like the size of a memory or table, or a segment's length. |
 | TableElement, TableStore | A table's element, after checking the index against its size. |
 | GlobalGet, GlobalSet | A global's value, through its storage pointer. Gets of immutable globals are pure. |
-| Load, Store | Memory 0 at base + zero-extended index + offset; may trap. With a pointer or a GC object as the base and a zero index, any other address, like a checked access's or a field's. |
+| Load, Store | Memory 0 at base + zero-extended index + offset, or another memory / a memory64 with a checked i64 index; may trap. With a pointer or a GC object as the base and a zero index, any other address, like a checked access's or a field's. |
 | CheckedAddress | The address of an access of a memory without guard pages, or an atomic access, after checking it against the memory's size (and for atomics, its alignment). |
+| CheckIndex | A memory64 i64 index, after checking that it is below the memory's capacity. |
 | AtomicRmw, AtomicCompareExchange, AtomicFence | Atomic read-modify-write operations at an address (add, sub, and, or, xor, exchange), compare-exchange, and `atomic.fence`. |
 | Rtt | The runtime type of one of the module's types. |
 | I31New, I31Get | `ref.i31`, and the value of an i31 reference. |
@@ -143,7 +144,9 @@ identities, constants to the right, `eqz` of a comparison as the inverted compar
 by constants that cannot trap. Floats are not folded, since NaN payloads are observable.
 
 Pure nodes are value numbered in a table whose entries are undone when the construct that made them
-ends, so every hit dominates its use. Constants are numbered function-wide. Global values are
+ends, so every hit dominates its use. `CheckIndex` is value numbered too: a dominating equal check
+already passed (or trapped), and its `Read` effect keeps it out of LICM and cleanup removal. Constants
+are numbered function-wide. Global values are
 numbered too, keyed by epochs that `global.set` of the global and calls advance; a loop advances
 them at its header, since its body may write any global before the header runs again, and
 `global.set` makes the stored value the global's known value.
@@ -301,8 +304,12 @@ does not preserve, so values stay in rbx and r12 to r15 across them. Growing cal
 helpers; fill, copy and init of memories and tables call the JIT's (`runtime.rs`), which return 0 or
 the trap code.
 
-**Memories without guard pages and atomics** (`builder/memories.rs`). An access of a memory64, or of
-a memory other than memory 0, is a `CheckedAddress` and a `Load` or `Store` at it. `CheckedAddress`
+**Memories without guard pages and atomics** (`builder/memories.rs`). A memory64 reserves `MEMORY64_GUARD_SIZE`
+faulting bytes past its capacity (`MemoryData::capacity`). Non-atomic memory64 accesses whose `offset + size`
+fits in `MEMORY64_GUARD_SIZE` only check `index < capacity` (`CheckIndex`) and access `base + index + offset`
+with `Load`, `VectorLoad`, or `Store`, trapping via the fault handler when touching uncommitted pages or the
+guard region. Other accesses of a memory64, accesses of a memory other than memory 0, and atomic accesses are
+a `CheckedAddress` and a `Load` or `Store` at it. `CheckedAddress`
 computes the end of the access, index + offset + size, in 64 bits, trapping where that wraps around
 (only a memory64's can), compares it with the memory's size, and returns base + end - size. Atomic
 accesses take the same path for every memory, and check the end for alignment too, after the bounds,

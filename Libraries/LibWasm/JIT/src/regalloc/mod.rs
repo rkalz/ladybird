@@ -326,6 +326,7 @@ fn constraints_for_cpu(func: &Func, value: Value, cpu_features: crate::asm::x86_
                 constraints.inputs[2] = Input::RegisterOrConstant;
             }
         }
+        Op::CheckIndex => constraints.reuse_first = true,
         Op::AtomicRmw => {
             constraints.temps[0] = Temp::Fixed(RAX);
             if matches!(

@@ -44,6 +44,7 @@ impl CodeGenerator<'_> {
         let input = |index: usize| gpr(record.inputs[index]);
         match node.op {
             Op::CheckedAddress => self.checked_address(value),
+            Op::CheckIndex => self.check_index(value),
             Op::AtomicRmw => {
                 let size = 1u32 << node.flags;
                 let (address, operand) = (Address::new(input(0), 0), input(1));
@@ -235,6 +236,17 @@ impl CodeGenerator<'_> {
             output,
             &Address::indexed(output, end, Scale::One, -(size as i32)),
         );
+    }
+
+    fn check_index(&mut self, value: Value) {
+        let record = *self.allocation.node(value);
+        let (index, limit, output) = (gpr(record.inputs[0]), gpr(record.inputs[1]), gpr(record.output));
+        let out_of_bounds = self.trap_label(TRAP_MEMORY_OUT_OF_BOUNDS);
+        self.asm.alu_rr(AluOp::Cmp, Width::W64, index, limit);
+        self.asm.jcc(Cond::AboveOrEqual, out_of_bounds);
+        if output != index {
+            self.asm.mov_rr(Width::W64, output, index);
+        }
     }
 
     /// `cmp dword [address], operand`.

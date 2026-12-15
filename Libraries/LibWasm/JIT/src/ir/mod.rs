@@ -688,7 +688,8 @@ ops! {
     /// args: the global's storage, value, global index.
     GlobalSet: Fixed(2), Write, "global_set";
 
-    // Memory 0, a memory32 with guard pages: the access is at base + zero-extended index + offset.
+    // Linear memories: memory 0 as a memory32 with guard pages, or another memory / a memory64 with a checked i64
+    // index: the access is at base + index + offset (with i32 indices zero-extended).
     /// args: base, index, offset; flags: LoadKind.
     Load: Fixed(2), Read, "load";
     /// operands: base, index, value; args[2]: offset; flags: log2 of the size.
@@ -716,6 +717,11 @@ ops! {
     /// CHECKED_ATOMIC, CHECKED_MEMORY64. The address of the access at index + offset, after checking that it is in
     /// the memory, and for atomics then that it is aligned.
     CheckedAddress: Fixed(3), Read, "checked_address";
+    /// args: index (i64), limit (i64: the memory's capacity). The index, after checking that it is below the limit
+    /// (TRAP_MEMORY_OUT_OF_BOUNDS). With MEMORY64_GUARD_SIZE faulting bytes past the capacity, an access of up to that
+    /// many bytes past a checked index stays in the memory's reservation. Value numbered: equal checks that dominate
+    /// make it redundant.
+    CheckIndex: Fixed(2), Read, "check_index";
     /// args: address, value, the `AtomicOp`; flags: log2 of the size. Applies the op atomically and returns the old
     /// value, zero-extended.
     AtomicRmw: Fixed(2), Write, "atomic_rmw";

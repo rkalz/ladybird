@@ -21,14 +21,15 @@ impl CodeGenerator<'_> {
     fn memory_address(&mut self, value: Value, base: Register, index: Register, offset: u32) -> Address {
         let base = gpr(base);
         if index == CONSTANT_INPUT {
+            // NB: A `CheckIndex` output is never a constant input.
             let constant = self.immediate(value, 1) & 0xffff_ffff;
             return Address::new(base, (constant + u64::from(offset)) as i32);
         }
         if let Ok(offset) = i32::try_from(offset) {
             return Address::indexed(base, gpr(index), Scale::One, offset);
         }
-        // NB: Offsets of 2^31 and up do not fit a displacement; the index and offset, both below 2^32, add up
-        //     without overflowing 64 bits.
+        // NB: Offsets of 2^31 and up do not fit a displacement; `index` (< 2^34 for memory64, < 2^32 for memory32)
+        //     and `offset` (< 2^32) add up without overflowing 64 bits.
         self.asm.mov_ri(SCRATCH, u64::from(offset));
         self.asm.add_rr(Width::W64, SCRATCH, gpr(index));
         Address::indexed(base, SCRATCH, Scale::One, 0)

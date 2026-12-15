@@ -71,9 +71,7 @@ impl Builder {
             debug_assert_eq!(argument.memory, 0, "plain accesses are of memory 0");
             return (self.memory_base, index, argument.offset as u32);
         }
-        let address = self.checked_address(func, module, argument, index, size_log2, false);
-        let zero = self.constant(func, Type::I32, 0);
-        (address, zero, 0)
+        self.memory_access(func, module, argument, index, size_log2)
     }
 
     fn store(&mut self, func: &mut Func, (base, index, offset): (Value, Value, u32), value: Value, size_log2: u8) {

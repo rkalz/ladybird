@@ -260,7 +260,9 @@ fn check_types(func: &Func, value: Value, error: &mut impl FnMut(String)) {
         }
         Op::Phi => same(node.ty),
         // NB: GC objects' fields are accessed at the object's reference.
-        Op::Load | Op::Store => matches!(input_type(0), Type::Pointer | Type::Ref) && input_type(1) == Type::I32,
+        Op::Load | Op::Store => {
+            matches!(input_type(0), Type::Pointer | Type::Ref) && matches!(input_type(1), Type::I32 | Type::I64)
+        }
         Op::Branch => input_type(0) == Type::I32,
         Op::BrTable => input_type(0) == Type::I32,
         Op::InstanceField | Op::LoadPointer | Op::GlobalGet | Op::GlobalSet | Op::Offset | Op::FrameLoad => {
@@ -274,6 +276,7 @@ fn check_types(func: &Func, value: Value, error: &mut impl FnMut(String)) {
                 && input_type(2) == Type::I64
                 && node.ty == Type::Pointer
         }
+        Op::CheckIndex => input_type(0) == Type::I64 && input_type(1) == Type::I64 && node.ty == Type::I64,
         Op::AtomicRmw | Op::AtomicCompareExchange => {
             input_type(0) == Type::Pointer
                 && matches!(node.ty, Type::I32 | Type::I64)

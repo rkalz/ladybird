@@ -782,6 +782,7 @@ impl<'a> CodeGenerator<'a> {
             | Op::Helper => self.lower_runtime(value),
             Op::VectorLoad => self.lower_memory(value),
             Op::CheckedAddress
+            | Op::CheckIndex
             | Op::AtomicRmw
             | Op::AtomicCompareExchange
             | Op::AtomicFence

@@ -39,6 +39,7 @@ impl CodeGenerator<'_> {
         let input = |index: usize| gpr(record.inputs[index]);
         match node.op {
             Op::CheckedAddress => self.checked_address(value),
+            Op::CheckIndex => self.check_index(value),
             Op::AtomicRmw => {
                 let size = AtomicSize::from_log2(u32::from(node.flags));
                 let (address, operand) = (input(0), input(1));
@@ -291,6 +292,17 @@ impl CodeGenerator<'_> {
         );
         self.asm.add(Width::W64, output, output, end, Shift::Lsl, 0);
         self.asm.sub_imm(Width::W64, output, output, size as u32, false);
+    }
+
+    fn check_index(&mut self, value: Value) {
+        let record = *self.allocation.node(value);
+        let (index, limit, output) = (gpr(record.inputs[0]), gpr(record.inputs[1]), gpr(record.output));
+        let out_of_bounds = self.trap_label(TRAP_MEMORY_OUT_OF_BOUNDS);
+        self.asm.cmp(Width::W64, index, limit);
+        self.asm.b_cond(Cond::Hs, out_of_bounds);
+        if output != index {
+            self.asm.mov(Width::W64, output, index);
+        }
     }
 
     /// Compares the u32 in `register` with `operand`.

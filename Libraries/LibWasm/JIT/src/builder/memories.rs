@@ -14,10 +14,11 @@ use crate::ir::{
     AtomicOp, CHECKED_ATOMIC, CHECKED_MEMORY64, Func, Helper, LOAD_ATOMIC, LoadKind, Node, Op, Type, Value,
 };
 use libwasm_module::Module;
-use libwasm_module::abi::TRAP_EXPECTED_SHARED_MEMORY;
+use libwasm_module::abi::{MEMORY64_GUARD_SIZE, MemoryData, TRAP_EXPECTED_SHARED_MEMORY};
 use libwasm_module::instruction_tables::{AtomicKind, atomic_kind};
 use libwasm_module::opcode::atomic;
 use libwasm_module::types::{AddressType, ValType};
+use std::mem::offset_of;
 
 impl Builder {
     /// The address of an access of `1 << size_log2` bytes at `index` + `argument.offset` in `argument.memory`, after
@@ -63,21 +64,69 @@ impl Builder {
         Self::append(func, Node::new(Op::Store, Type::None, size_log2, [start, 3, offset]));
     }
 
+    /// The base, index, and offset of a non-atomic access of `1 << size_log2` bytes at `index` + `argument.offset`
+    /// in `argument.memory`. Memory64 accesses whose `offset + size <= MEMORY64_GUARD_SIZE` only check the index
+    /// against the memory's capacity and rely on the uncommitted/guard region to fault past `size`; others fall back
+    /// to `CheckedAddress`.
+    pub(super) fn memory_access(
+        &mut self,
+        func: &mut Func,
+        module: &Module,
+        argument: MemoryArgument,
+        index: Value,
+        size_log2: u8,
+    ) -> (Value, Value, u32) {
+        let memory64 = module.memory_space[argument.memory as usize].limits.address_type == AddressType::I64;
+        let size = 1u64 << size_log2;
+        if memory64
+            && argument
+                .offset
+                .checked_add(size)
+                .is_some_and(|end| end <= MEMORY64_GUARD_SIZE)
+        {
+            let data = self.memory_data(func, argument.memory);
+            let base = if argument.memory == 0 {
+                self.memory_base
+            } else {
+                self.pure(
+                    func,
+                    Node::new(Op::LoadPointer, Type::Pointer, 0, [data, offset_of!(MemoryData, base) as u32, 0]),
+                )
+            };
+            let limit = self.pure(
+                func,
+                Node::new(Op::LoadPointer, Type::I64, 0, [data, offset_of!(MemoryData, capacity) as u32, 0]),
+            );
+            // Value-numbering `CheckIndex` is safe: a dominating equal check already passed (or trapped), and the node
+            // is `Read`, so LICM and cleanup neither move nor delete it.
+            let checked = self.pure(
+                func,
+                Node::new(Op::CheckIndex, Type::I64, 0, [func.resolve(index), limit, 0]),
+            );
+            return (base, checked, argument.offset as u32);
+        }
+        let address = self.checked_address(func, module, argument, index, size_log2, false);
+        let zero = self.constant(func, Type::I32, 0);
+        (address, zero, 0)
+    }
+
     /// A core load or store in its bounds-checked form (quickening rule 1).
     pub(super) fn checked_access(&mut self, func: &mut Func, module: &Module, opcode: u8, argument: MemoryArgument) {
         if opcode <= libwasm_module::opcode::I64_LOAD32_U {
             let (kind, ty) = load_kind(opcode);
             let index = self.pop();
             let size_log2 = kind.size().trailing_zeros() as u8;
-            let address = self.checked_address(func, module, argument, index, size_log2, false);
-            let value = self.load_at(func, kind, ty, address, 0);
+            let (base, index, offset) = self.memory_access(func, module, argument, index, size_log2);
+            let value = Self::append(func, Node::new(Op::Load, ty, kind as u8, [base, index, offset]));
             self.push(value);
         } else {
-            let value = self.pop();
+            let value = func.resolve(self.pop());
             let index = self.pop();
             let size_log2 = store_size_log2(opcode);
-            let address = self.checked_address(func, module, argument, index, size_log2, false);
-            self.store_at(func, size_log2, address, 0, value);
+            let (base, index, offset) = self.memory_access(func, module, argument, index, size_log2);
+            let start = func.operands.len() as u32;
+            func.operands.extend_from_slice(&[base, index, value]);
+            Self::append(func, Node::new(Op::Store, Type::None, size_log2, [start, 3, offset]));
         }
     }
 

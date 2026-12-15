@@ -47,6 +47,7 @@ impl CodeGenerator<'_> {
     ) -> MemOperand {
         let base = gpr(base);
         if index == CONSTANT_INPUT {
+            // NB: A `CheckIndex` output is never a constant input.
             let constant = (self.immediate(value, 1) & 0xffff_ffff) + u64::from(offset);
             if fits_offset(constant as i64, size_log2) {
                 return MemOperand::Offset(base, constant as i32);
@@ -67,7 +68,7 @@ impl CodeGenerator<'_> {
                 shifted: false,
             };
         }
-        // NB: The index and offset, both below 2^32, add up without overflowing 64 bits.
+        // NB: `index` (< 2^34 for memory64, < 2^32 for memory32) and `offset` (< 2^32) add up without overflowing 64 bits.
         self.asm.add_any(ADDRESS, gpr(index), i64::from(offset), ADDRESS);
         MemOperand::Register {
             base,
