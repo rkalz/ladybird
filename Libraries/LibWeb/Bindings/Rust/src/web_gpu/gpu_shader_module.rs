@@ -7,7 +7,7 @@
 //! GPUShaderModule, https://www.w3.org/TR/webgpu/#gpushadermodule
 
 use libjs_rust::api::{Trace, Vm};
-use libwebgpu_wire::ShaderModuleId;
+use libwebgpu_wire::{ResourceKind, ShaderModuleId};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
@@ -17,7 +17,7 @@ use crate::web_gpu::gpu_compilation_info::GPUCompilationInfo;
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
 use crate::web_gpu::gpu_pipeline_layout::GPUPipelineLayoutOrAutoLayoutMode;
-use crate::web_gpu::{LabelSlot, RootedPromise};
+use crate::web_gpu::{LabelSlot, ResourceReleaseGuard, RootedPromise};
 
 #[derive(Clone, Trace)]
 pub(crate) struct GPUShaderModuleCompilationHint {
@@ -38,6 +38,8 @@ pub(crate) struct GPUShaderModule {
     shader_module_id: ShaderModuleId,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPUShaderModule {}
@@ -49,10 +51,17 @@ impl GPUShaderModule {
         shader_module_id: ShaderModuleId,
         label: &UsvString,
     ) -> Ref<Self> {
+        let release_id = if shader_module_id.is_valid() {
+            shader_module_id.0
+        } else {
+            0
+        };
+        let client_generation = device.client_generation();
         allocate(vm, |_| Self {
             device,
             shader_module_id,
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::ShaderModule, release_id),
         })
     }
 

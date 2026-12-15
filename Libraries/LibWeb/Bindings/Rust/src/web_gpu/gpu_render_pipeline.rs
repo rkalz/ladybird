@@ -10,7 +10,7 @@ use libjs_rust::api::{Trace, Vm};
 use libwebgpu_wire::{
     BindGroupLayoutId, BlendComponentDesc, BlendFactor, BlendOperation, BlendStateDesc, ColorTargetStateDesc, CullMode,
     DepthStencilStateDesc, FragmentStateDesc, FrontFace, IndexFormat, MultisampleStateDesc, PrimitiveStateDesc,
-    PrimitiveTopology, RenderPipelineId, StencilFaceStateDesc, StencilOperation, VertexAttributeDesc,
+    PrimitiveTopology, RenderPipelineId, ResourceKind, StencilFaceStateDesc, StencilOperation, VertexAttributeDesc,
     VertexBufferLayoutDesc, VertexFormat, VertexStateDesc, VertexStepMode,
 };
 
@@ -18,7 +18,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ResourceReleaseGuard};
 use crate::web_gpu::gpu::GPUTextureFormat;
 use crate::web_gpu::gpu_bind_group_layout::GPUBindGroupLayout;
 use crate::web_gpu::gpu_compute_pipeline::{GPUPipelineDescriptorBase, GPUProgrammableStage};
@@ -495,6 +495,8 @@ pub(crate) struct GPURenderPipeline {
     invalid: bool,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPURenderPipeline {}
@@ -510,6 +512,8 @@ impl GPURenderPipeline {
         invalid: bool,
         label: &UsvString,
     ) -> Ref<Self> {
+        let release_id = if pipeline_id.is_valid() { pipeline_id.0 } else { 0 };
+        let client_generation = device.client_generation();
         allocate(vm, |_| Self {
             device,
             pipeline_id,
@@ -518,6 +522,7 @@ impl GPURenderPipeline {
             explicit_layouts,
             invalid,
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::RenderPipeline, release_id),
         })
     }
 

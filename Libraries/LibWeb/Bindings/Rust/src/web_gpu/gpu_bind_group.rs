@@ -7,13 +7,13 @@
 //! GPUBindGroup, https://www.w3.org/TR/webgpu/#gpubindgroup
 
 use libjs_rust::api::{MarkedVec, Trace, Vm};
-use libwebgpu_wire::BindGroupId;
+use libwebgpu_wire::{BindGroupId, ResourceKind};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ResourceReleaseGuard};
 use crate::web_gpu::gpu_bind_group_layout::GPUBindGroupLayout;
 use crate::web_gpu::gpu_buffer::GPUBuffer;
 use crate::web_gpu::gpu_device::GPUDevice;
@@ -55,12 +55,15 @@ pub(crate) struct GPUBindGroupDescriptor<'a> {
 #[derive(Trace)]
 pub(crate) struct GPUBindGroup {
     device: Ref<GPUDevice>,
+    referenced_resources: Vec<GPUBindingResource>,
     #[gc(untraced)]
     bind_group_id: BindGroupId,
     #[gc(untraced)]
     invalid: bool,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPUBindGroup {}
@@ -70,14 +73,23 @@ impl GPUBindGroup {
         vm: &Vm,
         device: Ref<GPUDevice>,
         bind_group_id: BindGroupId,
+        referenced_resources: Vec<GPUBindingResource>,
         invalid: bool,
         label: &UsvString,
     ) -> Ref<Self> {
+        let release_id = if invalid || !bind_group_id.is_valid() {
+            0
+        } else {
+            bind_group_id.0
+        };
+        let client_generation = device.client_generation();
         allocate(vm, |_| Self {
             device,
+            referenced_resources,
             bind_group_id,
             invalid,
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::BindGroup, release_id),
         })
     }
 

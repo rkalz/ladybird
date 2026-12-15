@@ -8,7 +8,7 @@
 
 use core::cell::RefCell;
 
-use libjs_rust::api::{Gc, Trace, TypedArrayBase, Vm};
+use libjs_rust::api::{Gc, GcRefCell, Trace, TypedArrayBase, Vm};
 use libwebgpu_wire::{
     MAX_DYNAMIC_OFFSETS, MAX_OPS_PER_RENDER_PASS, RenderBundleCmd, RenderBundleCreateDesc, RenderBundleEncoderDesc,
     RenderBundleId, buffer_usage,
@@ -18,7 +18,7 @@ use crate::bindings::conversions::{BufferSource, UsvString, with_bytes_of_buffer
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ReferencedGpuObject};
 use crate::web_gpu::gpu::GPUTextureFormat;
 use crate::web_gpu::gpu_bind_group::GPUBindGroup;
 use crate::web_gpu::gpu_buffer::GPUBuffer;
@@ -51,6 +51,9 @@ struct RenderBundleEncoderState {
 #[derive(Trace)]
 pub(crate) struct GPURenderBundleEncoder {
     device: Ref<GPUDevice>,
+    referenced_objects: GcRefCell<Vec<ReferencedGpuObject>>,
+    #[gc(untraced)]
+    seen_objects: RefCell<std::collections::HashSet<usize>>,
     #[gc(untraced)]
     state: RefCell<RenderBundleEncoderState>,
     #[gc(untraced)]
@@ -68,6 +71,8 @@ impl GPURenderBundleEncoder {
     ) -> Ref<Self> {
         allocate(vm, |_| Self {
             device,
+            referenced_objects: GcRefCell::new(Vec::new()),
+            seen_objects: RefCell::new(std::collections::HashSet::new()),
             state: RefCell::new(RenderBundleEncoderState {
                 open: true,
                 invalid_reason: None,
@@ -77,6 +82,13 @@ impl GPURenderBundleEncoder {
             }),
             label: LabelSlot::new(label),
         })
+    }
+
+    fn track_object<T: Trace>(&self, vm: &Vm, cell: &Ref<T>, obj: ReferencedGpuObject) {
+        let key = cell.as_ptr().addr();
+        if self.seen_objects.borrow_mut().insert(key) {
+            self.referenced_objects.borrow_mut(vm).push(obj);
+        }
     }
 
     fn record(&self, cmd: RenderBundleCmd, err: Option<String>) {
@@ -108,12 +120,13 @@ impl GPURenderBundleEncoder {
 
     pub(crate) fn set_pipeline(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         pipeline: Ref<GPURenderPipeline>,
     ) -> WebIdlResult<()> {
         let err = if pipeline.device() != self.device || pipeline.is_invalid() {
             Some("GPURenderBundleEncoder.setPipeline() invalid pipeline".to_owned())
         } else {
+            self.track_object(cx.vm(), &pipeline, ReferencedGpuObject::RenderPipeline(pipeline));
             None
         };
         self.record(RenderBundleCmd::SetPipeline(pipeline.id()), err);
@@ -122,7 +135,7 @@ impl GPURenderBundleEncoder {
 
     pub(crate) fn set_bind_group(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         index: u32,
         bind_group: Option<Ref<GPUBindGroup>>,
         dynamic_offsets: Vec<u32>,
@@ -134,6 +147,7 @@ impl GPURenderBundleEncoder {
             if bg.device() != self.device || bg.is_invalid() || dynamic_offsets.len() > MAX_DYNAMIC_OFFSETS {
                 Some("GPURenderBundleEncoder.setBindGroup() invalid bindGroup".to_owned())
             } else {
+                self.track_object(cx.vm(), &bg, ReferencedGpuObject::BindGroup(bg));
                 None
             }
         } else {
@@ -152,7 +166,7 @@ impl GPURenderBundleEncoder {
 
     pub(crate) fn set_bind_group_typed_array(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         index: u32,
         bind_group: Option<Ref<GPUBindGroup>>,
         dynamic_offsets_data: Gc<TypedArrayBase>,
@@ -203,6 +217,9 @@ impl GPURenderBundleEncoder {
         } else {
             None
         };
+        if let Some(bg) = bind_group {
+            self.track_object(cx.vm(), &bg, ReferencedGpuObject::BindGroup(bg));
+        }
         self.record(
             RenderBundleCmd::SetBindGroup {
                 index,
@@ -231,7 +248,7 @@ impl GPURenderBundleEncoder {
 
     pub(crate) fn set_index_buffer(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         buffer: Ref<GPUBuffer>,
         index_format: GPUIndexFormat,
         offset: u64,
@@ -243,6 +260,7 @@ impl GPURenderBundleEncoder {
         {
             Some("setIndexBuffer buffer invalid or lacks INDEX usage".to_owned())
         } else {
+            self.track_object(cx.vm(), &buffer, ReferencedGpuObject::Buffer(buffer));
             None
         };
         self.record(
@@ -259,7 +277,7 @@ impl GPURenderBundleEncoder {
 
     pub(crate) fn set_vertex_buffer(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         slot: u32,
         buffer: Option<Ref<GPUBuffer>>,
         offset: u64,
@@ -272,6 +290,7 @@ impl GPURenderBundleEncoder {
             if buf.device() != self.device || buf.is_invalid() || (buf.usage_flags() & buffer_usage::VERTEX) == 0 {
                 Some("setVertexBuffer buffer invalid or lacks VERTEX usage".to_owned())
             } else {
+                self.track_object(cx.vm(), &buf, ReferencedGpuObject::Buffer(buf));
                 None
             }
         } else {
@@ -420,6 +439,7 @@ impl GPURenderBundleEncoder {
                 vm,
                 self.device,
                 RenderBundleId::INVALID,
+                Vec::new(),
                 true,
                 &descriptor.parent.label,
             ));
@@ -434,6 +454,7 @@ impl GPURenderBundleEncoder {
                 vm,
                 self.device,
                 RenderBundleId::INVALID,
+                Vec::new(),
                 true,
                 &descriptor.parent.label,
             ));
@@ -450,10 +471,13 @@ impl GPURenderBundleEncoder {
         } else {
             RenderBundleId::INVALID
         };
+        self.seen_objects.borrow_mut().clear();
+        let referenced_objects = core::mem::take(&mut *self.referenced_objects.borrow_mut(vm));
         Ok(GPURenderBundle::create(
             vm,
             self.device,
             bundle_id,
+            referenced_objects,
             !bundle_id.is_valid(),
             &descriptor.parent.label,
         ))

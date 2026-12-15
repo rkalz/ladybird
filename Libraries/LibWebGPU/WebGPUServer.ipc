@@ -51,4 +51,5 @@ endpoint WebGPUServer
     submit_batch(u64 queue_id, ByteBuffer encoded_batch) =|
     finish_command_encoder(u64 device_id, u64 command_buffer_id, ByteBuffer encoded_command_buffer) =|
     on_submitted_work_done(u64 request_id, u64 queue_id) =|
+    release_resources(Vector<u8> kinds, Vector<u64> ids) =|
 }

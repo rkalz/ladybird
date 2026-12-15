@@ -197,6 +197,10 @@ impl GPUDevice {
         self.device_id.get()
     }
 
+    pub(crate) fn client_generation(&self) -> u64 {
+        self.client_generation
+    }
+
     pub(crate) fn queue_id(&self) -> QueueId {
         self.queue_id.get()
     }
@@ -624,13 +628,16 @@ impl GPUDevice {
                 vm,
                 *this,
                 BindGroupId(0),
+                Vec::new(),
                 true,
                 &descriptor.parent.label,
             ));
         }
 
         let mut wire_entries = Vec::with_capacity(descriptor.entries.len());
+        let mut referenced_resources = Vec::with_capacity(descriptor.entries.len());
         for entry in descriptor.entries.values().iter() {
+            let mut tracked_resource = entry.resource.clone();
             let res = match &entry.resource {
                 GPUBindingResource::GPUBuffer(b) => {
                     if b.device() != *this || b.is_invalid() {
@@ -642,6 +649,7 @@ impl GPUDevice {
                             vm,
                             *this,
                             BindGroupId(0),
+                            Vec::new(),
                             true,
                             &descriptor.parent.label,
                         ));
@@ -662,6 +670,7 @@ impl GPUDevice {
                             vm,
                             *this,
                             BindGroupId(0),
+                            Vec::new(),
                             true,
                             &descriptor.parent.label,
                         ));
@@ -682,6 +691,7 @@ impl GPUDevice {
                             vm,
                             *this,
                             BindGroupId(0),
+                            Vec::new(),
                             true,
                             &descriptor.parent.label,
                         ));
@@ -698,6 +708,7 @@ impl GPUDevice {
                             vm,
                             *this,
                             BindGroupId(0),
+                            Vec::new(),
                             true,
                             &descriptor.parent.label,
                         ));
@@ -714,15 +725,18 @@ impl GPUDevice {
                             vm,
                             *this,
                             BindGroupId(0),
+                            Vec::new(),
                             true,
                             &descriptor.parent.label,
                         ));
                     }
                     let view = GPUTexture::create_default_view(t, vm);
+                    tracked_resource = GPUBindingResource::GPUTextureView(view);
                     BindGroupResourceDesc::TextureView(view.id())
                 }
                 GPUBindingResource::GPUExternalTexture(_) => BindGroupResourceDesc::ExternalTexture,
             };
+            referenced_resources.push(tracked_resource);
             wire_entries.push(BindGroupEntryDesc {
                 binding: entry.binding,
                 resource: res,
@@ -734,6 +748,7 @@ impl GPUDevice {
                 vm,
                 *this,
                 BindGroupId(0),
+                Vec::new(),
                 false,
                 &descriptor.parent.label,
             ));
@@ -741,7 +756,14 @@ impl GPUDevice {
 
         let label_utf8 = descriptor.parent.label.to_utf8();
         let id = client.create_bind_group(this.device_id.get(), &label_utf8, descriptor.layout.id(), &wire_entries);
-        Ok(GPUBindGroup::create(vm, *this, id, false, &descriptor.parent.label))
+        Ok(GPUBindGroup::create(
+            vm,
+            *this,
+            id,
+            referenced_resources,
+            false,
+            &descriptor.parent.label,
+        ))
     }
 
     fn build_compute_pipeline_desc(

@@ -19,7 +19,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ReferencedGpuObject};
 use crate::web_gpu::gpu_buffer::GPUBuffer;
 use crate::web_gpu::gpu_command_buffer::{GPUCommandBuffer, GPUCommandBufferDescriptor};
 use crate::web_gpu::gpu_compute_pass_encoder::{GPUComputePassDescriptor, GPUComputePassEncoder};
@@ -82,6 +82,9 @@ pub(crate) struct GPUCommandEncoder {
     referenced_buffers: GcRefCell<Vec<Ref<GPUBuffer>>>,
     #[gc(untraced)]
     seen_buffers: RefCell<std::collections::HashSet<usize>>,
+    referenced_objects: GcRefCell<Vec<ReferencedGpuObject>>,
+    #[gc(untraced)]
+    seen_objects: RefCell<std::collections::HashSet<usize>>,
     #[gc(untraced)]
     state: RefCell<CommandEncoderState>,
     #[gc(untraced)]
@@ -96,6 +99,8 @@ impl GPUCommandEncoder {
             device,
             referenced_buffers: GcRefCell::new(Vec::new()),
             seen_buffers: RefCell::new(std::collections::HashSet::new()),
+            referenced_objects: GcRefCell::new(Vec::new()),
+            seen_objects: RefCell::new(std::collections::HashSet::new()),
             state: RefCell::new(CommandEncoderState {
                 status: EncoderStatus::Open,
                 validation_error: None,
@@ -114,6 +119,13 @@ impl GPUCommandEncoder {
         let key = core::ptr::from_ref::<GPUBuffer>(&*buffer) as usize;
         if self.seen_buffers.borrow_mut().insert(key) {
             self.referenced_buffers.borrow_mut(vm).push(buffer);
+        }
+    }
+
+    pub(crate) fn track_object<T: Trace>(&self, vm: &Vm, cell: &Ref<T>, obj: ReferencedGpuObject) {
+        let key = cell.as_ptr().addr();
+        if self.seen_objects.borrow_mut().insert(key) {
+            self.referenced_objects.borrow_mut(vm).push(obj);
         }
     }
 
@@ -227,6 +239,7 @@ impl GPUCommandEncoder {
             } else if ts.query_set.is_invalid() {
                 initial_error = Some("timestampWrites.querySet is invalid".to_owned());
             } else {
+                this.track_object(cx.vm(), &ts.query_set, ReferencedGpuObject::QuerySet(ts.query_set));
                 ts_desc = Some(ComputePassTimestampWritesDesc {
                     query_set: ts.query_set.id(),
                     beginning_of_pass_write_index: ts.beginning_of_pass_write_index,
@@ -276,6 +289,7 @@ impl GPUCommandEncoder {
                 continue;
             };
             let view = att.view.into_view(vm);
+            this.track_object(vm, &view, ReferencedGpuObject::TextureView(view));
             if view.device() != this.device || view.is_invalid() {
                 if initial_error.is_none() {
                     initial_error =
@@ -285,6 +299,7 @@ impl GPUCommandEncoder {
             let resolve_target = match &att.resolve_target {
                 Some(rt) => {
                     let rt_view = rt.into_view(vm);
+                    this.track_object(vm, &rt_view, ReferencedGpuObject::TextureView(rt_view));
                     if (rt_view.device() != this.device || rt_view.is_invalid()) && initial_error.is_none() {
                         initial_error = Some(
                             "beginRenderPass() colorAttachment.resolveTarget is invalid or from another device"
@@ -316,6 +331,7 @@ impl GPUCommandEncoder {
 
         let depth_stencil_attachment = if let Some(ds) = &descriptor.depth_stencil_attachment {
             let view = ds.view.into_view(vm);
+            this.track_object(vm, &view, ReferencedGpuObject::TextureView(view));
             if (view.device() != this.device || view.is_invalid()) && initial_error.is_none() {
                 initial_error =
                     Some("beginRenderPass() depthStencilAttachment.view is invalid or from another device".to_owned());
@@ -336,6 +352,7 @@ impl GPUCommandEncoder {
         };
 
         let occlusion_query_set = if let Some(qs) = descriptor.occlusion_query_set {
+            this.track_object(vm, &qs, ReferencedGpuObject::QuerySet(qs));
             if (qs.device() != this.device || qs.is_invalid()) && initial_error.is_none() {
                 initial_error =
                     Some("beginRenderPass() occlusionQuerySet is invalid or from another device".to_owned());
@@ -353,6 +370,7 @@ impl GPUCommandEncoder {
                         Some("beginRenderPass() timestampWrites.querySet is invalid or from another device".to_owned());
                 }
             } else {
+                this.track_object(vm, &ts.query_set, ReferencedGpuObject::QuerySet(ts.query_set));
                 ts_desc = Some(ComputePassTimestampWritesDesc {
                     query_set: ts.query_set.id(),
                     beginning_of_pass_write_index: ts.beginning_of_pass_write_index,
@@ -526,6 +544,7 @@ impl GPUCommandEncoder {
             Some("resolveQuerySet() references an invalid GPUQuerySet or GPUBuffer".to_owned())
         } else {
             self.track_buffer(cx.vm(), destination);
+            self.track_object(cx.vm(), &query_set, ReferencedGpuObject::QuerySet(query_set));
             None
         };
         self.record_cmd(
@@ -561,6 +580,7 @@ impl GPUCommandEncoder {
             Some("copyBufferToTexture() references an invalid or destroyed resource".to_owned())
         } else {
             self.track_buffer(vm, source.buffer);
+            self.track_object(vm, &destination.texture, ReferencedGpuObject::Texture(destination.texture));
             None
         };
         self.record_cmd(
@@ -602,6 +622,7 @@ impl GPUCommandEncoder {
             Some("copyTextureToBuffer() references an invalid or destroyed resource".to_owned())
         } else {
             self.track_buffer(vm, destination.buffer);
+            self.track_object(vm, &source.texture, ReferencedGpuObject::Texture(source.texture));
             None
         };
         self.record_cmd(
@@ -625,11 +646,12 @@ impl GPUCommandEncoder {
 
     pub(crate) fn copy_texture_to_texture(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         source: GPUTexelCopyTextureInfo,
         destination: GPUTexelCopyTextureInfo,
         copy_size: GPUExtent3D,
     ) -> WebIdlResult<()> {
+        let vm = cx.vm();
         let src_origin = convert_origin_3d(&source.origin)?;
         let dst_origin = convert_origin_3d(&destination.origin)?;
         let size = convert_extent_3d(&copy_size)?;
@@ -642,6 +664,8 @@ impl GPUCommandEncoder {
         {
             Some("copyTextureToTexture() references an invalid or destroyed GPUTexture".to_owned())
         } else {
+            self.track_object(vm, &source.texture, ReferencedGpuObject::Texture(source.texture));
+            self.track_object(vm, &destination.texture, ReferencedGpuObject::Texture(destination.texture));
             None
         };
         self.record_cmd(
@@ -667,7 +691,7 @@ impl GPUCommandEncoder {
 
     pub(crate) fn write_timestamp(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         query_set: Ref<GPUQuerySet>,
         query_index: u32,
     ) -> WebIdlResult<()> {
@@ -676,6 +700,7 @@ impl GPUCommandEncoder {
         } else if query_set.is_invalid() {
             Some("writeTimestamp() references an invalid GPUQuerySet".to_owned())
         } else {
+            self.track_object(cx.vm(), &query_set, ReferencedGpuObject::QuerySet(query_set));
             None
         };
         self.record_cmd(
@@ -776,12 +801,15 @@ impl GPUCommandEncoder {
         };
 
         self.seen_buffers.borrow_mut().clear();
+        self.seen_objects.borrow_mut().clear();
         let refs = core::mem::take(&mut *self.referenced_buffers.borrow_mut(vm));
+        let obj_refs = core::mem::take(&mut *self.referenced_objects.borrow_mut(vm));
         Ok(GPUCommandBuffer::create(
             vm,
             self.device,
             command_buffer_id,
             refs,
+            obj_refs,
             is_invalid,
             &descriptor.parent.label,
         ))

@@ -8,13 +8,13 @@
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
-use libwebgpu_wire::{TextureAspect, TextureViewId};
+use libwebgpu_wire::{ResourceKind, TextureAspect, TextureViewId};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ResourceReleaseGuard};
 use crate::web_gpu::gpu::GPUTextureFormat;
 use crate::web_gpu::gpu_bind_group_layout::GPUTextureViewDimension;
 use crate::web_gpu::gpu_device::GPUDevice;
@@ -61,6 +61,8 @@ pub(crate) struct GPUTextureView {
     invalid: bool,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPUTextureView {}
@@ -74,12 +76,15 @@ impl GPUTextureView {
         invalid: bool,
         label: &UsvString,
     ) -> Ref<Self> {
+        let release_id = if view_id.is_valid() { view_id.0 } else { 0 };
+        let client_generation = device.client_generation();
         allocate(vm, |_| Self {
             device,
             texture,
             view_id,
             invalid,
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::TextureView, release_id),
         })
     }
 

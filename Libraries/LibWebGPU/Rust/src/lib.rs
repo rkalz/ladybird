@@ -1382,4 +1382,86 @@ mod tests {
         assert_eq!(map_status, MapAsyncStatus::Success);
         rt.remove_client(client);
     }
+
+    #[test]
+    fn release_resources_reclaims_handles_and_quotas() {
+        let collector = Arc::new(EventCollector::default());
+        let rt = WebGpuRuntime::new(collector.sink());
+        let client = ClientId(205);
+        let adapter_id = AdapterId(1);
+        if rt
+            .request_adapter(client, adapter_id, PowerPreference::HighPerformance, false)
+            .is_none()
+        {
+            return;
+        }
+        let dev_id = DeviceId(1);
+        let q_id = QueueId(1);
+        rt.request_device(client, adapter_id, dev_id, q_id, "release_test", &[], &[])
+            .unwrap();
+
+        let buf_id = BufferId(10);
+        rt.create_buffer(
+            client,
+            dev_id,
+            buf_id,
+            "buf",
+            256,
+            buffer_usage::UNIFORM | buffer_usage::COPY_DST,
+            false,
+        );
+        let tex_id = libwebgpu_wire::TextureId(11);
+        rt.create_texture(
+            client,
+            dev_id,
+            tex_id,
+            &libwebgpu_wire::TextureDesc {
+                label: "tex".to_owned(),
+                size: libwebgpu_wire::Extent3D {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: libwebgpu_wire::TextureDimension::D2,
+                format: libwebgpu_wire::TextureFormat::Rgba8Unorm,
+                usage: libwebgpu_wire::texture_usage::TEXTURE_BINDING,
+                view_formats: Vec::new(),
+                texture_binding_view_dimension: None,
+            },
+        );
+        let view_id = libwebgpu_wire::TextureViewId(12);
+        rt.create_texture_view(
+            client,
+            tex_id,
+            view_id,
+            &libwebgpu_wire::TextureViewDesc {
+                label: "view".to_owned(),
+                format: None,
+                dimension: None,
+                usage: 0,
+                aspect: libwebgpu_wire::TextureAspect::All,
+                base_mip_level: 0,
+                mip_level_count: None,
+                base_array_layer: 0,
+                array_layer_count: None,
+                swizzle: libwebgpu_wire::IDENTITY_SWIZZLE,
+            },
+        );
+
+        assert!(rt.quota_snapshot(client, dev_id).device_gpu_bytes >= 256);
+
+        rt.release_resources(
+            client,
+            &[
+                (libwebgpu_wire::ResourceKind::TextureView, view_id.0),
+                (libwebgpu_wire::ResourceKind::Texture, tex_id.0),
+                (libwebgpu_wire::ResourceKind::Buffer, buf_id.0),
+            ],
+        );
+
+        assert_eq!(rt.quota_snapshot(client, dev_id).device_gpu_bytes, 0);
+        rt.remove_client(client);
+    }
 }

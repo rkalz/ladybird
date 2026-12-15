@@ -9,13 +9,13 @@
 use core::cell::Cell;
 
 use libjs_rust::api::{Trace, Vm};
-use libwebgpu_wire::{QuerySetId, QuerySetKind};
+use libwebgpu_wire::{QuerySetId, QuerySetKind, ResourceKind};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ResourceReleaseGuard};
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
 
@@ -53,6 +53,8 @@ pub(crate) struct GPUQuerySet {
     invalid: bool,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPUQuerySet {}
@@ -67,6 +69,8 @@ impl GPUQuerySet {
         invalid: bool,
         label: &UsvString,
     ) -> Ref<Self> {
+        let release_id = if query_set_id.is_valid() { query_set_id.0 } else { 0 };
+        let client_generation = device.client_generation();
         allocate(vm, |_| Self {
             device,
             query_set_id,
@@ -75,6 +79,7 @@ impl GPUQuerySet {
             destroyed: Cell::new(false),
             invalid,
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::QuerySet, release_id),
         })
     }
 

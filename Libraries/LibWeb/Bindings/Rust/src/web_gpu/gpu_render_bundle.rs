@@ -7,15 +7,15 @@
 //! GPURenderBundle, https://www.w3.org/TR/webgpu/#gpurenderbundle
 
 use libjs_rust::api::{Trace, Vm};
-use libwebgpu_wire::RenderBundleId;
+use libwebgpu_wire::{RenderBundleId, ResourceKind};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::web_gpu::LabelSlot;
 use crate::web_gpu::gpu_device::GPUDevice;
 use crate::web_gpu::gpu_object_base::GPUObjectDescriptorBase;
+use crate::web_gpu::{LabelSlot, ReferencedGpuObject, ResourceReleaseGuard};
 
 pub(crate) struct GPURenderBundleDescriptor {
     pub(crate) parent: GPUObjectDescriptorBase,
@@ -24,12 +24,15 @@ pub(crate) struct GPURenderBundleDescriptor {
 #[derive(Trace)]
 pub(crate) struct GPURenderBundle {
     device: Ref<GPUDevice>,
+    referenced_objects: Vec<ReferencedGpuObject>,
     #[gc(untraced)]
     bundle_id: RenderBundleId,
     #[gc(untraced)]
     invalid: bool,
     #[gc(untraced)]
     label: LabelSlot,
+    #[gc(untraced)]
+    _release: ResourceReleaseGuard,
 }
 
 impl Wrappable for GPURenderBundle {}
@@ -39,14 +42,23 @@ impl GPURenderBundle {
         vm: &Vm,
         device: Ref<GPUDevice>,
         bundle_id: RenderBundleId,
+        referenced_objects: Vec<ReferencedGpuObject>,
         invalid: bool,
         label: &UsvString,
     ) -> Ref<Self> {
+        let release_id = if invalid || !bundle_id.is_valid() {
+            0
+        } else {
+            bundle_id.0
+        };
+        let client_generation = device.client_generation();
         allocate(vm, |_| Self {
             device,
+            referenced_objects,
             bundle_id,
             invalid,
             label: LabelSlot::new(label),
+            _release: ResourceReleaseGuard::new(client_generation, ResourceKind::RenderBundle, release_id),
         })
     }
 

@@ -133,3 +133,43 @@ impl RootedPromise {
         });
     }
 }
+
+/// Drop guard attached to GC-managed WebGPU wrapper structs so server-side handles and `wgpu` objects are reclaimed
+/// once the JS wrapper is swept.
+pub(crate) struct ResourceReleaseGuard {
+    client_generation: u64,
+    kind: libwebgpu_wire::ResourceKind,
+    id: core::cell::Cell<u64>,
+}
+
+impl ResourceReleaseGuard {
+    pub(crate) fn new(client_generation: u64, kind: libwebgpu_wire::ResourceKind, id: u64) -> Self {
+        Self {
+            client_generation,
+            kind,
+            id: core::cell::Cell::new(id),
+        }
+    }
+}
+
+impl Drop for ResourceReleaseGuard {
+    fn drop(&mut self) {
+        let id = self.id.get();
+        if id != 0 {
+            libwebgpu_client::WebGpuClient::queue_release_for_generation(self.client_generation, self.kind, id);
+        }
+    }
+}
+
+/// GC-traced handle to any WebGPU resource referenced by an open encoder, unsubmitted command buffer, or render bundle.
+#[derive(Clone, Trace)]
+pub(crate) enum ReferencedGpuObject {
+    Buffer(crate::bindings::interface::Ref<gpu_buffer::GPUBuffer>),
+    Texture(crate::bindings::interface::Ref<gpu_texture::GPUTexture>),
+    TextureView(crate::bindings::interface::Ref<gpu_texture_view::GPUTextureView>),
+    BindGroup(crate::bindings::interface::Ref<gpu_bind_group::GPUBindGroup>),
+    RenderPipeline(crate::bindings::interface::Ref<gpu_render_pipeline::GPURenderPipeline>),
+    ComputePipeline(crate::bindings::interface::Ref<gpu_compute_pipeline::GPUComputePipeline>),
+    RenderBundle(crate::bindings::interface::Ref<gpu_render_bundle::GPURenderBundle>),
+    QuerySet(crate::bindings::interface::Ref<gpu_query_set::GPUQuerySet>),
+}

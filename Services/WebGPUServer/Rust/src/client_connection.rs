@@ -743,6 +743,20 @@ impl web_gpu_server::Handler for Rc<WebGpuServerClientConnection> {
         Ok(())
     }
 
+    fn release_resources(&mut self, msg: web_gpu_server::messages::ReleaseResources) -> Result<(), Misbehavior> {
+        if msg.kinds.len() != msg.ids.len() {
+            return Err(Misbehavior("Mismatched release_resources kinds/ids lengths"));
+        }
+        let pairs: Vec<(libwebgpu_wire::ResourceKind, u64)> = msg
+            .kinds
+            .iter()
+            .zip(msg.ids.iter())
+            .filter_map(|(&k, &id)| libwebgpu_wire::ResourceKind::from_u8(k).map(|kind| (kind, id)))
+            .collect();
+        self.runtime.release_resources(self.client_id, &pairs);
+        Ok(())
+    }
+
     fn peer_disconnected(&mut self) {
         self.handle_disconnect();
     }

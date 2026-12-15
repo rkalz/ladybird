@@ -18,7 +18,7 @@ use crate::bindings::conversions::{BufferSource, UsvString, with_bytes_of_buffer
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::web_gpu::LabelSlot;
+use crate::web_gpu::{LabelSlot, ReferencedGpuObject};
 use crate::web_gpu::gpu_bind_group::GPUBindGroup;
 use crate::web_gpu::gpu_buffer::GPUBuffer;
 use crate::web_gpu::gpu_command_encoder::GPUCommandEncoder;
@@ -114,7 +114,7 @@ impl GPUComputePassEncoder {
 
     pub(crate) fn set_pipeline(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         pipeline: Ref<GPUComputePipeline>,
     ) -> WebIdlResult<()> {
         let err = if pipeline.device() != self.encoder.device() {
@@ -122,6 +122,8 @@ impl GPUComputePassEncoder {
         } else if pipeline.is_invalid() {
             Some("GPUComputePassEncoder.setPipeline() references an invalid GPUComputePipeline".to_owned())
         } else {
+            self.encoder
+                .track_object(cx.vm(), &pipeline, ReferencedGpuObject::ComputePipeline(pipeline));
             None
         };
         self.record_op(ComputePassCmd::SetPipeline(pipeline.id()), err);
@@ -130,18 +132,18 @@ impl GPUComputePassEncoder {
 
     pub(crate) fn set_bind_group(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         index: u32,
         bind_group: Option<Ref<GPUBindGroup>>,
         dynamic_offsets: Vec<u32>,
     ) -> WebIdlResult<()> {
-        self.set_bind_group_inner(index, bind_group, dynamic_offsets);
+        self.set_bind_group_inner(cx.vm(), index, bind_group, dynamic_offsets);
         Ok(())
     }
 
     pub(crate) fn set_bind_group_typed_array(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         index: u32,
         bind_group: Option<Ref<GPUBindGroup>>,
         dynamic_offsets_data: Gc<TypedArrayBase>,
@@ -155,7 +157,7 @@ impl GPUComputePassEncoder {
                     "GPUComputePassEncoder.setBindGroup() dynamicOffsetsData is detached or out of bounds",
                 ));
             }
-            self.set_bind_group_inner(index, bind_group, Vec::new());
+            self.set_bind_group_inner(cx.vm(), index, bind_group, Vec::new());
             return Ok(());
         }
 
@@ -187,11 +189,17 @@ impl GPUComputePassEncoder {
             }
         }
 
-        self.set_bind_group_inner(index, bind_group, offsets);
+        self.set_bind_group_inner(cx.vm(), index, bind_group, offsets);
         Ok(())
     }
 
-    fn set_bind_group_inner(&self, index: u32, bind_group: Option<Ref<GPUBindGroup>>, dynamic_offsets: Vec<u32>) {
+    fn set_bind_group_inner(
+        &self,
+        vm: &Vm,
+        index: u32,
+        bind_group: Option<Ref<GPUBindGroup>>,
+        dynamic_offsets: Vec<u32>,
+    ) {
         let mut err = None;
         if dynamic_offsets.len() > MAX_DYNAMIC_OFFSETS {
             err = Some(format!(
@@ -206,6 +214,8 @@ impl GPUComputePassEncoder {
                         Some("GPUComputePassEncoder.setBindGroup() bindGroup belongs to another GPUDevice".to_owned());
                 } else if bg.is_invalid() {
                     err = Some("GPUComputePassEncoder.setBindGroup() references an invalid GPUBindGroup".to_owned());
+                } else {
+                    self.encoder.track_object(vm, &bg, ReferencedGpuObject::BindGroup(bg));
                 }
                 bg.id()
             }
