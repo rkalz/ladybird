@@ -139,6 +139,7 @@ pub struct Debugger {
     /// Set before each instruction is executed, so that a `debugger` statement doesn't pause a second time when we've
     /// already paused at a breakpoint on that same instruction.
     did_pause_before_current_instruction: Cell<bool>,
+    last_registered_executable: Cell<*const Executable>,
 }
 
 /// The executables the debugger knows of, by identity, which does not keep them alive.
@@ -184,6 +185,7 @@ impl Debugger {
             is_paused: Cell::new(false),
             pause_on_next_bytecode_execution: Cell::new(false),
             did_pause_before_current_instruction: Cell::new(false),
+            last_registered_executable: Cell::new(core::ptr::null()),
         }
     }
 
@@ -650,16 +652,21 @@ impl Debugger {
     }
 
     pub fn register_executable(&self, executable: Gc<Executable>) {
-        if !self.executables.borrow_mut().insert(executable) {
+        let ptr = executable.as_ptr().cast_const();
+        if self.last_registered_executable.get() == ptr {
             return;
         }
-        for breakpoint in self.breakpoints.borrow().iter() {
-            self.resolve_breakpoint_in_executable(breakpoint, &executable);
+        if self.executables.borrow_mut().insert(executable) {
+            for breakpoint in self.breakpoints.borrow().iter() {
+                self.resolve_breakpoint_in_executable(breakpoint, &executable);
+            }
         }
+        self.last_registered_executable.set(ptr);
     }
 
     /// Forgets the executables that died in this collection, as LibGC prunes a WeakHashSet.
     pub fn remove_dead_executables(&self, sweep: &Sweep<'_>) {
+        self.last_registered_executable.set(core::ptr::null());
         let mut executables = self.executables.borrow_mut();
         executables.retain(|executable| !sweep.is_dead(*executable));
         if sweep.moves_cells() {
