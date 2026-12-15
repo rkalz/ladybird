@@ -33,7 +33,7 @@ using Web::FileSystem::Request;
 using Web::FileSystem::Response;
 
 // The bytes that the file entries of a storage key may hold.
-static constexpr u64 QUOTA = 1 * GiB;
+static constexpr u64 QUOTA = 10 * GiB;
 
 // What an entry is charged to the quota, next to the bytes of its name, as an entry takes room whatever it holds.
 static constexpr u64 COST_OF_ENTRY = 128;
