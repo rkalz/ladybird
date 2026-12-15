@@ -8,7 +8,7 @@
 //!
 //! No `wgpu` types ever escape this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -65,6 +65,11 @@ pub enum RuntimeEvent {
         request_id: u64,
         status: u8,
         error_message: String,
+    },
+    CanvasTexturePresented {
+        client_id: ClientId,
+        request_id: u64,
+        ok: bool,
     },
 }
 
@@ -375,18 +380,85 @@ struct RuntimeInner {
     event_sink: RuntimeEventSink,
 }
 
+enum PresentMode {
+    SyncOnly {
+        wgpu_dev: wgpu::Device,
+        wgpu_queue: wgpu::Queue,
+    },
+    DirectFlushOnly {
+        wgpu_dev: wgpu::Device,
+        wgpu_queue: wgpu::Queue,
+    },
+    CopyToSlab {
+        wgpu_dev: wgpu::Device,
+        wgpu_queue: wgpu::Queue,
+        texture: wgpu::Texture,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        slab: Arc<Mutex<SharedSlabMapping>>,
+        dst_bytes_per_row: u32,
+    },
+}
+
+enum DeferredDestroy {
+    Buffer(wgpu::Buffer),
+    Texture(wgpu::Texture),
+}
+
+struct PollerState {
+    pending_devices: Vec<wgpu::Device>,
+    pending_destroys: Vec<DeferredDestroy>,
+}
+
 struct PollerControl {
-    pending_devices: Mutex<Vec<wgpu::Device>>,
+    state: Mutex<PollerState>,
     condvar: Condvar,
     shutdown: AtomicBool,
 }
 
-/// Thread-safe, pure-Rust WebGPU runtime owning `wgpu::Instance` and a dedicated GPU completion waiter thread.
+enum PresentWork {
+    #[cfg(target_os = "macos")]
+    WaitMetalScheduled {
+        client_id: ClientId,
+        request_id: u64,
+        fence: crate::macos_iosurface::MetalScheduledFence,
+    },
+    FinishSlabCopy {
+        client_id: ClientId,
+        request_id: u64,
+        staging: wgpu::Buffer,
+        rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        aligned_bpr: u32,
+        slab: Arc<Mutex<SharedSlabMapping>>,
+        dst_bytes_per_row: u32,
+    },
+    EmitImmediate {
+        client_id: ClientId,
+        request_id: u64,
+        ok: bool,
+    },
+    Barrier(std::sync::mpsc::SyncSender<()>),
+}
+
+struct PresenterControl {
+    queue: Mutex<VecDeque<PresentWork>>,
+    condvar: Condvar,
+    shutdown: AtomicBool,
+}
+
+/// Thread-safe, pure-Rust WebGPU runtime owning `wgpu::Instance`, a GPU completion waiter thread,
+/// and a canvas presentation worker thread.
 pub struct WebGpuRuntime {
     instance: wgpu::Instance,
     inner: Arc<Mutex<RuntimeInner>>,
     poller: Arc<PollerControl>,
     poller_thread: Option<JoinHandle<()>>,
+    presenter: Arc<PresenterControl>,
+    presenter_thread: Option<JoinHandle<()>>,
 }
 
 fn target_backends() -> wgpu::Backends {
@@ -1360,6 +1432,7 @@ impl WebGpuRuntime {
         instance_desc.flags = wgpu::InstanceFlags::empty();
         let instance = wgpu::Instance::new(instance_desc);
 
+        let presenter_sink = Arc::clone(&event_sink);
         let inner = Arc::new(Mutex::new(RuntimeInner {
             clients: HashMap::new(),
             quotas: QuotaTracker::new(quota_config),
@@ -1367,7 +1440,10 @@ impl WebGpuRuntime {
         }));
 
         let poller = Arc::new(PollerControl {
-            pending_devices: Mutex::new(Vec::new()),
+            state: Mutex::new(PollerState {
+                pending_devices: Vec::new(),
+                pending_destroys: Vec::new(),
+            }),
             condvar: Condvar::new(),
             shutdown: AtomicBool::new(false),
         });
@@ -1377,18 +1453,62 @@ impl WebGpuRuntime {
             .name("webgpu-waiter".to_owned())
             .spawn(move || {
                 loop {
-                    let devices = {
-                        let mut guard = poller_ctrl.pending_devices.lock().unwrap();
-                        while guard.is_empty() && !poller_ctrl.shutdown.load(Ordering::Acquire) {
+                    let (devices, destroys) = {
+                        let mut guard = poller_ctrl.state.lock().unwrap();
+                        while guard.pending_devices.is_empty()
+                            && guard.pending_destroys.is_empty()
+                            && !poller_ctrl.shutdown.load(Ordering::Acquire)
+                        {
                             guard = poller_ctrl.condvar.wait(guard).unwrap();
                         }
-                        if poller_ctrl.shutdown.load(Ordering::Acquire) && guard.is_empty() {
+                        if poller_ctrl.shutdown.load(Ordering::Acquire)
+                            && guard.pending_devices.is_empty()
+                            && guard.pending_destroys.is_empty()
+                        {
                             break;
                         }
-                        std::mem::take(&mut *guard)
+                        (
+                            std::mem::take(&mut guard.pending_devices),
+                            std::mem::take(&mut guard.pending_destroys),
+                        )
                     };
+                    // Drain deferred destroys before entering `wait_indefinitely()` so `Buffer::destroy()` /
+                    // `Texture::destroy()` do not contend for `wgpu-core`'s `snatchable_lock` against this thread.
+                    for resource in destroys {
+                        match resource {
+                            DeferredDestroy::Buffer(buf) => buf.destroy(),
+                            DeferredDestroy::Texture(tex) => tex.destroy(),
+                        }
+                    }
                     for dev in devices {
                         let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+                    }
+                }
+            })
+            .ok();
+
+        let presenter = Arc::new(PresenterControl {
+            queue: Mutex::new(VecDeque::new()),
+            condvar: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+        });
+        let presenter_ctrl = Arc::clone(&presenter);
+        let presenter_thread = thread::Builder::new()
+            .name("webgpu-presenter".to_owned())
+            .spawn(move || {
+                loop {
+                    let work = {
+                        let mut guard = presenter_ctrl.queue.lock().unwrap();
+                        while guard.is_empty() && !presenter_ctrl.shutdown.load(Ordering::Acquire) {
+                            guard = presenter_ctrl.condvar.wait(guard).unwrap();
+                        }
+                        if guard.is_empty() && presenter_ctrl.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        guard.pop_front()
+                    };
+                    if let Some(work) = work {
+                        Self::execute_present_work(work, &presenter_sink);
                     }
                 }
             })
@@ -1399,16 +1519,117 @@ impl WebGpuRuntime {
             inner,
             poller,
             poller_thread,
+            presenter,
+            presenter_thread,
+        }
+    }
+
+    fn execute_present_work(work: PresentWork, event_sink: &RuntimeEventSink) {
+        match work {
+            #[cfg(target_os = "macos")]
+            PresentWork::WaitMetalScheduled {
+                client_id,
+                request_id,
+                fence,
+            } => {
+                fence.wait_until_scheduled();
+                event_sink(RuntimeEvent::CanvasTexturePresented {
+                    client_id,
+                    request_id,
+                    ok: true,
+                });
+            }
+            PresentWork::FinishSlabCopy {
+                client_id,
+                request_id,
+                staging,
+                rx,
+                width,
+                height,
+                format,
+                aligned_bpr,
+                slab,
+                dst_bytes_per_row,
+            } => {
+                let ok = matches!(rx.recv(), Ok(Ok(())))
+                    && Self::copy_mapped_staging_to_slab(
+                        &staging,
+                        width,
+                        height,
+                        format,
+                        aligned_bpr,
+                        &slab,
+                        dst_bytes_per_row,
+                    );
+                drop(staging);
+                event_sink(RuntimeEvent::CanvasTexturePresented {
+                    client_id,
+                    request_id,
+                    ok,
+                });
+            }
+            PresentWork::EmitImmediate {
+                client_id,
+                request_id,
+                ok,
+            } => {
+                event_sink(RuntimeEvent::CanvasTexturePresented {
+                    client_id,
+                    request_id,
+                    ok,
+                });
+            }
+            PresentWork::Barrier(tx) => {
+                let _ = tx.send(());
+            }
         }
     }
 
     fn schedule_device_wait(&self, device: wgpu::Device) {
-        let mut pending = self.poller.pending_devices.lock().unwrap();
-        if !pending.contains(&device) {
-            pending.push(device);
-            drop(pending);
+        let mut state = self.poller.state.lock().unwrap();
+        if !state.pending_devices.contains(&device) {
+            state.pending_devices.push(device);
+            drop(state);
             self.poller.condvar.notify_one();
         }
+    }
+
+    fn schedule_deferred_destroy(&self, resource: DeferredDestroy) {
+        if self.poller_thread.is_none() {
+            match resource {
+                DeferredDestroy::Buffer(buf) => buf.destroy(),
+                DeferredDestroy::Texture(tex) => tex.destroy(),
+            }
+            return;
+        }
+        let mut state = self.poller.state.lock().unwrap();
+        state.pending_destroys.push(resource);
+        drop(state);
+        self.poller.condvar.notify_one();
+    }
+
+    fn enqueue_present_work(&self, work: PresentWork) {
+        if self.presenter_thread.is_none() {
+            let sink = Arc::clone(&self.inner.lock().unwrap().event_sink);
+            Self::execute_present_work(work, &sink);
+            return;
+        }
+        let mut queue = self.presenter.queue.lock().unwrap();
+        queue.push_back(work);
+        drop(queue);
+        self.presenter.condvar.notify_one();
+    }
+
+    fn flush_presenter(&self) {
+        if self.presenter_thread.is_none() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut queue = self.presenter.queue.lock().unwrap();
+        queue.push_back(PresentWork::Barrier(tx));
+        drop(queue);
+        self.presenter.condvar.notify_one();
+        let _ = rx.recv();
     }
 
     fn emit_events(&self, events: Vec<RuntimeEvent>) {
@@ -2511,7 +2732,7 @@ impl WebGpuRuntime {
         }
 
         if let Some(buf) = wgpu_to_destroy {
-            buf.destroy();
+            self.schedule_deferred_destroy(DeferredDestroy::Buffer(buf));
         }
         self.emit_single(abort_event);
     }
@@ -3898,6 +4119,237 @@ impl WebGpuRuntime {
         }
     }
 
+    fn copy_mapped_staging_to_slab(
+        staging: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        aligned_bpr: u32,
+        slab: &Mutex<SharedSlabMapping>,
+        dst_bytes_per_row: u32,
+    ) -> bool {
+        let Ok(view) = staging.slice(..).get_mapped_range() else {
+            return false;
+        };
+        let slab_guard = slab.lock().unwrap();
+        if format == TextureFormat::Rgba16Float {
+            let mut row_buf = vec![0u8; (width * 4) as usize];
+            for y in 0..height as usize {
+                let src_off = y * aligned_bpr as usize;
+                for x in 0..width as usize {
+                    let p = src_off + x * 8;
+                    let r = f16_bits_to_u8(u16::from_le_bytes([view[p], view[p + 1]]));
+                    let g = f16_bits_to_u8(u16::from_le_bytes([view[p + 2], view[p + 3]]));
+                    let b = f16_bits_to_u8(u16::from_le_bytes([view[p + 4], view[p + 5]]));
+                    let a = f16_bits_to_u8(u16::from_le_bytes([view[p + 6], view[p + 7]]));
+                    let dst_p = x * 4;
+                    row_buf[dst_p] = r;
+                    row_buf[dst_p + 1] = g;
+                    row_buf[dst_p + 2] = b;
+                    row_buf[dst_p + 3] = a;
+                }
+                let dst_off = y * dst_bytes_per_row as usize;
+                let _ = slab_guard.copy_from(dst_off, &row_buf);
+            }
+        } else {
+            let row_bytes = (width * 4) as usize;
+            for y in 0..height as usize {
+                let src_off = y * aligned_bpr as usize;
+                let dst_off = y * dst_bytes_per_row as usize;
+                let _ = slab_guard.copy_from(dst_off, &view[src_off..src_off + row_bytes]);
+            }
+        }
+        drop(view);
+        staging.unmap();
+        true
+    }
+
+    fn resolve_present_mode(
+        &self,
+        client_id: ClientId,
+        device_id: DeviceId,
+        texture_id: TextureId,
+        surface_id: SharedSurfaceId,
+        wait_for_gpu: bool,
+    ) -> Option<PresentMode> {
+        let mut guard = self.inner.lock().unwrap();
+        let client = guard.clients.get_mut(&client_id)?;
+        let dev = client.devices.get(&device_id)?;
+        if dev.is_lost {
+            return None;
+        }
+        let (Some(wgpu_dev), Some(wgpu_queue)) = (dev.device.clone(), dev.queue.clone()) else {
+            return None;
+        };
+        if wait_for_gpu && !texture_id.is_valid() {
+            if let Some(surf) = client.shared_surfaces.get_mut(&surface_id) {
+                surf.in_flight = None;
+            }
+            return Some(PresentMode::SyncOnly { wgpu_dev, wgpu_queue });
+        }
+        let Some(TextureRecord::Valid(vt)) = client.textures.get(&texture_id) else {
+            return None;
+        };
+        let surf = client.shared_surfaces.get(&surface_id)?;
+        match &surf.backing {
+            #[cfg(target_os = "macos")]
+            SharedSurfaceBacking::IOSurface(_)
+                if matches!(
+                    vt.desc.format,
+                    TextureFormat::Bgra8Unorm
+                        | TextureFormat::Bgra8UnormSrgb
+                        | TextureFormat::Rgba8Unorm
+                        | TextureFormat::Rgba8UnormSrgb
+                ) =>
+            {
+                Some(PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue })
+            }
+            SharedSurfaceBacking::SharedSlab { slab_id, bytes_per_row } => {
+                let slab = client.slabs.get(slab_id).cloned()?;
+                Some(PresentMode::CopyToSlab {
+                    wgpu_dev,
+                    wgpu_queue,
+                    texture: vt.texture.clone(),
+                    width: surf.width,
+                    height: surf.height,
+                    format: vt.desc.format,
+                    slab,
+                    dst_bytes_per_row: *bytes_per_row,
+                })
+            }
+            _ => Some(PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue }),
+        }
+    }
+
+    pub fn present_canvas_texture_async(
+        &self,
+        client_id: ClientId,
+        request_id: u64,
+        device_id: DeviceId,
+        texture_id: TextureId,
+        surface_id: SharedSurfaceId,
+    ) {
+        let Some(mode) = self.resolve_present_mode(client_id, device_id, texture_id, surface_id, false) else {
+            self.enqueue_present_work(PresentWork::EmitImmediate {
+                client_id,
+                request_id,
+                ok: false,
+            });
+            return;
+        };
+
+        match mode {
+            PresentMode::SyncOnly { .. } => {
+                self.enqueue_present_work(PresentWork::EmitImmediate {
+                    client_id,
+                    request_id,
+                    ok: true,
+                });
+            }
+            PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue } => {
+                let sub_idx = wgpu_queue.submit([]);
+                #[cfg(target_os = "macos")]
+                let fence = crate::macos_iosurface::commit_metal_queue_schedule_fence(&wgpu_queue);
+                let _ = wgpu_dev.poll(wgpu::PollType::Poll);
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    if let Some(surf) = guard
+                        .clients
+                        .get_mut(&client_id)
+                        .and_then(|c| c.shared_surfaces.get_mut(&surface_id))
+                    {
+                        surf.in_flight = sub_idx.map(|sub| (wgpu_dev, sub));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(fence) = fence {
+                    self.enqueue_present_work(PresentWork::WaitMetalScheduled {
+                        client_id,
+                        request_id,
+                        fence,
+                    });
+                    return;
+                }
+                self.enqueue_present_work(PresentWork::EmitImmediate {
+                    client_id,
+                    request_id,
+                    ok: true,
+                });
+            }
+            PresentMode::CopyToSlab {
+                wgpu_dev,
+                wgpu_queue,
+                texture,
+                width,
+                height,
+                format,
+                slab,
+                dst_bytes_per_row,
+            } => {
+                if width == 0 || height == 0 {
+                    self.enqueue_present_work(PresentWork::EmitImmediate {
+                        client_id,
+                        request_id,
+                        ok: true,
+                    });
+                    return;
+                }
+                let src_bpp = format.bytes_per_block();
+                let aligned_bpr = (width * src_bpp).div_ceil(256) * 256;
+                let buf_size = u64::from(aligned_bpr) * u64::from(height);
+                let staging = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("webgpu-canvas-present-staging"),
+                    size: buf_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut enc = wgpu_dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("webgpu-canvas-present-copy"),
+                });
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(aligned_bpr),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                wgpu_queue.submit([enc.finish()]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                let _ = wgpu_dev.poll(wgpu::PollType::Poll);
+                self.schedule_device_wait(wgpu_dev);
+                self.enqueue_present_work(PresentWork::FinishSlabCopy {
+                    client_id,
+                    request_id,
+                    staging,
+                    rx,
+                    width,
+                    height,
+                    format,
+                    aligned_bpr,
+                    slab,
+                    dst_bytes_per_row,
+                });
+            }
+        }
+    }
+
     pub fn present_canvas_texture(
         &self,
         client_id: ClientId,
@@ -3906,96 +4358,22 @@ impl WebGpuRuntime {
         surface_id: SharedSurfaceId,
         wait_for_gpu: bool,
     ) -> bool {
-        enum PresentMode {
-            SyncOnly {
-                wgpu_dev: wgpu::Device,
-                wgpu_queue: wgpu::Queue,
-            },
-            DirectFlushOnly {
-                wgpu_dev: wgpu::Device,
-                wgpu_queue: wgpu::Queue,
-            },
-            CopyToSlab {
-                wgpu_dev: wgpu::Device,
-                wgpu_queue: wgpu::Queue,
-                texture: wgpu::Texture,
-                width: u32,
-                height: u32,
-                format: TextureFormat,
-                slab: Arc<Mutex<SharedSlabMapping>>,
-                dst_bytes_per_row: u32,
-            },
-        }
-
-        let mode = {
-            let mut guard = self.inner.lock().unwrap();
-            let Some(client) = guard.clients.get_mut(&client_id) else {
-                return false;
-            };
-            let Some(dev) = client.devices.get(&device_id) else {
-                return false;
-            };
-            if dev.is_lost {
-                return false;
-            }
-            let (Some(wgpu_dev), Some(wgpu_queue)) = (dev.device.clone(), dev.queue.clone()) else {
-                return false;
-            };
-            if wait_for_gpu && !texture_id.is_valid() {
-                if let Some(surf) = client.shared_surfaces.get_mut(&surface_id) {
-                    surf.in_flight = None;
-                }
-                PresentMode::SyncOnly { wgpu_dev, wgpu_queue }
-            } else {
-                let Some(TextureRecord::Valid(vt)) = client.textures.get(&texture_id) else {
-                    return false;
-                };
-                let Some(surf) = client.shared_surfaces.get(&surface_id) else {
-                    return false;
-                };
-                match &surf.backing {
-                    #[cfg(target_os = "macos")]
-                    SharedSurfaceBacking::IOSurface(_)
-                        if matches!(
-                            vt.desc.format,
-                            TextureFormat::Bgra8Unorm
-                                | TextureFormat::Bgra8UnormSrgb
-                                | TextureFormat::Rgba8Unorm
-                                | TextureFormat::Rgba8UnormSrgb
-                        ) =>
-                    {
-                        PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue }
-                    }
-                    SharedSurfaceBacking::SharedSlab { slab_id, bytes_per_row } => {
-                        let Some(slab) = client.slabs.get(slab_id).cloned() else {
-                            return false;
-                        };
-                        PresentMode::CopyToSlab {
-                            wgpu_dev,
-                            wgpu_queue,
-                            texture: vt.texture.clone(),
-                            width: surf.width,
-                            height: surf.height,
-                            format: vt.desc.format,
-                            slab,
-                            dst_bytes_per_row: *bytes_per_row,
-                        }
-                    }
-                    _ => PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue },
-                }
-            }
+        let Some(mode) = self.resolve_present_mode(client_id, device_id, texture_id, surface_id, wait_for_gpu) else {
+            return false;
         };
 
         match mode {
             PresentMode::SyncOnly { wgpu_dev, wgpu_queue } => {
                 wgpu_queue.submit([]);
                 let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
+                self.flush_presenter();
                 true
             }
             PresentMode::DirectFlushOnly { wgpu_dev, wgpu_queue } => {
                 if wait_for_gpu {
                     wgpu_queue.submit([]);
                     let _ = wgpu_dev.poll(wgpu::PollType::wait_indefinitely());
+                    self.flush_presenter();
                     let mut guard = self.inner.lock().unwrap();
                     if let Some(surf) = guard
                         .clients
@@ -4007,7 +4385,9 @@ impl WebGpuRuntime {
                 } else {
                     let sub_idx = wgpu_queue.submit([]);
                     #[cfg(target_os = "macos")]
-                    crate::macos_iosurface::wait_until_metal_queue_scheduled(&wgpu_queue);
+                    if let Some(fence) = crate::macos_iosurface::commit_metal_queue_schedule_fence(&wgpu_queue) {
+                        fence.wait_until_scheduled();
+                    }
                     let _ = wgpu_dev.poll(wgpu::PollType::Poll);
                     let mut guard = self.inner.lock().unwrap();
                     if let Some(surf) = guard
@@ -4075,61 +4455,45 @@ impl WebGpuRuntime {
                 if !matches!(rx.recv(), Ok(Ok(()))) {
                     return false;
                 }
-                let Ok(view) = staging.slice(..).get_mapped_range() else {
-                    return false;
-                };
-                let slab_guard = slab.lock().unwrap();
-                if format == TextureFormat::Rgba16Float {
-                    let mut row_buf = vec![0u8; (width * 4) as usize];
-                    for y in 0..height as usize {
-                        let src_off = y * aligned_bpr as usize;
-                        for x in 0..width as usize {
-                            let p = src_off + x * 8;
-                            let r = f16_bits_to_u8(u16::from_le_bytes([view[p], view[p + 1]]));
-                            let g = f16_bits_to_u8(u16::from_le_bytes([view[p + 2], view[p + 3]]));
-                            let b = f16_bits_to_u8(u16::from_le_bytes([view[p + 4], view[p + 5]]));
-                            let a = f16_bits_to_u8(u16::from_le_bytes([view[p + 6], view[p + 7]]));
-                            let dst_p = x * 4;
-                            row_buf[dst_p] = r;
-                            row_buf[dst_p + 1] = g;
-                            row_buf[dst_p + 2] = b;
-                            row_buf[dst_p + 3] = a;
-                        }
-                        let dst_off = y * dst_bytes_per_row as usize;
-                        let _ = slab_guard.copy_from(dst_off, &row_buf);
-                    }
-                } else {
-                    let row_bytes = (width * 4) as usize;
-                    for y in 0..height as usize {
-                        let src_off = y * aligned_bpr as usize;
-                        let dst_off = y * dst_bytes_per_row as usize;
-                        let _ = slab_guard.copy_from(dst_off, &view[src_off..src_off + row_bytes]);
-                    }
-                }
-                drop(view);
-                staging.unmap();
-                true
+                Self::copy_mapped_staging_to_slab(
+                    &staging,
+                    width,
+                    height,
+                    format,
+                    aligned_bpr,
+                    &slab,
+                    dst_bytes_per_row,
+                )
             }
         }
     }
 
     pub fn destroy_texture(&self, client_id: ClientId, texture_id: TextureId) {
-        let mut guard = self.inner.lock().unwrap();
-        let Some(client) = guard.clients.get_mut(&client_id) else {
-            return;
-        };
-        if let Some(rec) = client.textures.get_mut(&texture_id)
-            && let TextureRecord::Valid(vt) = rec
+        let mut wgpu_to_destroy: Option<wgpu::Texture> = None;
         {
-            client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
-            let device_id = vt.device_id;
-            let bytes = vt.byte_size;
-            vt.texture.destroy();
-            *rec = TextureRecord::Destroyed {
-                device_id,
-                desc: vt.desc.clone(),
-            };
-            guard.quotas.release_gpu_bytes(client_id, device_id, bytes);
+            let mut guard = self.inner.lock().unwrap();
+            let mut release: Option<(DeviceId, u64)> = None;
+            if let Some(client) = guard.clients.get_mut(&client_id)
+                && let Some(rec) = client.textures.get_mut(&texture_id)
+                && let TextureRecord::Valid(vt) = rec
+            {
+                client.submit_state_epoch = client.submit_state_epoch.wrapping_add(1);
+                let device_id = vt.device_id;
+                let bytes = vt.byte_size;
+                wgpu_to_destroy = Some(vt.texture.clone());
+                *rec = TextureRecord::Destroyed {
+                    device_id,
+                    desc: vt.desc.clone(),
+                };
+                release = Some((device_id, bytes));
+            }
+            if let Some((dev_id, bytes)) = release {
+                guard.quotas.release_gpu_bytes(client_id, dev_id, bytes);
+            }
+        }
+
+        if let Some(tex) = wgpu_to_destroy {
+            self.schedule_deferred_destroy(DeferredDestroy::Texture(tex));
         }
     }
 
@@ -7513,6 +7877,13 @@ impl WebGpuRuntime {
 
 impl Drop for WebGpuRuntime {
     fn drop(&mut self) {
+        // Join `webgpu-presenter` first while `webgpu-waiter` is still alive so any pending
+        // `FinishSlabCopy` waiting on `map_async` can complete before the poller exits.
+        self.presenter.shutdown.store(true, Ordering::Release);
+        self.presenter.condvar.notify_all();
+        if let Some(handle) = self.presenter_thread.take() {
+            let _ = handle.join();
+        }
         self.poller.shutdown.store(true, Ordering::Release);
         self.poller.condvar.notify_all();
         if let Some(handle) = self.poller_thread.take() {

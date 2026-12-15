@@ -184,20 +184,34 @@ pub fn create_wgpu_texture_from_iosurface(
     })
 }
 
-pub fn wait_until_metal_queue_scheduled(queue: &wgpu::Queue) {
+pub struct MetalScheduledFence {
+    cmd_buf: Retained<AnyObject>,
+}
+
+// SAFETY: Once committed via `[MTLCommandBuffer commit]`, Metal permits calling
+// `waitUntilScheduled` and releasing the `MTLCommandBuffer` from another thread.
+unsafe impl Send for MetalScheduledFence {}
+
+impl MetalScheduledFence {
+    pub fn wait_until_scheduled(self) {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let _: () = msg_send![&*self.cmd_buf, waitUntilScheduled];
+        });
+    }
+}
+
+pub fn commit_metal_queue_schedule_fence(queue: &wgpu::Queue) -> Option<MetalScheduledFence> {
     // SAFETY: We only access the Metal HAL queue when `queue` is backed by Metal.
-    let Some(hal_queue) = (unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }) else {
-        return;
-    };
+    let hal_queue = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }?;
     let raw_queue = hal_queue.as_raw();
     // Match Services/Compositor/CompositorState.cpp:1521: cross-process Metal IOSurface reads wait on GPU
     // writes that have been scheduled with the kernel driver (~20-50 us), avoiding a full GPU finish stall.
     objc2::rc::autoreleasepool(|_| unsafe {
         let cmd_buf: Option<Retained<AnyObject>> =
             msg_send![raw_queue, commandBufferWithUnretainedReferences];
-        if let Some(cb) = cmd_buf {
+        cmd_buf.map(|cb| {
             let _: () = msg_send![&*cb, commit];
-            let _: () = msg_send![&*cb, waitUntilScheduled];
-        }
-    });
+            MetalScheduledFence { cmd_buf: cb }
+        })
+    })
 }
