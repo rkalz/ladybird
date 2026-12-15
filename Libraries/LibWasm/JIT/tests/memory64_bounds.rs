@@ -85,6 +85,12 @@ fn main_script() -> String {
              (i64.add (i64.load offset=0 (local.get 0)) (i64.load offset=8 (local.get 0))))\n  \
          (func (export \"vn_guard_edge\") (param i64) (result i64)\n    \
              (i64.add (i64.load offset=0 (local.get 0)) (i64.load offset={g_minus_8} (local.get 0))))\n  \
+         (func (export \"bounded_seg\") (param i32) (result i64)\n    \
+             (i64.load offset=1072 (i64.shl (i64.extend_i32_u (i32.shr_u (local.get 0) (i32.const 29))) (i64.const 3))))\n  \
+         (func (export \"bounded_const_ok\") (result i64) (i64.load (i64.const 0)))\n  \
+         (func (export \"bounded_const_oob\") (result i64) (i64.load (i64.const 65536)))\n  \
+         (func (export \"bounded_shl_overflow\") (param i32) (result i64)\n    \
+             (i64.load (i64.extend_i32_u (i32.shl (i32.and (local.get 0) (i32.const 255)) (i32.const 25)))))\n  \
          (func (export \"grow\") (param i64) (result i64) (memory.grow (local.get 0)))"
     )
     .unwrap();
@@ -97,6 +103,7 @@ fn zero_max_script() -> &'static str {
       (memory i64 0 0)
       (func (export \"load_i64\") (param i64) (result i64) (i64.load (local.get 0)))
       (func (export \"store_i64\") (param i64 i64) (i64.store (local.get 0) (local.get 1)))
+      (func (export \"bounded_and_load\") (param i64) (result i64) (i64.load (i64.and (local.get 0) (i64.const 56))))
     )"
 }
 
@@ -350,6 +357,56 @@ fn memory64_bounds_and_guard_pages_match_interpreter() {
         );
         assert!(matches!(r2, Outcome::Trap(_)));
 
+        // Bounded-index elision checks (before grow, so 65536 traps by fault).
+        for x in [0i32, 0x2000_0000, -1] {
+            compare_call(
+                &mut interpreted,
+                interpreted_instance,
+                &mut jit,
+                jit_instance,
+                &compiled,
+                &mut binding,
+                "bounded_seg",
+                &[Value::I32(x)],
+                &format!("bounded_seg stress={stress_registers}"),
+            );
+        }
+        compare_call(
+            &mut interpreted,
+            interpreted_instance,
+            &mut jit,
+            jit_instance,
+            &compiled,
+            &mut binding,
+            "bounded_const_ok",
+            &[],
+            &format!("bounded_const_ok stress={stress_registers}"),
+        );
+        let oob_const = compare_call(
+            &mut interpreted,
+            interpreted_instance,
+            &mut jit,
+            jit_instance,
+            &compiled,
+            &mut binding,
+            "bounded_const_oob",
+            &[],
+            &format!("bounded_const_oob stress={stress_registers}"),
+        );
+        assert!(matches!(oob_const, Outcome::Trap(_)));
+        let shl_ovf = compare_call(
+            &mut interpreted,
+            interpreted_instance,
+            &mut jit,
+            jit_instance,
+            &compiled,
+            &mut binding,
+            "bounded_shl_overflow",
+            &[Value::I32(1)],
+            &format!("bounded_shl_overflow stress={stress_registers}"),
+        );
+        assert!(matches!(shl_ovf, Outcome::Trap(_)));
+
         // Grow by 1 page, then an index that trapped before succeeds.
         compare_call(
             &mut interpreted,
@@ -410,6 +467,18 @@ fn memory64_bounds_and_guard_pages_match_interpreter() {
             );
             assert!(matches!(res, Outcome::Trap(_)));
         }
+        let res = compare_call(
+            &mut interp_z,
+            interp_z_inst,
+            &mut jit_z,
+            jit_z_inst,
+            &compiled_z,
+            &mut binding_z,
+            "bounded_and_load",
+            &[Value::I64(8)],
+            &format!("zero_max bounded_and_load stress={stress_registers}"),
+        );
+        assert!(matches!(res, Outcome::Trap(_)));
 
         // 3. Imported memory64: exporter max is 2 pages, importer declares no max.
         let mut interp_imp = Store::new();

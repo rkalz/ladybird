@@ -618,6 +618,7 @@ ops! {
     Clz: Fixed(1), Pure, "clz";
     Ctz: Fixed(1), Pure, "ctz";
     Popcnt: Fixed(1), Pure, "popcnt";
+    Bswap: Fixed(1), Pure, "bswap";
     Eqz: Fixed(1), Pure, "eqz";
     Extend8S: Fixed(1), Pure, "extend8_s";
     Extend16S: Fixed(1), Pure, "extend16_s";
@@ -722,6 +723,9 @@ ops! {
     /// many bytes past a checked index stays in the memory's reservation. Value numbered: equal checks that dominate
     /// make it redundant.
     CheckIndex: Fixed(2), Read, "check_index";
+    /// args: base (Pointer), index (i64), limit (i64). Checks index < limit (TRAP_MEMORY_OUT_OF_BOUNDS) and returns
+    /// base + index.
+    CheckBase: Fixed(3), Read, "check_base";
     /// args: address, value, the `AtomicOp`; flags: log2 of the size. Applies the op atomically and returns the old
     /// value, zero-extended.
     AtomicRmw: Fixed(2), Write, "atomic_rmw";

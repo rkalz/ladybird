@@ -21,7 +21,7 @@ impl CodeGenerator<'_> {
     fn memory_address(&mut self, value: Value, base: Register, index: Register, offset: u32) -> Address {
         let base = gpr(base);
         if index == CONSTANT_INPUT {
-            // NB: A `CheckIndex` output is never a constant input.
+            // NB: A `CheckIndex` output is never a constant input, and a bounded memory64 constant is `<= MEMORY64_GUARD_SIZE < 2^32`.
             let constant = self.immediate(value, 1) & 0xffff_ffff;
             return Address::new(base, (constant + u64::from(offset)) as i32);
         }

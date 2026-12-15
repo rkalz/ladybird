@@ -783,6 +783,7 @@ impl<'a> CodeGenerator<'a> {
             Op::VectorLoad => self.lower_memory(value),
             Op::CheckedAddress
             | Op::CheckIndex
+            | Op::CheckBase
             | Op::AtomicRmw
             | Op::AtomicCompareExchange
             | Op::AtomicFence

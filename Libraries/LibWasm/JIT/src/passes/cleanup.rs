@@ -76,6 +76,8 @@ pub fn cleanup(func: &mut Func, state: &mut Liveliness) {
         }
     }
 
+    fold_bswaps(func, state);
+
     // Dead code: pure nodes without uses.
     state.worklist.clear();
     for index in 0..count {
@@ -122,6 +124,9 @@ pub fn cleanup(func: &mut Func, state: &mut Liveliness) {
 
     fuse_branches(func, state);
     fuse_selects(func, state);
+    if cfg!(target_arch = "aarch64") {
+        fuse_check_base(func, state);
+    }
 }
 
 /// A select of integers on a comparison, an `eqz` or an `and` that only selects use, in the same block, compares (or
@@ -278,5 +283,303 @@ fn fuse_branches(func: &mut Func, state: &mut Liveliness) {
         // The comparison's inputs are now the branch's.
         state.dead[condition as usize] = true;
         state.uses[condition as usize] = 0;
+    }
+}
+
+/// Rewrites 32- and 64-bit byte-swap trees (`Or`/`Xor` combinations of byte-aligned shifts, rotates, and byte masks)
+/// into `Op::Bswap`, leaving dead intermediates for the DCE pass.
+fn fold_bswaps(func: &mut Func, state: &mut Liveliness) {
+    let count = func.nodes.len();
+    for index in 0..count {
+        if state.dead[index] || state.uses[index] == 0 {
+            continue;
+        }
+        let node = func.nodes[index];
+        if !matches!(node.op, Op::Or | Op::Xor) || !matches!(node.ty, Type::I32 | Type::I64) {
+            continue;
+        }
+        let (a0, a1) = (node.args[0], node.args[1]);
+        let (n0, n1) = (&func.nodes[a0 as usize], &func.nodes[a1 as usize]);
+        if n0.constant().is_some() || n1.constant().is_some() {
+            continue;
+        }
+        let is_bswap_op = |op: Op| matches!(op, Op::Shl | Op::ShrU | Op::Rotl | Op::Rotr | Op::And | Op::Or | Op::Xor);
+        if !is_bswap_op(n0.op) && !is_bswap_op(n1.op) {
+            continue;
+        }
+
+        let ty = node.ty;
+        let n_bytes = if ty == Type::I64 { 8 } else { 4 };
+        let mut candidates = [NONE; 4];
+        let mut candidate_count = 0usize;
+        collect_bswap_sources(func, a0, ty, 4, &mut candidates, &mut candidate_count);
+        collect_bswap_sources(func, a1, ty, 4, &mut candidates, &mut candidate_count);
+
+        for &src in &candidates[..candidate_count] {
+            let mut budget = 32u8;
+            let Some(lanes) = eval_bswap_bytes(func, index as Value, src, ty, n_bytes, 8, &mut budget) else {
+                continue;
+            };
+            if (0..n_bytes).all(|i| lanes[i] == (1u8 << (n_bytes - 1 - i))) {
+                func.nodes[index] = Node::new(Op::Bswap, ty, 0, [src, 0, 0]);
+                state.uses[a0 as usize] -= 1;
+                state.uses[a1 as usize] -= 1;
+                state.uses[src as usize] += 1;
+                break;
+            }
+        }
+    }
+}
+
+fn push_bswap_candidate(candidates: &mut [Value; 4], count: &mut usize, value: Value) {
+    if *count >= candidates.len() || candidates[..*count].contains(&value) {
+        return;
+    }
+    candidates[*count] = value;
+    *count += 1;
+}
+
+fn collect_bswap_sources(
+    func: &Func,
+    value: Value,
+    ty: Type,
+    depth: u8,
+    candidates: &mut [Value; 4],
+    count: &mut usize,
+) {
+    if depth == 0 || *count >= candidates.len() {
+        return;
+    }
+    let node = &func.nodes[value as usize];
+    if node.ty != ty {
+        return;
+    }
+    match node.op {
+        Op::Shl | Op::ShrU | Op::Rotl | Op::Rotr => {
+            if func.nodes[node.args[1] as usize].constant().is_some() {
+                let src = node.args[0];
+                if func.nodes[src as usize].ty == ty && func.nodes[src as usize].constant().is_none() {
+                    push_bswap_candidate(candidates, count, src);
+                }
+                collect_bswap_sources(func, src, ty, depth - 1, candidates, count);
+            }
+        }
+        Op::And => {
+            for side in [0, 1] {
+                if func.nodes[node.args[side ^ 1] as usize].constant().is_some() {
+                    let src = node.args[side];
+                    if func.nodes[src as usize].ty == ty && func.nodes[src as usize].constant().is_none() {
+                        push_bswap_candidate(candidates, count, src);
+                    }
+                    collect_bswap_sources(func, src, ty, depth - 1, candidates, count);
+                    break;
+                }
+            }
+        }
+        Op::Or | Op::Xor => {
+            collect_bswap_sources(func, node.args[0], ty, depth - 1, candidates, count);
+            collect_bswap_sources(func, node.args[1], ty, depth - 1, candidates, count);
+        }
+        _ => {}
+    }
+}
+
+/// Evaluates `value` as a byte-lane expression in terms of `src`'s bytes (`1 << i` for byte `i` of `src`, 0 for zero).
+fn eval_bswap_bytes(
+    func: &Func,
+    value: Value,
+    src: Value,
+    ty: Type,
+    n_bytes: usize,
+    depth: u8,
+    budget: &mut u8,
+) -> Option<[u8; 8]> {
+    if value == src {
+        let mut identity = [0u8; 8];
+        for (i, lane) in identity[..n_bytes].iter_mut().enumerate() {
+            *lane = 1u8 << i;
+        }
+        return Some(identity);
+    }
+    if depth == 0 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+
+    let node = &func.nodes[value as usize];
+    if node.ty != ty {
+        return None;
+    }
+    match node.op {
+        Op::And => {
+            let (other, mask) = if let Some(c) = func.nodes[node.args[1] as usize].constant() {
+                (node.args[0], c)
+            } else if let Some(c) = func.nodes[node.args[0] as usize].constant() {
+                (node.args[1], c)
+            } else {
+                return None;
+            };
+            let mut lanes = eval_bswap_bytes(func, other, src, ty, n_bytes, depth - 1, budget)?;
+            for (i, lane) in lanes[..n_bytes].iter_mut().enumerate() {
+                match (mask >> (i * 8)) & 0xff {
+                    0x00 => *lane = 0,
+                    0xff => {}
+                    _ => return None,
+                }
+            }
+            Some(lanes)
+        }
+        Op::Shl | Op::ShrU | Op::Rotl | Op::Rotr => {
+            let shift = func.nodes[node.args[1] as usize].constant()?;
+            let bits = (shift as usize) & (n_bytes * 8 - 1);
+            if !bits.is_multiple_of(8) {
+                return None;
+            }
+            let k = bits / 8;
+            let input = eval_bswap_bytes(func, node.args[0], src, ty, n_bytes, depth - 1, budget)?;
+            let mut out = [0u8; 8];
+            match node.op {
+                Op::Shl => {
+                    for i in k..n_bytes {
+                        out[i] = input[i - k];
+                    }
+                }
+                Op::ShrU => {
+                    for i in 0..(n_bytes - k) {
+                        out[i] = input[i + k];
+                    }
+                }
+                Op::Rotl => {
+                    for i in 0..n_bytes {
+                        out[i] = input[(i + n_bytes - k) % n_bytes];
+                    }
+                }
+                Op::Rotr => {
+                    for i in 0..n_bytes {
+                        out[i] = input[(i + k) % n_bytes];
+                    }
+                }
+                _ => unreachable!(),
+            }
+            Some(out)
+        }
+        Op::Xor => {
+            let a = eval_bswap_bytes(func, node.args[0], src, ty, n_bytes, depth - 1, budget)?;
+            let b = eval_bswap_bytes(func, node.args[1], src, ty, n_bytes, depth - 1, budget)?;
+            let mut out = [0u8; 8];
+            for i in 0..n_bytes {
+                out[i] = a[i] ^ b[i];
+            }
+            Some(out)
+        }
+        Op::Or => {
+            let a = eval_bswap_bytes(func, node.args[0], src, ty, n_bytes, depth - 1, budget)?;
+            let b = eval_bswap_bytes(func, node.args[1], src, ty, n_bytes, depth - 1, budget)?;
+            let mut out = [0u8; 8];
+            for i in 0..n_bytes {
+                if a[i] != 0 && b[i] != 0 {
+                    return None;
+                }
+                out[i] = a[i] | b[i];
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Folds `CheckIndex` + entry-value `base` into `CheckBase` when every use of the checked index is a memory access
+/// sharing the same entry-value base and at least one has a nonzero offset. On AArch64, this turns `add x17, idx, #off`
+/// + `ldr/str [base, x17]` into a single `ldr/str [ptr, #off]` for struct/context accesses.
+fn fuse_check_base(func: &mut Func, state: &mut Liveliness) {
+    let count = func.nodes.len();
+    let mut mem_uses = vec![0u32; count];
+    let mut mem_base = vec![NONE; count];
+    let mut has_nonzero_offset = vec![false; count];
+    const CONFLICT: Value = NONE - 1;
+
+    for index in 0..count {
+        if state.dead[index] {
+            continue;
+        }
+        let node = func.nodes[index];
+        let (base, idx, offset) = match node.op {
+            Op::Load | Op::VectorLoad => (node.args[0], node.args[1], node.args[2]),
+            Op::Store => {
+                let ops = &func.operands[node.args[0] as usize..];
+                (ops[0], ops[1], node.args[2])
+            }
+            _ => continue,
+        };
+        if (idx as usize) >= count || func.nodes[idx as usize].op != Op::CheckIndex {
+            continue;
+        }
+        let c = idx as usize;
+        mem_uses[c] += 1;
+        if mem_base[c] == NONE {
+            mem_base[c] = base;
+        } else if mem_base[c] != base {
+            mem_base[c] = CONFLICT;
+        }
+        if offset != 0 {
+            has_nonzero_offset[c] = true;
+        }
+    }
+
+    let mut converted = vec![false; count];
+    let mut any_converted = false;
+    for c in 0..count {
+        if state.dead[c] || state.uses[c] == 0 || mem_uses[c] != state.uses[c] || !has_nonzero_offset[c] {
+            continue;
+        }
+        let base = mem_base[c];
+        if (base as usize) >= count || !func.nodes[base as usize].op.is_entry_value() {
+            continue;
+        }
+        let old = func.nodes[c];
+        func.nodes[c] = Node::new(Op::CheckBase, Type::Pointer, 0, [base, old.args[0], old.args[1]]);
+        state.uses[base as usize] += 1;
+        converted[c] = true;
+        any_converted = true;
+    }
+
+    if !any_converted {
+        return;
+    }
+
+    let zero = func.nodes.len() as Value;
+    func.nodes.push(Node::new(Op::Const32, Type::I32, 0, [0, 0, 0]));
+    state.dead.push(false);
+    state.uses.push(0);
+
+    for index in 0..count {
+        if state.dead[index] {
+            continue;
+        }
+        let node = func.nodes[index];
+        match node.op {
+            Op::Load | Op::VectorLoad => {
+                let idx = node.args[1];
+                if (idx as usize) < count && converted[idx as usize] {
+                    let base = node.args[0];
+                    func.nodes[index].args[0] = idx;
+                    func.nodes[index].args[1] = zero;
+                    state.uses[base as usize] -= 1;
+                    state.uses[zero as usize] += 1;
+                }
+            }
+            Op::Store => {
+                let start = node.args[0] as usize;
+                let idx = func.operands[start + 1];
+                if (idx as usize) < count && converted[idx as usize] {
+                    let base = func.operands[start];
+                    func.operands[start] = idx;
+                    func.operands[start + 1] = zero;
+                    state.uses[base as usize] -= 1;
+                    state.uses[zero as usize] += 1;
+                }
+            }
+            _ => {}
+        }
     }
 }

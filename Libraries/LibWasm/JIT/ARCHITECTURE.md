@@ -76,7 +76,7 @@ truncations, unless their flags say they cannot), and are neither removed nor mo
 | Param, Instance, MemoryBase | The function's parameters, its `InstanceData` and the base of its memory 0. |
 | Phi | One input per predecessor, in predecessor order. |
 | Forward | A phi that turned out trivial; gone after cleanup. |
-| Add ... Rotr, DivS ... RemU, Clz, Ctz, Popcnt, Eqz, Extend*, Wrap | Integer arithmetic of the node's type. Division traps where the divisor is zero, and signed division where it overflows. |
+| Add ... Rotr, DivS ... RemU, Clz, Ctz, Popcnt, Bswap, Eqz, Extend*, Wrap | Integer arithmetic and byte swaps of the node's type. Division traps where the divisor is zero, and signed division where it overflows. |
 | Compare | An integer comparison (flags: `IntCondition`), as an i32. |
 | FAdd ... FNearest, FloatCompare | Float arithmetic and comparison (`FloatCondition`). |
 | TruncS, TruncU, TruncSatS, TruncSatU, ConvertS, ConvertU, Demote, Promote, Reinterpret | Conversions to the node's type from the input's. The plain truncations trap on NaN and out of range values. |
@@ -90,6 +90,7 @@ truncations, unless their flags say they cannot), and are neither removed nor mo
 | Load, Store | Memory 0 at base + zero-extended index + offset, or another memory / a memory64 with a checked i64 index; may trap. With a pointer or a GC object as the base and a zero index, any other address, like a checked access's or a field's. |
 | CheckedAddress | The address of an access of a memory without guard pages, or an atomic access, after checking it against the memory's size (and for atomics, its alignment). |
 | CheckIndex | A memory64 i64 index, after checking that it is below the memory's capacity. |
+| CheckBase | `base + index` as a pointer, after checking that the memory64 i64 index is below the memory's capacity. |
 | AtomicRmw, AtomicCompareExchange, AtomicFence | Atomic read-modify-write operations at an address (add, sub, and, or, xor, exchange), compare-exchange, and `atomic.fence`. |
 | Rtt | The runtime type of one of the module's types. |
 | I31New, I31Get | `ref.i31`, and the value of an i31 reference. |
@@ -157,12 +158,14 @@ a large one do not pay for its capacity.
 ## 5. Cleanup
 
 `passes/cleanup.rs` forwards trivial phis to a fixed point, rewrites every use of a forwarded phi,
-counts uses, removes pure nodes without uses (transitively), and unlinks dead phis. Then a branch on
-a comparison (or `eqz`) in its own block that nothing else uses compares itself (`BranchCompare`,
-`BranchFloatCompare`). A select of integers on a comparison, an `eqz` or an `and` that only selects
-in its block use compares or tests itself (`SelectCompare`), which x86-64 lowers to a compare or
-test and a conditional move into the register of the value where the condition fails, if that value
-dies there.
+folds 32- and 64-bit byte-swap trees into `Op::Bswap` (`rev` on AArch64, `bswap` on x86-64), counts uses, removes
+pure nodes without uses (transitively), and unlinks dead phis. Then a branch on a comparison (or `eqz`) in its own
+block that nothing else uses compares itself (`BranchCompare`, `BranchFloatCompare`). A select of integers on a
+comparison, an `eqz` or an `and` that only selects in its block use compares or tests itself (`SelectCompare`), which
+x86-64 lowers to a compare or test and a conditional move into the register of the value where the condition fails, if
+that value dies there. On AArch64, `fuse_check_base` folds `CheckIndex` + an entry-value `base` into `CheckBase`
+when all uses are memory accesses sharing that base with a nonzero offset, turning `add` + `[base, x17]` into
+`[ptr, #off]`.
 These are the only pure variadic nodes but phis: they are made after value numbering.
 
 ## 6. Loop invariant code motion and scheduling
@@ -251,7 +254,8 @@ sharing a slot are never live at once.
 - Every register but rsp and rbp is caller-saved, so the instance and memory base are SSA values
   the allocator may spill like any other. rsp is 16-byte aligned at the call.
 - i32 values are zero-extended to 64 bits in registers and slots, so memory indices serve as they
-  are; every i32 operation is a 32-bit instruction, which zero-extends its result.
+  are and `ExtendI32U` is a no-op when output and input share a register; every i32 operation is a
+  32-bit instruction, which zero-extends its result.
 
 A compiled frame has fp = the caller's rsp at the call: the return address at fp - 8, the caller's
 fp at fp - 16 (the order of the interpreter's frame headers too), the instance
@@ -305,10 +309,11 @@ helpers; fill, copy and init of memories and tables call the JIT's (`runtime.rs`
 the trap code.
 
 **Memories without guard pages and atomics** (`builder/memories.rs`). A memory64 reserves `MEMORY64_GUARD_SIZE`
-faulting bytes past its capacity (`MemoryData::capacity`). Non-atomic memory64 accesses whose `offset + size`
-fits in `MEMORY64_GUARD_SIZE` only check `index < capacity` (`CheckIndex`) and access `base + index + offset`
-with `Load`, `VectorLoad`, or `Store`, trapping via the fault handler when touching uncommitted pages or the
-guard region. Other accesses of a memory64, accesses of a memory other than memory 0, and atomic accesses are
+faulting bytes past its capacity (`MemoryData::capacity`). Non-atomic memory64 accesses whose `offset + size` fits in `MEMORY64_GUARD_SIZE` only check
+`index < capacity` (`CheckIndex`, or `CheckBase` when folded with an entry-value `base`)—or skip the
+check altogether when the index is statically bounded within `MEMORY64_GUARD_SIZE - (offset + size)`—and
+access `base + index + offset` with `Load`, `VectorLoad`, or `Store`, trapping via the fault handler when
+touching uncommitted pages or the guard region. Other accesses of a memory64, accesses of a memory other than memory 0, and atomic accesses are
 a `CheckedAddress` and a `Load` or `Store` at it. `CheckedAddress`
 computes the end of the access, index + offset + size, in 64 bits, trapping where that wraps around
 (only a memory64's can), compares it with the memory's size, and returns base + end - size. Atomic

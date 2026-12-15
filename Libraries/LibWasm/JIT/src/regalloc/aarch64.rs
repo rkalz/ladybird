@@ -55,6 +55,7 @@ pub(super) fn constraints(func: &Func, value: Value) -> Constraints {
             constraints.inputs[1] = Input::RegisterOrConstant;
             constraints.inputs[2] = Input::RegisterOrConstant;
         }
+        Op::CheckIndex | Op::ExtendI32U | Op::Wrap | Op::Bswap => constraints.reuse_first = true,
         Op::CheckFunction => constraints.temps = [Temp::Gpr, Temp::Gpr],
         Op::CheckedAddress => {
             let size = 1u64 << (node.flags & 7);

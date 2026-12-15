@@ -97,6 +97,7 @@ impl CodeGenerator<'_> {
                     .vector_add_across(VectorArrangement::B8, SCRATCH_FPR, SCRATCH_FPR);
                 self.asm.fmov_to_gpr(gpr(output), SCRATCH_FPR);
             }
+            Op::Bswap => self.asm.rev(width(ty), gpr(output), gpr(a)),
             Op::Eqz => {
                 let input_type = func.node(node.args[0]).ty;
                 self.asm.cmp_imm(width(input_type), gpr(a), 0, false);
@@ -111,7 +112,13 @@ impl CodeGenerator<'_> {
             Op::Extend8S => self.asm.sxtb(width(ty), gpr(output), gpr(a)),
             Op::Extend16S => self.asm.sxth(width(ty), gpr(output), gpr(a)),
             Op::Extend32S | Op::ExtendI32S => self.asm.sxtw(gpr(output), gpr(a)),
-            Op::ExtendI32U | Op::Wrap => self.asm.mov(Width::W32, gpr(output), gpr(a)),
+            Op::ExtendI32U => {
+                // NB: i32 values are already zero-extended to 64 bits in registers.
+                if gpr(output) != gpr(a) {
+                    self.asm.mov(Width::W64, gpr(output), gpr(a));
+                }
+            }
+            Op::Wrap => self.asm.mov(Width::W32, gpr(output), gpr(a)),
             Op::SelectCompare => {
                 let [if_false, lhs, rhs, if_true] = record.inputs;
                 let input_type = func.node(func.inputs(value)[1]).ty;

@@ -93,6 +93,14 @@ impl Builder {
                     Node::new(Op::LoadPointer, Type::Pointer, 0, [data, offset_of!(MemoryData, base) as u32, 0]),
                 )
             };
+            let index = func.resolve(index);
+            if max_unsigned_value(func, index, 4)
+                .and_then(|max| max.checked_add(argument.offset))
+                .and_then(|end| end.checked_add(size))
+                .is_some_and(|end| end <= MEMORY64_GUARD_SIZE)
+            {
+                return (base, index, argument.offset as u32);
+            }
             let limit = self.pure(
                 func,
                 Node::new(Op::LoadPointer, Type::I64, 0, [data, offset_of!(MemoryData, capacity) as u32, 0]),
@@ -101,7 +109,7 @@ impl Builder {
             // is `Read`, so LICM and cleanup neither move nor delete it.
             let checked = self.pure(
                 func,
-                Node::new(Op::CheckIndex, Type::I64, 0, [func.resolve(index), limit, 0]),
+                Node::new(Op::CheckIndex, Type::I64, 0, [index, limit, 0]),
             );
             return (base, checked, argument.offset as u32);
         }
@@ -238,5 +246,61 @@ impl Builder {
                 self.push(old);
             }
         }
+    }
+}
+
+/// An upper bound on the unsigned value of `value`, if known within `depth` steps.
+fn max_unsigned_value(func: &Func, value: Value, depth: u8) -> Option<u64> {
+    let node = func.node(value);
+    if let Some(constant) = node.constant() {
+        return Some(if node.ty == Type::I32 {
+            constant & 0xffff_ffff
+        } else {
+            constant
+        });
+    }
+    if depth == 0 {
+        return None;
+    }
+    let type_max = if node.ty == Type::I32 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    };
+    let shift_mask = if node.ty == Type::I32 { 31 } else { 63 };
+    match node.op {
+        Op::ExtendI32U | Op::Wrap => Some(
+            max_unsigned_value(func, node.args[0], depth - 1)
+                .unwrap_or(u64::from(u32::MAX))
+                .min(u64::from(u32::MAX)),
+        ),
+        Op::And => {
+            for side in [0, 1] {
+                if let Some(c) = func.node(node.args[side ^ 1]).constant() {
+                    let mask = if node.ty == Type::I32 { c & 0xffff_ffff } else { c };
+                    let other = max_unsigned_value(func, node.args[side], depth - 1);
+                    return Some(other.map_or(mask, |m| m.min(mask)));
+                }
+            }
+            None
+        }
+        Op::ShrU => {
+            let s = func.node(node.args[1]).constant()?;
+            let shift = (s as u32) & shift_mask;
+            let top = max_unsigned_value(func, node.args[0], depth - 1).unwrap_or(type_max);
+            Some(top >> shift)
+        }
+        Op::Shl => {
+            let s = func.node(node.args[1]).constant()?;
+            let shift = (s as u32) & shift_mask;
+            let m = max_unsigned_value(func, node.args[0], depth - 1)?;
+            (m <= (type_max >> shift)).then_some(m << shift)
+        }
+        Op::Add | Op::Or => {
+            let ma = max_unsigned_value(func, node.args[0], depth - 1)?;
+            let mb = max_unsigned_value(func, node.args[1], depth - 1)?;
+            ma.checked_add(mb).filter(|&sum| sum <= type_max)
+        }
+        _ => None,
     }
 }

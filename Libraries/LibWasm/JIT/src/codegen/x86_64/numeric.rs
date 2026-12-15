@@ -126,6 +126,12 @@ impl CodeGenerator<'_> {
                 };
                 self.asm.bit_count(count, width(ty), gpr(output), gpr(a));
             }
+            Op::Bswap => {
+                if gpr(output) != gpr(a) {
+                    self.asm.mov_rr(width(ty), gpr(output), gpr(a));
+                }
+                self.asm.bswap(width(ty), gpr(output));
+            }
             Op::Eqz => {
                 let input_type = func.node(node.args[0]).ty;
                 let dst = gpr(output);
@@ -143,7 +149,13 @@ impl CodeGenerator<'_> {
             Op::Extend8S => self.asm.movsx8_rr(width(ty), gpr(output), gpr(a)),
             Op::Extend16S => self.asm.movsx16_rr(width(ty), gpr(output), gpr(a)),
             Op::Extend32S | Op::ExtendI32S => self.asm.movsxd_rr(gpr(output), gpr(a)),
-            Op::ExtendI32U | Op::Wrap => self.asm.mov_rr(Width::W32, gpr(output), gpr(a)),
+            Op::ExtendI32U => {
+                // NB: i32 values are already zero-extended to 64 bits in registers.
+                if gpr(output) != gpr(a) {
+                    self.asm.mov_rr(Width::W64, gpr(output), gpr(a));
+                }
+            }
+            Op::Wrap => self.asm.mov_rr(Width::W32, gpr(output), gpr(a)),
             Op::Select => {
                 if ty.uses_xmm() {
                     let skip = self.asm.new_label();

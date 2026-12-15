@@ -47,7 +47,7 @@ impl CodeGenerator<'_> {
     ) -> MemOperand {
         let base = gpr(base);
         if index == CONSTANT_INPUT {
-            // NB: A `CheckIndex` output is never a constant input.
+            // NB: A `CheckIndex` output is never a constant input, and a bounded memory64 constant is `<= MEMORY64_GUARD_SIZE < 2^32`.
             let constant = (self.immediate(value, 1) & 0xffff_ffff) + u64::from(offset);
             if fits_offset(constant as i64, size_log2) {
                 return MemOperand::Offset(base, constant as i32);

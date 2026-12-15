@@ -219,6 +219,7 @@ fn check_types(func: &Func, value: Value, error: &mut impl FnMut(String)) {
         | Op::Clz
         | Op::Ctz
         | Op::Popcnt
+        | Op::Bswap
         | Op::Extend8S
         | Op::Extend16S
         | Op::Extend32S => matches!(node.ty, Type::I32 | Type::I64) && same(node.ty),
@@ -277,6 +278,12 @@ fn check_types(func: &Func, value: Value, error: &mut impl FnMut(String)) {
                 && node.ty == Type::Pointer
         }
         Op::CheckIndex => input_type(0) == Type::I64 && input_type(1) == Type::I64 && node.ty == Type::I64,
+        Op::CheckBase => {
+            input_type(0) == Type::Pointer
+                && input_type(1) == Type::I64
+                && input_type(2) == Type::I64
+                && node.ty == Type::Pointer
+        }
         Op::AtomicRmw | Op::AtomicCompareExchange => {
             input_type(0) == Type::Pointer
                 && matches!(node.ty, Type::I32 | Type::I64)
