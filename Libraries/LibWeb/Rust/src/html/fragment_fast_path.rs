@@ -73,6 +73,10 @@ fn name_in(input: Utf16View<'_>, start: u32, length: u32) -> ak::Utf16FlyString 
 }
 
 fn names_are_equal(input: Utf16View<'_>, first: (u32, u32), second: (u32, u32)) -> bool {
+    // The scanner points repeated names at their first occurrence when it can.
+    if first == second {
+        return true;
+    }
     let range = |(start, length): (u32, u32)| start as usize..(start + length) as usize;
     match input {
         Utf16View::Latin1(units) => units[range(first)] == units[range(second)],
@@ -229,11 +233,9 @@ fn build(
     //               the steps of linking it that can do nothing for a tree no one has seen. Inserting the top-level
     //               nodes runs the insertion steps for every node.
     // NB: Each parent was appended to a top-level node that the list keeps alive, or to one of its descendants.
-    let mut parents: Vec<NodeRef> = Vec::with_capacity(32);
-    let mut append = |parents: &[NodeRef], node: NodeRef| match parents.last() {
-        None => top_level_nodes.push(node),
-        Some(&parent) => append_new_child_for_parser(parent, node),
-    };
+    // The parent links we set as we go are also the stack of open elements.
+    // The top-level nodes have no parent until after the fragment has been built.
+    let mut parent = None;
 
     let mut recent_long_strings = RecentLongStrings::default();
     let mut find_or_make_string = |start: u32, length: u32, is_ascii: bool| match input {
@@ -252,35 +254,30 @@ fn build(
     let mut attribute_names: Vec<*mut QualifiedNameImpl> = Vec::new();
     let mut attribute_values: Vec<usize> = Vec::new();
 
-    let tag_names = fragment.tag_names();
-    // OPTIMIZATION: Markup repeats a few tag names, so the element interface for each one is found once. The scanner
-    //               numbers the tag names of the fragment, and an element is made from the interface with the number of
-    //               its tag name.
-    let mut tag_interfaces: Vec<Option<TagInterface>> = Vec::new();
-    tag_interfaces.resize_with(tag_names.len(), || None);
+    // Every tag name on the tape belongs to an element we will make, and the scanner
+    // numbers them in order of appearance. Resolve them in that order once.
+    let mut tag_interfaces = Vec::with_capacity(fragment.tag_names().len());
+    for &tag_name in fragment.tag_names() {
+        // NB: The name is held until the nodes are built.
+        // SAFETY: The scanner gives the raw word of a live interned string.
+        let qualified_name =
+            unsafe { qualified_name::ensure(main_thread, tag_name, 0, namespace::HTML.raw_identity()) };
+        // SAFETY: The name is held.
+        let local_name = unsafe { qualified_name.as_ref() }.local_name();
+        // NB: The scanner takes no custom element names, which all hold a hyphen. One that it took
+        //     regardless would get its definition looked up.
+        let interface = (!units_contain_ascii(local_name.units(), b'-')).then(|| html_element_interface(local_name));
+        tag_interfaces.push(TagInterface {
+            qualified_name,
+            interface,
+            repeated_attributes: None,
+        });
+    }
     let attributes = fragment.attributes();
     for operation in fragment.operations() {
         match operation.kind {
-            RustFfiHtmlFragmentOperationKind::OpenElement | RustFfiHtmlFragmentOperationKind::AppendVoidElement => {
-                let tag_slot = usize::from(operation.tag_slot);
-                let tag_interface = tag_interfaces[tag_slot].get_or_insert_with(|| {
-                    // NB: The name is held until the nodes are built.
-                    // SAFETY: The scanner gives the raw word of a live interned string.
-                    let qualified_name = unsafe {
-                        qualified_name::ensure(main_thread, tag_names[tag_slot], 0, namespace::HTML.raw_identity())
-                    };
-                    // SAFETY: The name is held.
-                    let local_name = unsafe { qualified_name.as_ref() }.local_name();
-                    // NB: The scanner takes no custom element names, which all hold a hyphen. One that it took
-                    //     regardless would get its definition looked up.
-                    let interface =
-                        (!units_contain_ascii(local_name.units(), b'-')).then(|| html_element_interface(local_name));
-                    TagInterface {
-                        qualified_name,
-                        interface,
-                        repeated_attributes: None,
-                    }
-                });
+            RustFfiHtmlFragmentOperationKind::AppendElement { tag_slot, is_void } => {
+                let tag_interface = &mut tag_interfaces[usize::from(tag_slot)];
                 // SAFETY: The name is held.
                 let name = unsafe { tag_interface.qualified_name.as_ref() };
                 let element = match tag_interface.interface {
@@ -383,36 +380,39 @@ fn build(
                 if is_form_associated_element(element) && is_resettable(element) {
                     run_reset_algorithm_of_new_element(main_thread, element);
                 }
-                append(&parents, element);
-                if operation.kind == RustFfiHtmlFragmentOperationKind::OpenElement {
-                    parents.push(element);
+                match parent {
+                    None => top_level_nodes.push(element),
+                    Some(parent) => append_new_child_for_parser(parent, element),
+                }
+                if !is_void {
+                    parent = Some(element);
                 }
             }
-            RustFfiHtmlFragmentOperationKind::CloseElement => {
-                parents.pop();
-            }
-            RustFfiHtmlFragmentOperationKind::AppendText => {
+            RustFfiHtmlFragmentOperationKind::AppendText {
+                is_ascii,
+                is_newline_then_spaces,
+            } => {
                 // NB: The scanner marks a run of a newline followed by spaces, so the text is not compared with one here.
-                let data = if operation.is_newline_then_spaces
+                let data = if is_newline_then_spaces
                     && operation.length > 1
                     && (operation.length as usize) < NEWLINE_THEN_SPACES_TABLE_SIZE
                 {
                     newline_then_spaces_string(operation.length as usize)
                 } else {
-                    find_or_make_string(operation.start, operation.length, operation.is_ascii)
+                    find_or_make_string(operation.start, operation.length, is_ascii)
                 };
                 // OPTIMIZATION: Text in an element is made and appended to it in one step.
-                match parents.last() {
-                    None => {
-                        let text = create_text(main_thread, document, data);
-                        append(&parents, text);
-                    }
-                    Some(&parent) => append_new_text_for_parser(main_thread, parent, data),
+                match parent {
+                    None => top_level_nodes.push(create_text(main_thread, document, data)),
+                    Some(parent) => append_new_text_for_parser(main_thread, parent, data),
                 }
             }
         }
+        for _ in 0..operation.close_count {
+            parent = parent.expect("the scanner matched every end tag").parent();
+        }
     }
-    for tag_interface in tag_interfaces.into_iter().flatten() {
+    for tag_interface in tag_interfaces {
         release_qualified_name(main_thread, tag_interface.qualified_name);
         if let Some(run) = tag_interface.repeated_attributes {
             run.release(main_thread);

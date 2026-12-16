@@ -123,7 +123,7 @@ pub struct Val {
     pub is_global: bool,
     pub is_const: bool,
     /// A binding that is known to be initialized, like a `var`.
-    pub is_var: bool,
+    pub known_initialized: bool,
     /// The binding of a declaration, which this write gives its first value. An assignment to a binding doesn't.
     pub initializes: bool,
 }
@@ -159,6 +159,7 @@ struct Comparison {
     arith_feedback: u16,
     lhs: Operand,
     rhs: Operand,
+    source_offset: SourceOffset,
 }
 
 /// A comparison that was just emitted, in case it turns out to feed a conditional jump.
@@ -1385,7 +1386,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -1444,8 +1445,6 @@ impl Generator<'_> {
         self.put(op::CreateArguments {
             dst: Some(dst),
             kind: kind as u8,
-            is_immutable: false,
-            creates_parameter_bindings: false,
         });
         dst
     }
@@ -1699,6 +1698,7 @@ impl Generator<'_> {
             arith_feedback,
             lhs,
             rhs,
+            source_offset: self.current_source_offset,
         };
         self.put_fused_jump(comparison, true_target, false_target);
     }
@@ -1710,7 +1710,10 @@ impl Generator<'_> {
             arith_feedback,
             lhs,
             rhs,
+            source_offset,
         } = comparison;
+        // NB: An exception from the comparison points at its operator, not at the statement that branches on it.
+        let position = core::mem::replace(&mut self.current_source_offset, source_offset);
         macro_rules! fused {
             ($($operator:ident => $jump:ident, $jump_loop:ident;)*) => {
                 match operator {
@@ -1735,6 +1738,7 @@ impl Generator<'_> {
             StrictlyEquals => JumpStrictlyEquals, JumpStrictlyEqualsLoop;
             StrictlyInequals => JumpStrictlyInequals, JumpStrictlyInequalsLoop;
         );
+        self.current_source_offset = position;
     }
 
     // --- Leaves ---
@@ -1769,7 +1773,7 @@ impl Generator<'_> {
     }
 
     #[inline(always)]
-    fn check_local_is_initialized(&mut self, local: Operand) {
+    fn check_local_is_initialized(&mut self, local: Operand, initialized: bool) {
         if local.is_argument() {
             if self
                 .context
@@ -1781,7 +1785,7 @@ impl Generator<'_> {
                 self.emit_mov(local, empty);
                 self.put(op::ThrowIfTDZ { src: local });
             }
-        } else if self.local_has_temporal_dead_zone(local.index()) && !self.is_local_initialized(local.index()) {
+        } else if !initialized && self.context.scope.is_local_lexical(local.index()) {
             // NB: The initializer of a local sees it in its dead zone, whatever the iteration before left in there.
             let is_being_initialized = self
                 .context
@@ -1803,7 +1807,7 @@ impl Generator<'_> {
         let first_temporary = self.next_temporary();
         if ident.is_local() {
             let local = self.local_operand(&ident);
-            self.check_local_is_initialized(local);
+            self.check_local_is_initialized(local, ident.initialized);
             self.push_value(local, first_temporary);
             return;
         }
@@ -1855,7 +1859,7 @@ impl Generator<'_> {
         let first_temporary = self.next_temporary();
         if ident.is_local() {
             let src = self.local_operand(&ident);
-            self.check_local_is_initialized(src);
+            self.check_local_is_initialized(src, ident.initialized);
             self.push_result_of(first_temporary, |dst| op::Typeof { dst, src });
             return;
         }
@@ -2022,7 +2026,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -2153,7 +2157,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -2168,7 +2172,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -2565,6 +2569,7 @@ impl Generator<'_> {
                     arith_feedback: u16::try_from(arith_feedback_before).unwrap_or(u16::MAX),
                     lhs,
                     rhs,
+                    source_offset: self.current_source_offset,
                 },
             });
         }
@@ -2721,7 +2726,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -2915,7 +2920,7 @@ impl Generator<'_> {
                 cache: u32::MAX,
                 is_global: false,
                 is_const,
-                is_var: false,
+                known_initialized: ident.initialized,
                 initializes: false,
             });
             return;
@@ -2956,7 +2961,7 @@ impl Generator<'_> {
             cache,
             is_global: ident.is_global,
             is_const,
-            is_var: ident.is_known_initialized(),
+            known_initialized: ident.is_known_initialized(),
             initializes: false,
         });
     }
@@ -2977,9 +2982,9 @@ impl Generator<'_> {
     }
 
     /// Stores `value` to `target`.
-    pub(super) fn store_to_target(&mut self, target: Val, value: Operand, initializes: bool) {
+    pub(super) fn store_to_target(&mut self, target: Val, value: Operand) {
         match target.kind {
-            ValKind::LocalTarget => self.store_to_local(target.a, value, target.is_const && !initializes),
+            ValKind::LocalTarget => self.store_to_local(target.a, value, target.is_const),
             ValKind::NameTarget => {
                 let identifier = self.intern_identifier(Name(target.name));
                 if target.a != Operand::invalid() {
@@ -2999,10 +3004,10 @@ impl Generator<'_> {
                         src: value,
                         cache,
                     });
-                } else if initializes {
+                } else if target.initializes {
                     emit_initialize_lexical_binding(self, identifier, value);
                 } else {
-                    emit_set_lexical_binding(self, identifier, value);
+                    emit_set_lexical_binding(self, identifier, value, target.known_initialized);
                 }
             }
             ValKind::MemberTarget => {
@@ -3042,6 +3047,10 @@ impl Generator<'_> {
                 unreachable!("this is no target")
             }
         }
+        if target.initializes {
+            debug_assert!(matches!(target.kind, ValKind::LocalTarget | ValKind::NameTarget));
+            self.context.scope.mark_initialized(Name(target.name));
+        }
     }
 
     #[inline(always)]
@@ -3056,18 +3065,15 @@ impl Generator<'_> {
 
     pub(super) fn check_target_is_initialized(&mut self, target: Val) {
         if target.kind == ValKind::LocalTarget {
-            self.check_local_is_initialized(target.a);
+            self.check_local_is_initialized(target.a, target.known_initialized);
         }
     }
 
     /// A binding that a declaration declared gets `value`, in a way that depends on the `kind` of declaration.
     pub(super) fn store_declared(&mut self, ident: Identifier, value: Operand, kind: DeclarationKind) {
-        self.target_of_declaration(ident);
+        self.target_of_declaration(ident, kind);
         let target = self.pop_value();
-        self.store_to_target(target, value, kind != DeclarationKind::Var);
-        if ident.local_type == Some(LocalType::Variable) {
-            self.mark_local_initialized(ident.local_index);
-        }
+        self.store_to_target(target, value);
     }
 
     /// `target = value`, for the two on top of the stack.
@@ -3075,7 +3081,7 @@ impl Generator<'_> {
         let (value, _) = self.pop_operand();
         let target = self.pop_value();
         self.check_target_is_initialized(target);
-        self.store_to_target(target, value, false);
+        self.store_to_target(target, value);
         let result = if target.kind == ValKind::LocalTarget && !target.is_const {
             target.a
         } else {
@@ -3096,7 +3102,7 @@ impl Generator<'_> {
         let first_temporary = self.next_temporary();
         match target.kind {
             ValKind::LocalTarget => {
-                self.check_local_is_initialized(target.a);
+                self.check_local_is_initialized(target.a, target.known_initialized);
                 // NB: Whatever the right side does to the local, the old value is what counts.
                 self.push_value(target.a, first_temporary);
             }
@@ -3118,7 +3124,15 @@ impl Generator<'_> {
                         identifier,
                     });
                 } else {
-                    emit_get_binding(generator, dst, identifier, target.is_var);
+                    emit_get_binding(generator, dst, identifier, target.known_initialized);
+                    // A successful read proves the binding is initialized for the following write.
+                    let target = generator
+                        .context
+                        .stream
+                        .values
+                        .last_mut()
+                        .expect("a target was evaluated");
+                    target.known_initialized = true;
                 }
             }),
             ValKind::MemberTarget => self.push_result(first_temporary, |generator, dst| {
@@ -3202,7 +3216,7 @@ impl Generator<'_> {
         let (value, _) = self.pop_operand();
         self.move_value_to(dst, value);
         let target = self.pop_value();
-        self.store_to_target(target, dst, false);
+        self.store_to_target(target, dst);
         self.bind_label(end_label);
         self.release_temporaries_from(dst.index() + 1);
         self.push_value(dst, target.first_temporary);
@@ -3223,7 +3237,7 @@ impl Generator<'_> {
         emit_binary_op(self, operator, dst, lhs, rhs);
         let target = self.pop_value();
         if target.kind != ValKind::LocalTarget || target.is_const {
-            self.store_to_target(target, dst, false);
+            self.store_to_target(target, dst);
         }
         if dst.is_register() {
             self.release_temporaries_from(dst.index() + 1);
@@ -3271,7 +3285,7 @@ impl Generator<'_> {
             self.put_postfix_update(operator, dst, value);
             dst
         };
-        self.store_to_target(target, value, false);
+        self.store_to_target(target, value);
         self.release_temporaries_from(result.index() + 1);
         self.push_value(result, target.first_temporary);
     }
@@ -3570,7 +3584,6 @@ impl Generator<'_> {
 
     pub(super) fn declare(
         &mut self,
-        target_ident: Identifier,
         has_initializer: bool,
         kind: DeclarationKind,
         resource: Option<DisposableResourceKind>,
@@ -3581,14 +3594,11 @@ impl Generator<'_> {
                 self.add_disposable_resource(value, hint);
             }
             let target = self.pop_value();
-            self.store_to_target(target, value, kind != DeclarationKind::Var);
+            self.store_to_target(target, value);
         } else if kind != DeclarationKind::Var {
             let target = self.pop_value();
             let undefined = self.context.constants.add_undefined();
-            self.store_to_target(target, undefined, true);
-        }
-        if target_ident.local_type == Some(LocalType::Variable) {
-            self.mark_local_initialized(target_ident.local_index);
+            self.store_to_target(target, undefined);
         }
         self.end_of_statement();
     }
@@ -3794,38 +3804,23 @@ impl Generator<'_> {
         values.len() >= 2 && values[values.len() - 2].kind == ValKind::InvalidTarget
     }
 
-    /// The target of a declaration, which nothing can get in the way of.
-    pub(super) fn target_of_declaration(&mut self, ident: Identifier) {
-        // NB: The object of a `with` can have a property of the name of a `var`, which is what gets written then.
-        if self.context.scope.is_in_with() && ident.declaration_kind == Some(DeclarationKind::Var) {
-            self.target_of_identifier(
-                Identifier {
-                    is_global: false,
-                    ..ident
-                },
-                TargetBinding::Declared,
-            );
-            return;
-        }
-        // NB: What a `var` of a program is, is as open as for any other reference.
-        if self.context.scope.is_program() && ident.declaration_kind == Some(DeclarationKind::Var) && !ident.is_local()
+    pub(super) fn target_of_declaration(&mut self, ident: Identifier, kind: DeclarationKind) {
+        // NB: The initializer of such a `var` can change what its name means, so this resolves it first.
+        if kind == DeclarationKind::Var
+            && !ident.is_local()
+            && (self.context.scope.is_in_with() || self.context.scope.is_program())
         {
             self.target_of_identifier(ident, TargetBinding::Declared);
             return;
         }
         let first_temporary = self.next_temporary();
-        let kind = if ident.is_local() {
-            ValKind::LocalTarget
+        let (target_kind, local) = if ident.is_local() {
+            (ValKind::LocalTarget, self.local_operand(&ident))
         } else {
-            ValKind::NameTarget
-        };
-        let local = if ident.is_local() {
-            self.local_operand(&ident)
-        } else {
-            Operand::invalid()
+            (ValKind::NameTarget, Operand::invalid())
         };
         self.context.stream.values.push(Val {
-            kind,
+            kind: target_kind,
             first_temporary,
             a: local,
             b: Operand::invalid(),
@@ -3833,8 +3828,8 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: ident.is_global,
             is_const: false,
-            is_var: false,
-            initializes: true,
+            known_initialized: ident.is_known_initialized(),
+            initializes: kind != DeclarationKind::Var,
         });
     }
 

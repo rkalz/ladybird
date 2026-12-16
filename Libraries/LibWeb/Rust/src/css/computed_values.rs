@@ -3553,6 +3553,11 @@ impl LonghandPlace {
         handle: 0,
     };
 
+    /// The sentinels for the inherited bits and for logical aliases are both outside the groups.
+    fn is_in_group(self) -> bool {
+        usize::from(self.group) < group_index::COUNT
+    }
+
     /// Whether a build reading `reads` reads the value at this place, a place of a group.
     #[inline]
     fn is_read_by(self, reads: &GroupReads) -> bool {
@@ -4220,7 +4225,7 @@ impl GroupValueLayout {
     /// Whether `longhand` holds a value of its own, which a logical alias mapping to a physical
     /// longhand in every flow does not.
     pub(crate) fn holds_value(&self, longhand: LonghandID) -> bool {
-        self.places[longhand.index()] != LonghandPlace::NONE
+        self.places[longhand.index()].group != LonghandPlace::NONE.group
     }
 
     /// A logical alias that holds no value of its own reads the physical longhand it maps to
@@ -4258,12 +4263,7 @@ impl GroupValueLayout {
 
     /// Whether a build reading `reads` reads the value at `place`.
     pub(crate) fn reads(reads: &GroupReads, place: LonghandPlace) -> bool {
-        place != LonghandPlace::NONE
-            && place.bit_field().is_none()
-            && match place.handle_offset() {
-                Some(_) => reads[place.group()] & READS_PAYLOAD_HANDLES != 0,
-                None => reads[place.group()] & (1 << place.index) != 0,
-            }
+        place.is_in_group() && place.is_read_by(reads)
     }
 
     /// The places of the payload handles holding values of `group`.
@@ -4338,9 +4338,9 @@ fn read_in_place_bits_of(groups: u32) -> u16 {
 /// its group, or one beyond the groups for the longhands no group holds.
 fn read_in_place_bit(property: u16) -> u16 {
     let place = GROUP_VALUE_LAYOUT.place_of(property);
-    read_in_place_bits_of(match place == LonghandPlace::NONE || place.bit_field().is_some() {
-        true => 1 << group_index::COUNT,
-        false => 1 << place.group(),
+    read_in_place_bits_of(match place.is_in_group() {
+        true => 1 << place.group(),
+        false => 1 << group_index::COUNT,
     })
 }
 
@@ -4427,10 +4427,13 @@ impl GroupValueFacts {
         reads: &'a GroupReads,
         read_groups: u32,
     ) -> impl Iterator<Item = (u16, &'a RetainedStyleValueData)> + 'a {
-        self.inheritance_dependent_values
+        let values = if self.read_in_place_bits & read_in_place_bits_of(read_groups) != 0 {
+            self.inheritance_dependent_values.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        };
+        values
             .iter()
-            .filter(move |_| self.read_in_place_bits & read_in_place_bits_of(read_groups) != 0)
-            .flat_map(|values| values.iter())
             .filter(move |held| {
                 held.read_by_groups && GroupValueLayout::reads(reads, GROUP_VALUE_LAYOUT.place_of(held.property))
             })
@@ -4700,8 +4703,8 @@ pub(crate) struct GroupValues<'a> {
     /// The values written over those of `seeds`, in place order, each differing from the value it
     /// is written over.
     writes: smallvec::SmallVec<[ValueWrite; WRITES_INLINE]>,
-    /// The groups `writes` writes into, one bit per group.
-    written_groups: u32,
+    /// Where each group's writes lie in `writes`, empty for a group the seed holds as it is.
+    write_ranges: [std::ops::Range<u16>; group_index::COUNT],
     /// The values of the longhands held as bits.
     bits: StyleBits,
     facts: GroupValueFacts,
@@ -4724,17 +4727,17 @@ impl GroupValues<'_> {
     /// is, which taking the values into it leaves.
     #[inline]
     pub(crate) fn hold_the_seed(&self, group: usize, payload: *const c_void) -> bool {
-        self.written_groups & (1 << group) == 0 && self.seeds.pointers[group] == payload
+        self.write_ranges[group].is_empty() && self.seeds.pointers[group] == payload
     }
 
     /// The writes into `group`, in place order.
     fn writes_of(&self, group: usize) -> &[ValueWrite] {
-        if self.written_groups & (1 << group) == 0 {
+        let range = &self.write_ranges[group];
+        // Most groups keep all their seed values. Leave the SmallVec alone for those.
+        if range.is_empty() {
             return &[];
         }
-        let start = self.writes.partition_point(|write| write.place.group() < group);
-        let end = self.writes.partition_point(|write| write.place.group() <= group);
-        &self.writes[start..end]
+        &self.writes[usize::from(range.start)..usize::from(range.end)]
     }
 
     /// Reuse the initial SVG paint and baseline fields when the only changes are geometry
@@ -4786,7 +4789,7 @@ impl GroupValues<'_> {
         };
         same_recorded
             && INHERITED_SET_GROUPS.iter().all(|&group| {
-                self.written_groups & (1 << group) == 0 && self.seeds.pointers[group] == seed.group(group).as_ptr()
+                self.write_ranges[group].is_empty() && self.seeds.pointers[group] == seed.group(group).as_ptr()
             })
     }
 
@@ -4814,7 +4817,7 @@ impl GroupValues<'_> {
         let group = GROUP_VALUE_LAYOUT
             .place_of(crate::css::property_metadata::property_id::COLOR)
             .group();
-        self.written_groups & (1 << group) == 0
+        self.write_ranges[group].is_empty()
             && self.seeds.pointers[group] == parent.group(group).as_ptr()
             && self.facts.effective_color_scheme == parent.facts.effective_color_scheme
     }
@@ -4826,9 +4829,7 @@ impl GroupValues<'_> {
         if let Some(field) = place.bit_field() {
             return self.bits.value(field);
         }
-        if self.written_groups & (1 << place.group()) != 0
-            && let Some(write) = self.writes.iter().find(|write| write.place == place)
-        {
+        if let Some(write) = self.writes_of(place.group()).iter().find(|write| write.place == place) {
             return &write.value;
         }
         self.seeds.value(place)
@@ -4931,11 +4932,12 @@ impl GroupValues<'_> {
     /// # Safety
     /// `groups` must hold one live payload of each group, each with a reference the caller holds.
     pub(crate) unsafe fn put_into(&self, groups: &mut [*const c_void; group_index::COUNT], holding: u32) {
-        for (group, payload) in groups.iter_mut().enumerate() {
-            let seed = self.seeds.pointers[group];
-            if holding & (1 << group) != 0 || (*payload == seed && self.written_groups & (1 << group) == 0) {
+        for group in groups_in(!holding & ((1 << group_index::COUNT) - 1)) {
+            let payload = &mut groups[group];
+            if self.hold_the_seed(group, *payload) {
                 continue;
             }
+            let seed = self.seeds.pointers[group];
             let writes = self.writes_of(group);
             // SAFETY: The caller passes live payloads, and the seeds are live while these are.
             *payload = unsafe {
@@ -5027,19 +5029,18 @@ pub(crate) struct GroupValuesWriter<'a> {
     /// The values written over the seeded ones, one per longhand whose value differs from the
     /// seeded one where it was written.
     writes: smallvec::SmallVec<[ValueWrite; WRITES_INLINE]>,
-    /// The groups `writes` writes into, one bit per group.
-    written_groups: u32,
     /// The longhands `writes` writes, one bit per longhand.
     written_longhands: [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT],
     /// The values of the longhands held as bits, as written so far. The zoom beside them is
     /// `effective_zoom`'s.
     bits: StyleBits,
     /// The recorded specified values of the longhands whose computed values depend on what the
-    /// element inherits, as the initial style records them.
-    seeded_inheritance_dependent_values: Option<std::sync::Arc<[InheritanceDependentValue]>>,
-    /// The recorded specified values of the longhands whose computed values depend on what the
-    /// element inherits, once the computation records others than the seeded ones.
-    inheritance_dependent_values: Option<Vec<(u16, RetainedStyleValueData)>>,
+    /// element inherits. Borrow the initial style's until a record changes. Only the finished
+    /// values have `read_by_groups` set for this element.
+    inheritance_dependent_values: std::borrow::Cow<'a, [InheritanceDependentValue]>,
+    /// A bit for each recorded property modulo 64. Other properties can share its bit, so a clear
+    /// bit rules out a record and removing a record leaves its bit set.
+    recorded_property_bits: u64,
     uncoordinated_background_values: Option<std::sync::Arc<Vec<(u16, RetainedStyleValueData)>>>,
     effective_zoom: f32,
     display_before_box_type_transformation: u32,
@@ -5080,7 +5081,7 @@ impl<'a> GroupValuesWriter<'a> {
         dependency_flags: u8,
     ) -> Self {
         let mut writer = Self::seeded(parent, initial, flags, dependency_flags);
-        writer.inherit(initial, inherited_overrides);
+        writer.inherit(inherited_overrides);
         writer
     }
 
@@ -5105,15 +5106,21 @@ impl<'a> GroupValuesWriter<'a> {
         Self {
             seeded,
             writes: smallvec::SmallVec::new(),
-            written_groups: 0,
             written_longhands: [0; crate::css::property_metadata::LONGHAND_WORD_COUNT],
             // NB: A child inherits its parent's inherited bits, and starts from the initial reset ones.
             bits: StyleBits {
                 inherited: parent.style_bits().inherited,
                 reset: initial.style_bits().reset,
             },
-            seeded_inheritance_dependent_values: initial.facts.inheritance_dependent_values.clone(),
-            inheritance_dependent_values: None,
+            // `inherit` narrows this as it visits the initial records.
+            recorded_property_bits: u64::MAX,
+            inheritance_dependent_values: std::borrow::Cow::Borrowed(
+                initial
+                    .facts
+                    .inheritance_dependent_values
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
             uncoordinated_background_values: initial.facts.uncoordinated_background_values.clone(),
             effective_zoom: parent.facts.effective_zoom,
             display_before_box_type_transformation: initial.facts.display_before_box_type_transformation,
@@ -5125,12 +5132,8 @@ impl<'a> GroupValuesWriter<'a> {
     }
 
     /// Writes what the parent hands down over the seeded values, with the recorded specified values
-    /// of `initial` as a child holds them.
-    pub(crate) fn inherit(
-        &mut self,
-        initial: GroupSeed<'_>,
-        inherited_overrides: impl Iterator<Item = (u16, RetainedStyleValueData)>,
-    ) {
+    /// of the initial style as a child holds them.
+    pub(crate) fn inherit(&mut self, inherited_overrides: impl Iterator<Item = (u16, RetainedStyleValueData)>) {
         use crate::css::property_metadata::property_is_inherited;
         // NB: What the parent hands down is not the child's computation, so it is not evaluated.
         for (property, value) in inherited_overrides {
@@ -5141,12 +5144,12 @@ impl<'a> GroupValuesWriter<'a> {
         }
         // NB: An initial recorded value is that of the initial value. A longhand that inherits another one holds none,
         //     or a group build would read the initial `currentcolor` in place of what the parent hands down.
-        for held in initial
-            .facts
-            .inheritance_dependent_values
-            .as_deref()
-            .unwrap_or_default()
-        {
+        let std::borrow::Cow::Borrowed(initial) = self.inheritance_dependent_values else {
+            unreachable!("inheritance precedes writing the element's own declarations");
+        };
+        self.recorded_property_bits = 0;
+        for held in initial {
+            self.recorded_property_bits |= Self::recorded_property_bit(held.property);
             if property_is_inherited(held.property)
                 && crate::css::style_value::retained_value_depends_on_current_color(&held.value)
                 && *self.value(held.property) != held.value
@@ -5156,14 +5159,12 @@ impl<'a> GroupValuesWriter<'a> {
         }
     }
 
-    fn was_written(&self, property: u16) -> bool {
-        self.flags.is_evaluated(property)
+    fn recorded_property_bit(property: u16) -> u64 {
+        1 << (property % 64)
     }
 
-    /// The recorded specified values the initial style holds of the longhands whose computed
-    /// values depend on what the element inherits.
-    fn seeded_inheritance_dependent_values(&self) -> &[InheritanceDependentValue] {
-        self.seeded_inheritance_dependent_values.as_deref().unwrap_or_default()
+    fn was_written(&self, property: u16) -> bool {
+        self.flags.is_evaluated(property)
     }
 
     /// The write of `property`, whose place is `place`, if there is one.
@@ -5213,23 +5214,15 @@ impl<'a> GroupValuesWriter<'a> {
     /// The value a group build reads for `property`: its recorded currentcolor-dependent specified
     /// value where the computation did not evaluate it, else its computed value.
     pub(crate) fn effective_value(&self, property: u16) -> &RetainedStyleValueData {
-        if !self.was_written(property) {
-            let recorded = match &self.inheritance_dependent_values {
-                Some(values) => values
-                    .iter()
-                    .find(|(held, _)| *held == property)
-                    .map(|(_, value)| value),
-                None => self
-                    .seeded_inheritance_dependent_values()
-                    .iter()
-                    .find(|held| held.property == property)
-                    .map(|held| &held.value),
-            };
-            if let Some(recorded) = recorded
-                && crate::css::style_value::retained_value_depends_on_current_color(recorded)
-            {
-                return recorded;
-            }
+        if self.recorded_property_bits & Self::recorded_property_bit(property) != 0
+            && !self.was_written(property)
+            && let Some(recorded) = self
+                .inheritance_dependent_values
+                .iter()
+                .find(|held| held.property == property)
+            && crate::css::style_value::retained_value_depends_on_current_color(&recorded.value)
+        {
+            return &recorded.value;
         }
         self.value(property)
     }
@@ -5283,7 +5276,6 @@ impl<'a> GroupValuesWriter<'a> {
             return;
         }
         self.written_longhands[word] |= bit;
-        self.written_groups |= 1 << place.group();
         self.writes.push(ValueWrite {
             place,
             value: value.into_owned(),
@@ -5311,31 +5303,33 @@ impl<'a> GroupValuesWriter<'a> {
     /// Records `value` as the specified value of `property` where its computed value depends on
     /// what the element inherits, or that it does not depend on it for none.
     pub(crate) fn set_inheritance_dependent_value(&mut self, property: u16, value: Option<RetainedStyleValueData>) {
-        if self.inheritance_dependent_values.is_none() {
-            let seeded = self.seeded_inheritance_dependent_values();
-            match (seeded.iter().find(|held| held.property == property), &value) {
-                (None, None) => return,
-                (Some(held), Some(value)) if held.value.pointer() == value.pointer() => return,
-                _ => {}
+        let bit = Self::recorded_property_bit(property);
+        let existing = if self.recorded_property_bits & bit == 0 {
+            if value.is_none() {
+                return;
             }
-            self.inheritance_dependent_values =
-                Some(seeded.iter().map(|held| (held.property, held.value.clone())).collect());
-        }
-        let values = self
-            .inheritance_dependent_values
-            .as_mut()
-            .expect("the seeded values were just copied");
-        let existing = values.iter().position(|(held, _)| *held == property);
+            self.recorded_property_bits |= bit;
+            None
+        } else {
+            self.inheritance_dependent_values
+                .iter()
+                .position(|held| held.property == property)
+        };
+        let values = &mut self.inheritance_dependent_values;
         match (existing, value) {
             (Some(index), Some(value)) => {
-                if values[index].1.pointer() != value.pointer() {
-                    values[index].1 = value;
+                if values[index].value.pointer() != value.pointer() {
+                    values.to_mut()[index].value = value;
                 }
             }
             (Some(index), None) => {
-                values.swap_remove(index);
+                values.to_mut().swap_remove(index);
             }
-            (None, Some(value)) => values.push((property, value)),
+            (None, Some(value)) => values.to_mut().push(InheritanceDependentValue {
+                property,
+                value,
+                read_by_groups: false,
+            }),
             (None, None) => {}
         }
     }
@@ -5350,23 +5344,16 @@ impl<'a> GroupValuesWriter<'a> {
         let read_by_groups = |property: u16, value: &RetainedStyleValueData| {
             !self.was_written(property) && crate::css::style_value::retained_value_depends_on_current_color(value)
         };
-        let seeded = self.seeded_inheritance_dependent_values();
-        let edited = self.inheritance_dependent_values.as_deref();
-        let length = edited.map_or(seeded.len(), <[_]>::len);
-        if length == 0 {
+        let values = self.inheritance_dependent_values.as_ref();
+        if values.is_empty() {
             return None;
         }
-        let entry = |index: usize| match edited {
-            Some(values) => (values[index].0, &values[index].1),
-            None => (seeded[index].property, &seeded[index].value),
-        };
         let same = |held: &[InheritanceDependentValue]| {
-            held.len() == length
-                && held.iter().enumerate().all(|(index, held)| {
-                    let (property, value) = entry(index);
-                    held.property == property
-                        && held.value.pointer() == value.pointer()
-                        && held.read_by_groups == read_by_groups(property, value)
+            held.len() == values.len()
+                && held.iter().zip(values).all(|(held, entry)| {
+                    held.property == entry.property
+                        && held.value.pointer() == entry.value.pointer()
+                        && held.read_by_groups == read_by_groups(entry.property, &entry.value)
                 })
         };
         if let Some(shared) = seeds
@@ -5377,14 +5364,12 @@ impl<'a> GroupValuesWriter<'a> {
             return Some(shared.clone());
         }
         Some(
-            (0..length)
-                .map(|index| {
-                    let (property, value) = entry(index);
-                    InheritanceDependentValue {
-                        property,
-                        value: value.clone(),
-                        read_by_groups: read_by_groups(property, value),
-                    }
+            values
+                .iter()
+                .map(|entry| InheritanceDependentValue {
+                    property: entry.property,
+                    value: entry.value.clone(),
+                    read_by_groups: read_by_groups(entry.property, &entry.value),
                 })
                 .collect(),
         )
@@ -5513,50 +5498,54 @@ impl<'a> GroupValuesWriter<'a> {
         self.writes
             .retain(|write| seeded.value(write.place).pointer() != write.value.pointer());
         self.writes.sort_unstable_by_key(|write| write.place.order());
-        let written_groups = self
-            .writes
-            .iter()
-            .fold(0_u32, |groups, write| groups | (1 << write.place.group()));
         // The first of `seeds` holding the very values the element's group does holds them for it.
-        let mut remaining = written_groups;
+        let mut write_ranges = [const { 0..0 }; group_index::COUNT];
+        let mut kept = 0_u16;
         let mut shared_groups = 0_u32;
-        while remaining != 0 {
-            let group = remaining.trailing_zeros() as usize;
-            remaining &= remaining - 1;
-            let start = self.writes.partition_point(|write| write.place.group() < group);
-            let end = self.writes.partition_point(|write| write.place.group() <= group);
-            let group_writes = &self.writes[start..end];
+        for group_writes in self.writes.chunk_by(|a, b| a.place.group() == b.place.group()) {
+            let group = group_writes[0].place.group();
             // NB: A write to a payload handle leaves the element's group its own.
-            if group_writes.iter().any(|write| write.place.handle_offset().is_some()) {
-                continue;
+            if !group_writes.iter().any(|write| write.place.handle_offset().is_some()) {
+                let shared = seeds.iter().find(|seed| {
+                    let seed_group = seed.group(group);
+                    // We already dropped the writes that left the seed's values in place.
+                    if seed_group.as_ptr() == self.seeded.pointers[group] {
+                        return false;
+                    }
+                    group_writes
+                        .iter()
+                        .all(|write| value_at(seed_group, write.place).pointer() == write.value.pointer())
+                        && written_values(self.seeded.values(group), group_writes)
+                            .zip(seed_group.group_values())
+                            .all(|(value, held)| value.pointer() == held.pointer())
+                        && GroupValueLayout::handles_of(group).all(|(_, place)| {
+                            value_at(seed_group, place).pointer() == self.seeded.value(place).pointer()
+                        })
+                });
+                if let Some(seed) = shared {
+                    self.seeded.replace(group, seed.group(group));
+                    shared_groups |= 1 << group;
+                    continue;
+                }
             }
-            let shared = seeds.iter().find(|seed| {
-                let seed_group = seed.group(group);
-                group_writes
-                    .iter()
-                    .all(|write| value_at(seed_group, write.place).pointer() == write.value.pointer())
-                    && written_values(self.seeded.values(group), group_writes)
-                        .zip(seed_group.group_values())
-                        .all(|(value, held)| value.pointer() == held.pointer())
-                    && GroupValueLayout::handles_of(group)
-                        .all(|(_, place)| value_at(seed_group, place).pointer() == self.seeded.value(place).pointer())
-            });
-            if let Some(seed) = shared {
-                self.seeded.replace(group, seed.group(group));
-                shared_groups |= 1 << group;
-            }
+            // Remember the ranges after removing the shared groups. A longhand has at most one write.
+            const { assert!(LONGHAND_COUNT <= u16::MAX as usize) };
+            let end = kept + group_writes.len() as u16;
+            write_ranges[group] = kept..end;
+            kept = end;
         }
         if shared_groups != 0 {
             self.writes
                 .retain(|write| shared_groups & (1 << write.place.group()) == 0);
         }
+        debug_assert_eq!(usize::from(kept), self.writes.len());
         let native_appearance_disabled =
             self.dependency_flags & crate::css::computed_longhand_table::NATIVE_APPEARANCE_DISABLED != 0;
         (
             GroupValues {
                 seeds: self.seeded,
                 writes: self.writes,
-                written_groups: written_groups & !shared_groups,
+                write_ranges,
                 bits: self.bits,
                 facts: GroupValueFacts {
                     inheritance_dependent_values,
@@ -7372,6 +7361,81 @@ mod tests {
             layout.place(LonghandID::new(property_id::ZOOM)).group(),
             group_index::BOX
         );
+    }
+
+    #[test]
+    fn changing_a_record_preserves_other_records_with_the_same_bit_and_the_initial_style() {
+        use crate::css::computed_longhand_table::LonghandTableFlags;
+        use crate::css::property_metadata::property_id;
+
+        let color = property_id::BORDER_TOP_COLOR;
+        let other = color + 64;
+        let current_color = RetainedStyleValueData::from_owned(StyleValueData::Keyword {
+            keyword: crate::css::css_enums::keyword::CURRENTCOLOR,
+        });
+        let number = RetainedStyleValueData::from_owned(StyleValueData::Number { value: 1.0 });
+        let defaults = DefaultGroups::default();
+        let initial = with_default_seed(&defaults, |seed| {
+            let mut writer =
+                GroupValuesWriter::seeded_for_child(seed, seed, std::iter::empty(), LonghandTableFlags::empty(), 0);
+            writer.set_inheritance_dependent_value(color, Some(current_color.clone()));
+            writer.finish(&[]).0.into_facts()
+        });
+        let seed = GroupSeed::new(defaults.groups(), &initial);
+        let mut writer =
+            GroupValuesWriter::seeded_for_child(seed, seed, std::iter::empty(), LonghandTableFlags::empty(), 0);
+        writer.set_inheritance_dependent_value(other, None);
+        assert_eq!(writer.effective_value(color).pointer(), current_color.pointer());
+        writer.set_inheritance_dependent_value(other, Some(number.clone()));
+        writer.set_inheritance_dependent_value(color, None);
+        writer.set_inheritance_dependent_value(color, Some(current_color.clone()));
+        writer.set_inheritance_dependent_value(other, None);
+        assert_eq!(writer.effective_value(color).pointer(), current_color.pointer());
+
+        // Evaluating the longhand changes which value a group reads without changing the record.
+        writer.set(color, number.clone());
+        assert_eq!(writer.effective_value(color).pointer(), number.pointer());
+        let (values, ..) = writer.finish(&[seed]);
+        assert!(values.facts().value_read_in_place(color).is_none());
+        assert_eq!(values.facts().inheritance_dependent_values().count(), 1);
+        assert_eq!(
+            initial.value_read_in_place(color).unwrap().pointer(),
+            current_color.pointer()
+        );
+    }
+
+    #[test]
+    fn each_group_reads_just_its_own_writes_after_sorting() {
+        use crate::css::computed_longhand_table::LonghandTableFlags;
+        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+
+        let defaults = DefaultGroups::default();
+        with_default_seed(&defaults, |seed| {
+            let mut writer =
+                GroupValuesWriter::seeded_for_child(seed, seed, std::iter::empty(), LonghandTableFlags::empty(), 0);
+            let mut written = Vec::new();
+            for property in (FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID).rev() {
+                let place = GROUP_VALUE_LAYOUT.place_of(property);
+                if place == LonghandPlace::NONE || place.bit_field().is_some() {
+                    continue;
+                }
+                let value = RetainedStyleValueData::from_owned(StyleValueData::Number {
+                    value: f64::from(property),
+                });
+                written.push((property, value.pointer()));
+                writer.set(property, value);
+            }
+            let (values, ..) = writer.finish(&[]);
+            assert_eq!(values.writes.len(), written.len());
+            for group in 0..group_index::COUNT {
+                let writes = values.writes_of(group);
+                assert!(writes.iter().all(|write| write.place.group() == group));
+                assert!(writes.is_sorted_by_key(|write| write.place.order()));
+            }
+            for (property, pointer) in written {
+                assert_eq!(values.value(property).pointer(), pointer);
+            }
+        });
     }
 
     #[test]

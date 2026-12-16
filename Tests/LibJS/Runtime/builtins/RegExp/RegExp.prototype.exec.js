@@ -507,3 +507,87 @@ test("a greedy quantifier counts astral characters once in Unicode mode", () => 
     expect(match.index).toBe(3);
     expect(match[0]).toBe("😃😃😃");
 });
+
+test("Unicode properties in character classes ignore case", () => {
+    const kelvinSign = "\u212A";
+    const longS = "\u017F";
+    const text = `aB1 -é${kelvinSign}${longS}’б✨`;
+
+    expect(text.match(/[\p{L}\p{N}]/giu).join("")).toBe(`aB1é${kelvinSign}${longS}б`);
+    expect(text.match(/[^\p{L}\p{N}]/giu).join("")).toBe(" -’✨");
+    expect(text.match(/[^\p{L}\p{N}]+/giu)).toEqual([" -", "’", "✨"]);
+    expect(text.match(/[^\p{L}\p{N}]/giv).join("")).toBe(" -’✨");
+
+    expect("kKsSaA1".match(/[\p{Lu}1]/giu).join("")).toBe("kKsSaA1");
+    expect("kKsSaA1".match(/[^\p{Lu}1]/giu)).toBeNull();
+    expect("kKsSaA1".match(/[\p{Lu}1]/gu).join("")).toBe("KSA1");
+    expect("kKsSaA1".match(/(?i:[^\p{ASCII}])/gu)).toBeNull();
+
+    // Only k and s are equal to a character outside of ASCII ignoring case.
+    expect("kKsSaA1".match(/[\P{ASCII}_]/giu).join("")).toBe("kKsS");
+    expect("kKsSaA1".match(/\P{ASCII}/giv)).toBeNull();
+});
+
+test("character classes match one character with escapes and astral characters", () => {
+    expect(/[^\p{L}\s]$/u.exec("a😃").index).toBe(1);
+    expect(/(?<=[^\p{L}\s])a/u.exec("ba 😃a").index).toBe(5);
+    expect(/[\s😃]/i.exec("😃")[0]).toBe("\ud83d");
+    expect(/[^\s😃]/i.exec("😃")).toBeNull();
+    expect(/^[\w\p{L}]+$/u.exec("a".repeat(100) + "-")).toBeNull();
+});
+
+test("alternations of many literals keep the order of the alternatives", () => {
+    const words = "cat|category|dog|doge|élan|kiwi|Kite|snake|2nd|-|a|ab";
+    for (const flags of ["", "u", "y"]) {
+        const exec = text => new RegExp(`(${words})(?![a-z])`, flags).exec(text);
+        expect(exec("category").slice()).toEqual(["category", "category"]);
+        expect(exec("doge!")[1]).toBe("doge");
+        expect(exec("élan")[1]).toBe("élan");
+        expect(exec("2nd")[1]).toBe("2nd");
+        expect(exec("-")[1]).toBe("-");
+        expect(exec("ab")[1]).toBe("ab");
+        expect(exec("CAT")).toBeNull();
+        expect(exec("zoo")).toBeNull();
+        expect(exec("")).toBeNull();
+    }
+    expect("a category, two dogs and a doge".match(new RegExp(`\\b(${words})\\b`, "g"))).toEqual([
+        "a",
+        "category",
+        "a",
+        "doge",
+    ]);
+});
+
+test("alternations of many literals ignore case", () => {
+    const words = "cat|category|dog|doge|élan|kiwi|Kite|snake|2nd|-|a|ab";
+    const kelvinSign = "\u212A";
+    const longS = "\u017F";
+
+    const unicode = new RegExp(`(^|[^\\p{L}])(${words})(?![\\p{L}])`, "iu");
+    expect(unicode.exec("the CATEGORY")[2]).toBe("CATEGORY");
+    expect(unicode.exec("the ÉLAN")[2]).toBe("ÉLAN");
+    expect(unicode.exec(`the ${kelvinSign}ITE`)[2]).toBe(`${kelvinSign}ITE`);
+    expect(unicode.exec(`the ${longS}nake`)[2]).toBe(`${longS}nake`);
+    expect(unicode.exec("kite").slice()).toEqual(["kite", "", "kite"]);
+    expect(unicode.exec("theKite")).toBeNull();
+
+    const legacy = new RegExp(`(?:${words})$`, "i");
+    expect(legacy.exec("KITE")[0]).toBe("KITE");
+    expect(legacy.exec(`${kelvinSign}ITE`)).toBeNull();
+
+    const lookbehind = new RegExp(`(?<=${words})!`, "i");
+    expect(lookbehind.exec("xx! DOGE!").index).toBe(8);
+
+    const ignoreCaseGroup = new RegExp(`(?i:${words}) (?:${words})`);
+    expect(ignoreCaseGroup.exec("DOG DOG dog").index).toBe(4);
+});
+
+test("matches start only where the pattern can start", () => {
+    expect(/(^|[^\p{L}])b/u.exec("ab b").index).toBe(2);
+    expect(/(^|[^\p{L}])b/u.exec("b").index).toBe(0);
+    expect("bab\nb".match(/(^|[,;])b/g)).toEqual(["b"]);
+    expect("bab\nb".match(/(^|[,;])b/gm)).toEqual(["b", "b"]);
+    expect(/(?:x*|y)$/.exec("abc").index).toBe(3);
+    expect(/(?:x?y|[0-9])$/i.exec("xy XY").index).toBe(3);
+    expect(/(?:[0-9]|😃)b/u.exec("a😃b").index).toBe(1);
+});

@@ -44,6 +44,8 @@ mod property_iterator;
 mod slow_paths;
 mod speculation;
 
+use environments::BindingRead;
+use environments::InitializationCheck;
 pub use handling::GenericInfo;
 pub use handling::Handling;
 pub use handling::handling;
@@ -1694,6 +1696,23 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     .build_suspend(Some(continuation_label), argument, SuspendKind::Await)
                     .map(Some);
             }
+            Instruction::GetInitializedBinding { dst, cache, .. } => {
+                return self.build_get_binding(dst, cache, BindingRead::Initialized).map(Some);
+            }
+            Instruction::GetImmutableBinding { dst, cache, .. } => {
+                return self.build_get_binding(dst, cache, BindingRead::Immutable).map(Some);
+            }
+            Instruction::InitializeLexicalBinding { src, cache }
+            | Instruction::SetInitializedBinding { src, cache } => {
+                return self
+                    .build_store_binding(FrameField::LexicalEnvironment, src, cache, InitializationCheck::Elided)
+                    .map(Some);
+            }
+            Instruction::SetVariableBinding { src, cache } => {
+                return self
+                    .build_store_binding(FrameField::VariableEnvironment, src, cache, InitializationCheck::Elided)
+                    .map(Some);
+            }
             Instruction::GetLexicalEnvironment { dst } => {
                 let address = self.frame_field(FrameField::LexicalEnvironment)?;
                 let environment = self.emit(Op::BoxCell, &[address], Some(Repr::Tagged));
@@ -1754,14 +1773,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
-            Instruction::CreateLexicalEnvironment {
-                dst,
-                parent,
-                capacity,
-                shape_cache,
-                is_catch_environment: false,
-            } => {
-                if !self.try_build_create_lexical_environment(dst, parent, capacity, shape_cache)? {
+            Instruction::CreateLexicalEnvironment { dst, parent, layout } => {
+                if !self.try_build_create_environment(dst, Some(parent), layout)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::CreateVariableEnvironment { dst, layout } => {
+                if !self.try_build_create_environment(dst, None, layout)? {
                     return Ok(None);
                 }
             }

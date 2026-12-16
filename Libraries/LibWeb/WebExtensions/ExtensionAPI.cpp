@@ -39,6 +39,8 @@ extern "C" {
 // Defined in Bindings/Rust/src/web_extensions/extension_api.rs.
 void web_extensions_call_handler(WebIDL::CallbackType&, FlatPtr kind, double id, FlatPtr text, FlatPtr json);
 void web_extensions_call_handler_with_bytes(WebIDL::CallbackType&, FlatPtr kind, double id, ReadonlyBytes bytes);
+// Defined in Bindings/Rust/src/web_extensions/user_scripts.rs.
+void web_extensions_call_handler_before_user_script(WebIDL::CallbackType&, GC::Cell& user_script_realm, FlatPtr metadata_json);
 }
 
 // What happens to the requests of a context that wait for their response as it is torn down.
@@ -98,6 +100,12 @@ public:
         static u64 s_next_request_id = 1;
         auto request_id = s_next_request_id++;
         m_pending_requests.set(request_id);
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/request
+        // NB: A request takes the activation of the input that led to it, as the Hub takes its own.
+        if (namespace_name == "permissions"sv && function_name == "request"sv && !m_content_script_extension_uuid.has_value()) {
+            if (auto window = m_document->window())
+                window->consume_user_activation();
+        }
         m_document->page().client().page_did_send_extension_api_request(m_document->id(), m_content_script_extension_uuid, request_id, move(namespace_name), move(function_name), move(arguments_json));
         return request_id;
     }
@@ -106,6 +114,9 @@ public:
     bool did_receive_response(u64 request_id) { return m_pending_requests.remove(request_id); }
 
     void did_receive_event(u64 token) { m_unanswered_events.set(token); }
+
+    bool take_user_script_api_script_turn() { return !exchange(m_ran_user_script_api_script, true); }
+    bool ran_user_script_api_script() const { return m_ran_user_script_api_script; }
 
     // NB: The page that the Hub generates from background.scripts runs them one after another, with tasks between
     //     them, where other browsers run them back to back, so what the Hub sends it meanwhile waits for them all.
@@ -216,6 +227,7 @@ private:
     u64 m_extension_load_serial { 0 };
     GC::Ptr<WebIDL::CallbackType> m_handler;
     bool m_is_torn_down { false };
+    bool m_ran_user_script_api_script { false };
     bool m_holds_deliveries { false };
     bool m_is_releasing { false };
     Vector<HeldDelivery> m_held_deliveries;
@@ -512,6 +524,17 @@ void hosted_extension_did_unload()
 {
     // NB: The origin does not matter, as no URL is readable.
     Fetch::Fetching::set_urls_readable_by_origin(URL::Origin::create_opaque(), nullptr);
+
+    // NB: Pages that outlive the extension lose its clipboard permissions, so that their calls fail as on other pages
+    //     rather than pass here for the Hub to drop.
+    if (auto& extension = hosted_extension(); extension.has_value())
+        extension->clipboard_access = {};
+    for (auto const& [document_id, document_contexts] : contexts()) {
+        for (auto const& context : document_contexts) {
+            if (context && !context->content_script_extension_uuid().has_value())
+                context->document().set_clipboard_access_granted_by_embedder({});
+        }
+    }
 }
 
 bool process_hosts_extension_pages()
@@ -615,6 +638,26 @@ void document_is_going_away(DOM::Document& document)
         if (context)
             context->tear_down(PendingRequests::Drop);
     }
+}
+
+bool take_user_script_api_script_turn(DOM::Document& document, String const& extension_uuid)
+{
+    auto context = find_context(document.id(), extension_uuid);
+    return context && context->take_user_script_api_script_turn();
+}
+
+bool user_script_api_script_ran(DOM::Document& document, String const& extension_uuid)
+{
+    auto context = find_context(document.id(), extension_uuid);
+    return context && context->ran_user_script_api_script();
+}
+
+void fire_before_user_script(DOM::Document& document, String const& extension_uuid, GC::Cell& user_script_realm, String const& metadata_json)
+{
+    auto context = find_context(document.id(), extension_uuid);
+    if (!context || !context->handler())
+        return;
+    web_extensions_call_handler_before_user_script(*context->handler(), user_script_realm, Utf16String::from_utf8(metadata_json).into_raw());
 }
 
 void deliver_response(HTML::CrossProcessId document_id, Optional<String> const& content_script_extension_uuid, u64 request_id, Optional<String> error, Optional<String> result_json)

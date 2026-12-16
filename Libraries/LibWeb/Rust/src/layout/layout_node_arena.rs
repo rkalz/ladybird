@@ -2130,9 +2130,7 @@ impl LayoutNodeArena {
 
     /// The facts of `id` that no publication carries, to write: writing them marks nothing for the paint side.
     pub(crate) fn unpublished_facts_mut(&mut self, id: NodeSlotId) -> super::node_data::UnpublishedNodeFactsMut<'_> {
-        self.data(id);
-        let index = id.slot_index() as usize;
-        self.chunks[index / SLOTS_PER_CHUNK].unpublished_facts_mut(index % SLOTS_PER_CHUNK)
+        self.write_shape(id).into_unpublished_facts()
     }
 
     pub(crate) fn set_node_generated_for(&mut self, id: NodeSlotId, generated_for: u8, generator: Option<StyleNodeID>) {
@@ -2759,13 +2757,11 @@ impl LayoutNodeArena {
         style_record: u64,
         payloads: Option<LayoutStyleRef>,
     ) -> bool {
-        self.write_shape(id).set_style(payloads);
+        self.write_shape(id).install_style_record(payloads);
         self.note_row_style(id);
         self.set_node_flag(id, NodeFlag::FollowsPrincipalStyle, false);
         self.invalidate_overflow_after_style_change(id);
         let previous = self.replace_style_record(id.slot_index() as usize, style_record);
-        self.shape_writes.note_style();
-        self.write_shape(id).mark();
         if std::mem::replace(
             &mut self.style_record_pins[id.slot_index() as usize],
             ArenaStylePin::None,
@@ -4537,6 +4533,9 @@ impl LayoutNodeArena {
         if fixed {
             flags |= NodeFlag::EstablishesFixedPositionContainingBlock as u32;
         }
+        if flags == previous_flags {
+            return;
+        }
         self.write_shape(node).set_flags(flags);
 
         let previous = previous_flags & establishment_flags;
@@ -4668,9 +4667,7 @@ impl LayoutNodeArena {
         if !self.data(slot).parent.get().is_invalid() || self.data(slot).kind.get() == NodeKind::Viewport {
             self.derive_containing_block_establishment_flags(slot);
         }
-        if had_preserve_3d_transform_style
-            || super::node_facts::has_flag(self.data(slot), NodeFlag::HasPreserve3dTransformStyle)
-        {
+        if had_preserve_3d_transform_style || has_preserve_3d_transform_style {
             self.derive_containing_block_establishment_flags_of_children(slot);
         }
         self.refresh_ancestor_facts_of_anonymous_children(slot);
@@ -4957,10 +4954,7 @@ impl LayoutNodeArena {
         ) != ArenaStylePin::None;
         assert!(derived.record != 0);
         let previous_style_record = self.replace_style_record(slot.slot_index() as usize, derived.record);
-        self.shape_writes.note_style();
-        let mut shape = self.write_shape(slot);
-        shape.set_style(Some(derived.payloads));
-        shape.mark();
+        self.write_shape(slot).install_style_record(Some(derived.payloads));
         self.note_row_style(slot);
         self.refresh_style_flags(slot);
         self.invalidate_overflow_after_style_change(slot);
@@ -5226,17 +5220,22 @@ impl LayoutNodeArena {
         {
             self.remove_layout_update_flag_node(id);
         }
+        // A shape writer would save the whole chunk for readers of a fork before
+        // noticing that the flag already has this value.
+        if updated == previous {
+            return;
+        }
         self.write_shape(id).set_flags(updated);
         // A box that becomes a flex or grid item can lay out to the fragment it committed before, but orders its
         // painting differently, so its committed geometry no longer lets its commit be skipped, nor that of the boxes
         // whose committed fragments hold it.
-        if matches!(flag, NodeFlag::IsFlexItem | NodeFlag::IsGridItem) && updated != previous {
+        if matches!(flag, NodeFlag::IsFlexItem | NodeFlag::IsGridItem) {
             self.paintable_rows.invalidate_committed_geometry(id.slot_index());
             self.invalidate_committed_geometry_of_ancestors(id);
         }
         // Retaining compositor-animated content decides whether a non-invertible transform
         // still records its stacking context.
-        if flag == NodeFlag::HasAnimatedOpacityOrTransform && updated != previous {
+        if flag == NodeFlag::HasAnimatedOpacityOrTransform {
             self.note_paint_change(id, RowPaintChange::ORDER);
         }
     }
@@ -5327,8 +5326,10 @@ impl LayoutNodeArena {
             // Scanning the document's dirty list per boundary would make cleanup quadratic.
             let mut cursor = Some(root);
             while let Some(node) = cursor {
-                let mut data = self.write_shape(node);
-                data.set_flags(data.flags.get() & !flags_to_clear);
+                let flags = self.data(node).flags.get();
+                if flags & flags_to_clear != 0 {
+                    self.write_shape(node).set_flags(flags & !flags_to_clear);
+                }
                 self.remove_layout_update_flag_node(node);
                 cursor = self.next_node_in_layout_subtree_in_pre_order(root, node);
             }
@@ -6459,15 +6460,16 @@ impl LayoutNodeArena {
         invalidation: AncestorInvalidation,
         intrinsic_sizes: AncestorIntrinsicSizes,
     ) {
-        let reset_intrinsic_sizes = intrinsic_sizes == AncestorIntrinsicSizes::Reset
-            && super::node_facts::kind_is_box(self.data(node).kind.get());
-        self.invalidate_one(node, invalidation, reset_intrinsic_sizes);
+        let data = self.data(node);
+        let reset_intrinsic_sizes =
+            intrinsic_sizes == AncestorIntrinsicSizes::Reset && super::node_facts::kind_is_box(data.kind.get());
         let ancestor_intrinsic_sizes =
-            if reset_intrinsic_sizes && self.box_contributes_to_no_ancestor_intrinsic_size(node) {
+            if reset_intrinsic_sizes && Self::box_contributes_to_no_ancestor_intrinsic_size(data) {
                 AncestorIntrinsicSizes::Kept
             } else {
                 intrinsic_sizes
             };
+        self.invalidate_one(node, invalidation, reset_intrinsic_sizes);
         self.invalidate_ancestors_for_change_below(node, invalidation, ancestor_intrinsic_sizes);
     }
 
@@ -6492,26 +6494,28 @@ impl LayoutNodeArena {
         invalidation: AncestorInvalidation,
         intrinsic_sizes: AncestorIntrinsicSizes,
     ) -> AncestorIntrinsicSizes {
-        let reset_intrinsic_sizes = intrinsic_sizes == AncestorIntrinsicSizes::Reset
-            && super::node_facts::kind_is_box(self.data(ancestor).kind.get());
+        let data = self.data(ancestor);
+        let reset_intrinsic_sizes =
+            intrinsic_sizes == AncestorIntrinsicSizes::Reset && super::node_facts::kind_is_box(data.kind.get());
+        let above = if reset_intrinsic_sizes && Self::content_does_not_size_box(data) {
+            AncestorIntrinsicSizes::Kept
+        } else {
+            intrinsic_sizes
+        };
         self.invalidate_one(ancestor, invalidation, reset_intrinsic_sizes);
-        if reset_intrinsic_sizes && self.content_does_not_size_box(ancestor) {
-            return AncestorIntrinsicSizes::Kept;
-        }
-        intrinsic_sizes
+        above
     }
 
     /// Whether a change inside the box leaves the intrinsic sizes of its ancestors as they are.
     /// SVG root elements have intrinsic sizes determined solely by their own attributes (width,
     /// height, viewBox), not by their children.
-    fn content_does_not_size_box(&self, node: NodeSlotId) -> bool {
-        self.data(node).kind.get() == NodeKind::SVGSVGBox || self.box_contributes_to_no_ancestor_intrinsic_size(node)
+    fn content_does_not_size_box(data: &NodeData) -> bool {
+        data.kind.get() == NodeKind::SVGSVGBox || Self::box_contributes_to_no_ancestor_intrinsic_size(data)
     }
 
     /// Absolutely positioned elements don't contribute to ancestor intrinsic sizes.
-    pub(super) fn box_contributes_to_no_ancestor_intrinsic_size(&self, node: NodeSlotId) -> bool {
-        self.node_style_if_live(node)
-            .is_some_and(|style| style.is_absolutely_positioned())
+    pub(super) fn box_contributes_to_no_ancestor_intrinsic_size(data: &NodeData) -> bool {
+        Self::row_style_view(data).is_some_and(|style| style.is_absolutely_positioned())
     }
 
     pub(super) fn invalidate_one(
@@ -8355,6 +8359,25 @@ mod tests {
         arena
             .free_subtree(other_anchor.slot)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+    }
+
+    #[test]
+    fn setting_a_flag_to_its_old_value_keeps_the_chunk_shared() {
+        let mut arena = LayoutNodeArena::new();
+        let slot = arena.allocate_for_test().slot;
+        let chunk = slot.slot_index() as usize / SLOTS_PER_CHUNK;
+        let before = arena.chunks.clone();
+
+        arena.set_node_flag(slot, NodeFlag::HasAnchorNames, false);
+        assert!(arena.chunks.shares_row(chunk));
+        arena.set_node_flag(slot, NodeFlag::HasAnchorNames, true);
+        assert!(!arena.chunks.shares_row(chunk));
+        drop(before);
+
+        let after = arena.chunks.clone();
+        arena.set_node_flag(slot, NodeFlag::HasAnchorNames, true);
+        assert!(arena.chunks.shares_row(chunk));
+        drop(after);
     }
 
     #[test]

@@ -3389,7 +3389,8 @@ impl InlineLevelIterator {
                     }
                     // The word has no trailing whitespace, so only the following space
                     // can hang. There's no need to find the last non-space in the run.
-                    let Some((space, hanging)) = whitespace_at_end_of_sequence(next, || space_style) else {
+                    let space = next;
+                    let Some(hanging) = hanging_whitespace_at_end_of_sequence(space, space_style) else {
                         return item.inline_extent();
                     };
                     if !item.carries_inline_box_edges() && !space.carries_inline_box_edges() {
@@ -3405,8 +3406,8 @@ impl InlineLevelIterator {
                     &self.prepared,
                     SequenceEnd::Other,
                     None,
-                    Some(item),
-                    starts_line_content(self.items().iter()),
+                    std::iter::once(item),
+                    self.items().iter(),
                 );
                 return item.inline_extent() + hyphen;
             }
@@ -3438,8 +3439,8 @@ impl InlineLevelIterator {
                 &self.prepared,
                 end,
                 first_grapheme_cluster.as_ref(),
-                None,
-                false,
+                std::iter::empty(),
+                std::iter::empty(),
             );
             return sequence_inline_extent(
                 context,
@@ -3448,19 +3449,15 @@ impl InlineLevelIterator {
                 None,
             ) + hyphen;
         }
-        let whitespace_after = if end == SequenceEnd::Whitespace && length > 0 {
-            items.clone().nth(length)
-        } else {
-            None
-        };
+        let whitespace_after = end.whitespace_after(length, |index| &self.items()[index - 1]);
         let length = length.max(1);
         let hyphen = hyphen_ending_sequence(
             context,
             &self.prepared,
             end,
             None,
-            last_line_content(items.clone().take(length)),
-            starts_line_content(items.clone().skip(length)),
+            items.clone().take(length),
+            items.clone().skip(length),
         );
         sequence_inline_extent(context, &self.prepared, items.take(length), whitespace_after) + hyphen
     }
@@ -3481,8 +3478,8 @@ impl InlineLevelIterator {
                 &self.prepared,
                 end,
                 prefix.as_ref(),
-                last_line_content(items.clone().take(length)),
-                starts_line_content(items.clone().skip(length)),
+                items.clone().take(length),
+                items.clone().skip(length),
             )
         } else {
             CssPixels::default()
@@ -3566,6 +3563,43 @@ impl InlineLevelIterator {
     }
 }
 
+/// How far the first item after a space extends, if it reaches past the space.
+fn extent_past_whitespace(prepared: &PreparedInlineContent, whitespace: &Item, item: &Item) -> Option<CssPixels> {
+    // With no inline boxes a text item has no edges or margins to include. The
+    // second item contributes only if it advances past the end of the first.
+    if prepared.box_events.is_empty() && item.type_ == ItemType::Text {
+        debug_assert!(!whitespace.carries_inline_box_edges() && !item.carries_inline_box_edges());
+        let end = whitespace.inline_size + item.inline_size;
+        return (end > whitespace.inline_size).then_some(end);
+    }
+    let extent = inline_extent([whitespace, item]);
+    (extent > whitespace.inline_extent()).then_some(extent)
+}
+
+/// Min-content sizing only needs to know if a line can end at this white space.
+/// The sequence's extent is the furthest edge of any of its items. If the first
+/// word already extends past the space, later items cannot change the answer.
+pub(super) fn can_break_before_whitespace(
+    context: &inline_formatting_context::InlineFormattingContext<'_>,
+    prepared: &PreparedInlineContent,
+    whitespace: &Item,
+    items: &[Item],
+) -> bool {
+    if let Some(word) = items.first()
+        && word.type_ == ItemType::Text
+        && word.trailing_whitespace.length_in_code_units == 0
+        && !word.is_whitespace(context, prepared)
+        && !word.has_soft_wraps(prepared)
+        && !word.collapses_into_preceding_space(prepared)
+        && !whitespace.collapses_into_preceding_space(prepared)
+        && extent_past_whitespace(prepared, whitespace, word).is_some()
+    {
+        debug_assert!(whitespace_and_sequence_inline_size(context, prepared, whitespace, items).is_some());
+        return true;
+    }
+    whitespace_and_sequence_inline_size(context, prepared, whitespace, items).is_some()
+}
+
 pub(crate) fn whitespace_and_sequence_inline_size(
     context: &inline_formatting_context::InlineFormattingContext<'_>,
     prepared: &PreparedInlineContent,
@@ -3589,14 +3623,12 @@ pub(crate) fn whitespace_and_sequence_inline_size(
     // following space hangs without any edges, only the first space and the word
     // contribute to the extent. There is no hyphen at a break before white space.
     if length == 1
-        && end == SequenceEnd::Whitespace
+        && end == SequenceEnd::Whitespace(None)
         && items[0].trailing_whitespace.length_in_code_units == 0
         && !whitespace.collapses_into_preceding_space(prepared)
         && !items[0].collapses_into_preceding_space(prepared)
-        && whitespace_at_end_of_sequence(&items[1], || items[1].text_style(context)).is_none()
     {
-        let size = inline_extent([whitespace, &items[0]]);
-        return (size > whitespace.inline_extent()).then_some(size);
+        return extent_past_whitespace(prepared, whitespace, &items[0]);
     }
 
     let prefix =
@@ -3604,7 +3636,7 @@ pub(crate) fn whitespace_and_sequence_inline_size(
     if length == 0 && prefix.is_none() {
         return None;
     }
-    let whitespace_after = (end == SequenceEnd::Whitespace && length > 0).then(|| &items[length]);
+    let whitespace_after = end.whitespace_after(length, |index| &items[index]);
     let size = sequence_inline_extent(
         context,
         prepared,
@@ -3618,8 +3650,8 @@ pub(crate) fn whitespace_and_sequence_inline_size(
         prepared,
         end,
         prefix.as_ref(),
-        last_line_content(items[..length].iter()),
-        starts_line_content(items[length..].iter()),
+        items[..length].iter(),
+        items[length..].iter(),
     );
     (size > whitespace.inline_extent()).then_some(size + hyphen)
 }
@@ -3633,7 +3665,7 @@ pub(crate) fn sequence_inline_size(
     let (length, end) = sequence_length(context, prepared, items, stop_at_overflow_breakable_text, false);
     let first_grapheme_cluster = matches!(end, SequenceEnd::OverflowBreakableText | SequenceEnd::SoftWrapInText)
         .then(|| first_breakable_segment(context, prepared, &items[length], end));
-    let whitespace_after = (end == SequenceEnd::Whitespace && length > 0).then(|| &items[length]);
+    let whitespace_after = end.whitespace_after(length, |index| &items[index]);
     let size = sequence_inline_extent(
         context,
         prepared,
@@ -3645,8 +3677,8 @@ pub(crate) fn sequence_inline_size(
         prepared,
         end,
         first_grapheme_cluster.as_ref(),
-        last_line_content(items[..length].iter()),
-        starts_line_content(items[length..].iter()),
+        items[..length].iter(),
+        items[length..].iter(),
     );
     (end == SequenceEnd::ForcedBreak || size > CssPixels::default()).then_some(size + hyphen)
 }
@@ -3677,20 +3709,23 @@ pub(super) fn starts_line_content<'item>(mut items: impl Iterator<Item = &'item 
         })
 }
 
-/// The inline size of the hyphen that a measured run ends in, where a line can break at its end after a soft hyphen:
-/// a soft wrap inside a text item, which ends `segment`, or the start of content that can begin a line, which follows
-/// `last_item`.
-fn hyphen_ending_sequence(
+/// The width of a hyphen shown at a break inside a text item, at the end of `segment`, or after
+/// the last content of `sequence` when the following content can start a line.
+fn hyphen_ending_sequence<'item>(
     context: &inline_formatting_context::InlineFormattingContext<'_>,
     prepared: &PreparedInlineContent,
     end: SequenceEnd,
     segment: Option<&Item>,
-    last_item: Option<&Item>,
-    next_starts_line: bool,
+    sequence: impl Iterator<Item = &'item Item>,
+    following: impl Iterator<Item = &'item Item>,
 ) -> CssPixels {
+    // Only look for the content on either side of the break when a soft hyphen could end this sequence.
+    if !prepared.has_soft_hyphen {
+        return CssPixels::default();
+    }
     let item = match end {
         SequenceEnd::SoftWrapInText => segment,
-        SequenceEnd::Other if next_starts_line => last_item,
+        SequenceEnd::Other if starts_line_content(following) => last_line_content(sequence),
         _ => None,
     };
     item.map_or(CssPixels::default(), |item| {
@@ -3703,9 +3738,26 @@ enum SequenceEnd {
     ForcedBreak,
     OverflowBreakableText,
     SoftWrapInText,
-    /// White space that wraps ends the sequence: The line can break after it.
-    Whitespace,
+    /// White space that wraps ends the sequence. Keep how much of its advance hangs
+    /// while we have its style. None means it can be left out altogether.
+    Whitespace(Option<CssPixels>),
     Other,
+}
+
+impl SequenceEnd {
+    fn whitespace_after<'item>(
+        self,
+        length: usize,
+        item_at: impl FnOnce(usize) -> &'item Item,
+    ) -> Option<(&'item Item, CssPixels)> {
+        if let Self::Whitespace(Some(hanging)) = self
+            && length > 0
+        {
+            Some((item_at(length), hanging))
+        } else {
+            None
+        }
+    }
 }
 
 fn sequence_length<'item>(
@@ -3736,8 +3788,10 @@ fn sequence_length<'item>(
         match item.type_ {
             ItemType::Text => {
                 if item.is_whitespace(context, prepared) {
-                    if item.text_style(context).text_wrap_mode() == text_wrap_mode::WRAP {
-                        return (length, SequenceEnd::Whitespace);
+                    let style = item.text_style(context);
+                    if style.text_wrap_mode() == text_wrap_mode::WRAP {
+                        let hanging = hanging_whitespace_at_end_of_sequence(item, style);
+                        return (length, SequenceEnd::Whitespace(hanging));
                     }
                 } else if stop_at_overflow_breakable_text
                     && context.overflow_break_applies_to_style(item.text_style(context))
@@ -3809,17 +3863,11 @@ fn first_breakable_segment(
     cluster
 }
 
-/// The white space to measure after the sequence, and how much of its advance hangs.
-fn whitespace_at_end_of_sequence<'item, 'style>(
-    item: &'item Item,
-    style: impl FnOnce() -> StyleValues<'style>,
-) -> Option<(&'item Item, CssPixels)> {
-    // NB: Under white-space-collapse: break-spaces, white space takes up its room even at a line's end. White space that
-    //     collapses is never under break-spaces, so only preserved white space needs its style. And white space that
-    //     hangs and carries no box edges adds nothing, so it's left out of the measurement altogether.
-    let hangs = item.is_collapsible_whitespace || style().white_space_collapse() != white_space_collapse::BREAK_SPACES;
-    (!hangs || item.carries_inline_box_edges())
-        .then(|| (item, if hangs { item.inline_size } else { CssPixels::default() }))
+/// How much of the white space's advance hangs. White space that hangs
+/// and carries no box edges can be left out of the measurement altogether.
+fn hanging_whitespace_at_end_of_sequence(item: &Item, style: StyleValues<'_>) -> Option<CssPixels> {
+    let hangs = item.is_collapsible_whitespace || style.white_space_collapse() != white_space_collapse::BREAK_SPACES;
+    (!hangs || item.carries_inline_box_edges()).then_some(if hangs { item.inline_size } else { CssPixels::default() })
 }
 
 /// The inline extent of `items`, without the white space that collapses or hangs at their end. `whitespace_after` is the
@@ -3829,7 +3877,7 @@ fn sequence_inline_extent<'item>(
     context: &inline_formatting_context::InlineFormattingContext<'_>,
     prepared: &PreparedInlineContent,
     items: impl Iterator<Item = &'item Item> + Clone,
-    whitespace_after: Option<&'item Item>,
+    whitespace_after: Option<(&'item Item, CssPixels)>,
 ) -> CssPixels {
     let mut last_content = None::<(usize, CssPixels)>;
     for (index, item) in items.clone().enumerate() {
@@ -3849,8 +3897,6 @@ fn sequence_inline_extent<'item>(
             last_content = Some((index, whitespace.inline_size));
         }
     }
-    let whitespace_after =
-        whitespace_after.and_then(|item| whitespace_at_end_of_sequence(item, || item.text_style(context)));
     inline_extent_without_removed_whitespace(
         items
             .enumerate()

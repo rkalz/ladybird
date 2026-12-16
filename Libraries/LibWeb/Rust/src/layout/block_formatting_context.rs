@@ -263,7 +263,7 @@ struct UnplacedBlockLevelBox {
 /// The floats and margins of a block formatting context before finding where lines break changes them.
 pub(crate) struct StateBeforeFindingLineBreaks {
     float_count: usize,
-    bands: SmallVec<[FloatBand; 4]>,
+    bands: FloatBands,
     lowest_left_margin_edge: Option<CssPixels>,
     lowest_right_margin_edge: Option<CssPixels>,
     margin_state: BlockMarginState,
@@ -1193,6 +1193,10 @@ fn lay_out_in_flow_child_ahead(pass: LayoutPass<'_>, job: InFlowChildJob) -> Opt
                 None,
             );
             let flow = BlockFormattingContext::new(&run, root_cells, None, None);
+            // An in-flow job can lose all its work, e.g. if the box turns out to have zero
+            // height. Starting more such jobs inside it and again when retrying it in order
+            // can double the work at each level of nesting.
+            flow.can_start_in_flow_jobs.set(false);
             flow.block_offset_of_current_block_container
                 .set(Some(CssPixels::default()));
             let containing_block_position_in_root = FfiCssPixelPoint {
@@ -1363,6 +1367,8 @@ pub(crate) struct FloatBand {
     pub(crate) right_intrusion: Option<CssPixels>,
 }
 
+type FloatBands = SmallVec<[FloatBand; 4]>;
+
 impl FloatBand {
     /// The first band of a flow, which starts above every position in the flow and which no float touches until one is
     /// placed at its start.
@@ -1371,6 +1377,26 @@ impl FloatBand {
             block_start: CssPixels::from_raw(i32::MIN),
             ..Self::default()
         }
+    }
+
+    /// The first band covers even the smallest offset. Each boundary after that at or
+    /// before `block_offset` advances the index of the band containing it by one.
+    fn index_at(bands: &[Self], block_offset: CssPixels) -> usize {
+        bands[1..].partition_point(|band| band.block_start <= block_offset)
+    }
+
+    /// Return the index of the band starting at `block_start`, splitting its band if needed.
+    fn ensure_boundary(bands: &mut FloatBands, block_start: CssPixels) -> usize {
+        let index = Self::index_at(bands, block_start);
+        if bands[index].block_start == block_start {
+            return index;
+        }
+        let band = Self {
+            block_start,
+            ..bands[index]
+        };
+        bands.insert(index + 1, band);
+        index + 1
     }
 }
 
@@ -1447,7 +1473,7 @@ pub(crate) struct BlockFormattingContext<'pass> {
     outside_marker_line_box_block_size_of_root: Cell<Option<CssPixels>>,
     floats: RefCell<Vec<FloatingBox>>,
     deferred_float_sides: Cell<u8>,
-    bands: RefCell<SmallVec<[FloatBand; 4]>>,
+    bands: RefCell<FloatBands>,
     lowest_left_margin_edge: Cell<Option<CssPixels>>,
     lowest_right_margin_edge: Cell<Option<CssPixels>>,
     lowest_floating_descendant_bottom_margin_edge: Cell<Option<CssPixels>>,
@@ -1455,6 +1481,8 @@ pub(crate) struct BlockFormattingContext<'pass> {
     /// again with it: the floats beside the box are those beside all of it.
     laid_out_block_size_of_box_avoiding_floats: Cell<Option<(Node, CssPixels)>>,
     float_reads: Cell<FloatReads>,
+    /// Whether this walk can still lay out children of this flow ahead of their placement.
+    can_start_in_flow_jobs: Cell<bool>,
     /// The in-flow children laid out ahead of the walks over them that are in progress, by slot.
     in_flow_children_laid_out_ahead: RefCell<HashMap<u32, InFlowChildLaidOutAhead>>,
     /// Whether the flow takes back the placement of each clean child it places from its kept layout, lays the child out
@@ -1679,6 +1707,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             lowest_floating_descendant_bottom_margin_edge: Cell::new(None),
             laid_out_block_size_of_box_avoiding_floats: Cell::new(None),
             float_reads: Cell::new(FloatReads::default()),
+            can_start_in_flow_jobs: Cell::new(true),
             in_flow_children_laid_out_ahead: RefCell::new(HashMap::default()),
             verifies_reused_layouts: cfg!(debug_assertions) || run.pass.arena().verifies_reused_layouts(),
             clean_children_to_check: RefCell::new(Vec::new()),
@@ -3081,21 +3110,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         automatic_block_size.get()
     }
 
-    fn band_index_at(&self, block_offset: CssPixels) -> usize {
-        let bands = self.bands.borrow();
-        assert!(!bands.is_empty());
-        let mut index = 0;
-        for (candidate, band) in bands.iter().enumerate().skip(1) {
-            if band.block_start > block_offset {
-                break;
-            }
-            index = candidate;
-        }
-        index
-    }
-
     fn band_at(&self, block_offset: CssPixels) -> FloatBand {
-        self.bands.borrow()[self.band_index_at(block_offset)]
+        let bands = self.bands.borrow();
+        bands[FloatBand::index_at(&bands, block_offset)]
     }
 
     fn note_float_read_from(&self, block_position_in_root: CssPixels) {
@@ -3118,10 +3135,9 @@ impl<'pass> BlockFormattingContext<'pass> {
 
     pub(crate) fn next_float_band_block_start_after(&self, block_offset_in_root: CssPixels) -> Option<CssPixels> {
         self.note_float_read_from(block_offset_in_root);
-        self.bands
-            .borrow()
-            .iter()
-            .find(|band| band.block_start > block_offset_in_root)
+        let bands = self.bands.borrow();
+        bands
+            .get(FloatBand::index_at(&bands, block_offset_in_root) + 1)
             .map(|band| band.block_start)
     }
 
@@ -3149,16 +3165,13 @@ impl<'pass> BlockFormattingContext<'pass> {
     fn merged_band(&self, block_start_in_root: CssPixels, block_end_in_root: CssPixels) -> FloatBand {
         self.note_float_read_from(block_start_in_root);
         let bands = self.bands.borrow();
-        assert!(!bands.is_empty());
-        let first_index = self.band_index_at(block_start_in_root);
+        let first = FloatBand::index_at(&bands, block_start_in_root);
+        let mut merged = bands[first];
         if block_end_in_root <= block_start_in_root {
-            return bands[first_index];
+            return merged;
         }
-        let mut merged = FloatBand {
-            block_start: block_start_in_root,
-            ..FloatBand::default()
-        };
-        for band in bands.iter().skip(first_index) {
+        merged.block_start = block_start_in_root;
+        for band in &bands[first + 1..] {
             if band.block_start >= block_end_in_root {
                 break;
             }
@@ -3238,25 +3251,6 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
     }
 
-    fn ensure_band_boundary(&self, block_start: CssPixels) {
-        let mut bands = self.bands.borrow_mut();
-        assert!(!bands.is_empty());
-        for index in 0..bands.len() {
-            if bands[index].block_start == block_start {
-                return;
-            }
-            if bands[index].block_start > block_start {
-                let mut band = bands[index - 1];
-                band.block_start = block_start;
-                bands.insert(index, band);
-                return;
-            }
-        }
-        let mut band = *bands.last().unwrap();
-        band.block_start = block_start;
-        bands.push(band);
-    }
-
     fn add_float_to_bands(&self, floating_box: FloatingBox) {
         let pending_adjustment =
             self.block_offset_adjustment_from_pending_ancestor_block_start_margins(floating_box.box_);
@@ -3280,16 +3274,11 @@ impl<'pass> BlockFormattingContext<'pass> {
         if margin_box_rect.width <= CssPixels::default() {
             return;
         }
-        self.ensure_band_boundary(block_start);
-        self.ensure_band_boundary(block_end);
+        let mut bands = self.bands.borrow_mut();
+        let start = FloatBand::ensure_boundary(&mut bands, block_start);
+        let end = FloatBand::ensure_boundary(&mut bands, block_end);
         let intrusion = floating_box.inline_intrusion_into_root(self.root_cells.content_inline_size);
-        for band in self.bands.borrow_mut().iter_mut() {
-            if band.block_start < block_start {
-                continue;
-            }
-            if band.block_start >= block_end {
-                break;
-            }
+        for band in &mut bands[start..end] {
             if floating_box.side == FloatSide::Left {
                 band.left_intrusion = band.left_intrusion.max(Some(intrusion));
             } else {
@@ -7088,6 +7077,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         let child_input = &adjusted_input;
         let pass = &self.run.pass;
         if self.keeps_memo_ahead(child) {
+            if !self.can_start_in_flow_jobs.get() {
+                return ChildAheadPlan::NotEligible;
+            }
             // A child laid out ahead of the walk is laid out in a flow of its own, from the block start of the run's
             // root, where it may leave out quirky margins that its place in the walk keeps.
             let Some(key) = self.in_flow_block_key_of(
@@ -7140,7 +7132,11 @@ impl<'pass> BlockFormattingContext<'pass> {
         containing_block_position_in_root: FfiCssPixelPoint,
     ) {
         let pass = self.run.pass;
-        if pass.lays_out_with_position_option() || self.children_stamp_of_walk(block_container.node).is_none() {
+        // Avoid probing clean children and collecting the siblings when we cannot fork them.
+        if !parallel_layout::may_fork_siblings(&pass, first_child)
+            || pass.lays_out_with_position_option()
+            || self.children_stamp_of_walk(block_container.node).is_none()
+        {
             return;
         }
         // NB: Sizing a child ahead reads floats only to be repeated when the child is laid out in this flow.
@@ -7180,18 +7176,24 @@ impl<'pass> BlockFormattingContext<'pass> {
             .siblings_from(first_child, Node::INVALID)
             .filter(|&child| !is_clean(child) || kept_by_kind[usize::from(self.keeps_memo_ahead(child))] != Some(true))
             .collect();
-        let jobs = parallel_layout::fork_candidates(&pass, siblings, |child| child)
+        let jobs: Vec<_> = parallel_layout::fork_candidates(&pass, siblings, |child| child)
             .into_iter()
             .filter_map(|child| {
                 self.job_of_child_ahead(child, block_container, child_input, containing_block_position_in_root)
             })
             .collect();
         self.float_reads.set(float_reads);
+        let has_in_flow_jobs = jobs.iter().any(|job| matches!(job, ChildJobAhead::InFlow(_)));
         let Ok(tasks) =
             parallel_layout::lay_out_in_parallel(&pass, jobs, ChildJobAhead::child, |pass, job| job.lay_out(pass))
         else {
             return;
         };
+        // The walk will retry any child it cannot place. Keep those retries in order too.
+        // Children with independent formatting contexts can still run in parallel.
+        if has_in_flow_jobs {
+            self.can_start_in_flow_jobs.set(false);
+        }
         self.in_flow_children_laid_out_ahead.borrow_mut().extend(
             tasks
                 .into_iter()
@@ -7233,6 +7235,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let saved = self
             .block_offset_of_current_block_container
             .replace(Some(CssPixels::default()));
+        let could_start_in_flow_jobs = self.can_start_in_flow_jobs.get();
         let saved_children_stamp = self
             .children_stamp
             .replace(self.children_stamp_of(block_container, &child_input));
@@ -7398,6 +7401,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
         self.block_offset_of_current_block_container.set(saved);
         self.children_stamp.set(saved_children_stamp);
+        self.can_start_in_flow_jobs.set(could_start_in_flow_jobs);
         summary.fragmentainer_stop_token = fragmentation_state.and_then(|state| state.container_stop_token);
         summary
     }
@@ -9929,4 +9933,38 @@ enum ChildAheadPlan {
     ReusesStoredLayout,
     /// The child is not one that can be laid out ahead.
     NotEligible,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitting_a_float_band_keeps_the_intrusions_on_both_sides_of_the_boundary() {
+        let px = CssPixels::from_raw;
+        let mut bands = smallvec![FloatBand::above_every_float()];
+        let start = FloatBand::ensure_boundary(&mut bands, px(-10));
+        let end = FloatBand::ensure_boundary(&mut bands, px(10));
+        for band in &mut bands[start..end] {
+            band.left_intrusion = Some(px(20));
+        }
+
+        // Split a band and insert boundaries out of order, including ones already present.
+        for boundary in [0, -20, 15, 0, 10, -5, -10, i32::MIN] {
+            let index = FloatBand::ensure_boundary(&mut bands, px(boundary));
+            assert_eq!(bands[index].block_start, px(boundary));
+        }
+        assert_eq!(bands.len(), 7);
+        assert!(bands.windows(2).all(|pair| pair[0].block_start < pair[1].block_start));
+
+        for offset in -21..=21 {
+            let index = FloatBand::index_at(&bands, px(offset));
+            assert!(bands[index].block_start <= px(offset));
+            assert!(bands.get(index + 1).is_none_or(|next| next.block_start > px(offset)));
+            assert_eq!(
+                bands[index].left_intrusion,
+                (-10..10).contains(&offset).then_some(px(20))
+            );
+        }
+    }
 }

@@ -260,6 +260,9 @@ pub struct ObjectMethods {
     pub internal_is_extensible: fn(&Object, &Vm) -> ThrowCompletionOr<bool>,
     pub internal_prevent_extensions: fn(&Object, &Vm) -> ThrowCompletionOr<bool>,
     pub internal_get_own_property: InternalGetOwnPropertyMethod,
+    /// For an exotic [[GetOwnProperty]] that can answer whether a numeric key is present without
+    /// fetching its value. Other objects use [[GetOwnProperty]] itself.
+    pub has_own_index: Option<fn(&Object, &PropertyKey) -> bool>,
     pub internal_define_own_property: InternalDefineOwnProperty,
     pub internal_has_property: fn(&Object, &Vm, &PropertyKey) -> ThrowCompletionOr<bool>,
     pub internal_get: InternalGet,
@@ -315,6 +318,7 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_is_extensible: Object::ordinary_is_extensible,
     internal_prevent_extensions: Object::ordinary_prevent_extensions,
     internal_get_own_property: Object::ordinary_get_own_property,
+    has_own_index: None,
     internal_define_own_property: Object::ordinary_define_own_property,
     internal_has_property: Object::ordinary_has_property,
     internal_get: Object::ordinary_get,
@@ -909,6 +913,66 @@ impl Object {
         )
     }
 
+    /// HasProperty(O, P) followed by Get(O, P) if present, distinguishing an absent property from
+    /// one whose value is undefined. An ordinary data property only needs one lookup for both.
+    #[inline]
+    pub(super) fn get_if_present(&self, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<Option<Value>> {
+        // A proxy, a string object or a typed array needs its own internal methods for indices.
+        // Go straight to those methods without looking for an ordinary property in storage first.
+        if property_key.is_number() && self.may_interfere_with_indexed_property_access() {
+            return self.get_with_presence_check(vm, property_key, self);
+        }
+        self.get_if_present_in_storage(vm, property_key)
+    }
+
+    #[inline]
+    fn get_with_presence_check(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        receiver: &Object,
+    ) -> ThrowCompletionOr<Option<Value>> {
+        if !self.has_property(vm, property_key)? {
+            return Ok(None);
+        }
+        // A trap may have changed the receiver or its prototype chain. Start Get at O again.
+        receiver.get(vm, property_key).map(Some)
+    }
+
+    fn get_if_present_in_storage(&self, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<Option<Value>> {
+        let mut object = self.as_gc();
+        loop {
+            let methods = object.methods();
+            let property = if property_key.is_number() && object.is_array_exotic_object() {
+                // An array's [[HasProperty]] and [[GetOwnProperty]] both consult its indexed storage.
+                // Dictionary entries may be accessors and use OrdinaryGetOwnProperty.
+                if object.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+                    object.storage_get(vm, property_key)
+                } else {
+                    object.indexed_get(property_key.as_number())
+                }
+            } else if is_ordinary_method!(methods, internal_has_property)
+                && is_ordinary_method!(methods, internal_get)
+                && object.has_ordinary_get_prototype_of()
+                && object.has_ordinary_get_own_property_for(vm, property_key)
+            {
+                object.storage_get(vm, property_key)
+            } else {
+                return object.get_with_presence_check(vm, property_key, self);
+            };
+            if let Some(property) = property {
+                if property.value.is_accessor() {
+                    return self.get(vm, property_key).map(Some);
+                }
+                return Ok(Some(property.value));
+            }
+            let Some(parent) = object.prototype() else {
+                return Ok(None);
+            };
+            object = parent;
+        }
+    }
+
     // 7.3.2 Get ( O, P ), https://tc39.es/ecma262/#sec-get-o-p
     pub fn get_with_cache(
         &self,
@@ -1243,6 +1307,12 @@ impl Object {
         ) && !self.has_unimplemented_properties()
         {
             return Ok(self.storage_has(property_key));
+        }
+
+        if property_key.is_number()
+            && let Some(has_own_index) = self.methods().has_own_index
+        {
+            return Ok(has_own_index(self, property_key));
         }
 
         // 1. Let desc be ? O.[[GetOwnProperty]](P).
@@ -2594,11 +2664,22 @@ impl Object {
         let mut object = self.as_gc();
         loop {
             // 1. Let hasOwn be ? O.[[GetOwnProperty]](P).
-            let has_own =
-                object.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Neither)?;
+            // OPTIMIZATION: Only the presence of the property matters. Ordinary [[GetOwnProperty]]
+            //               needs neither the value nor a descriptor to answer that.
+            let has_own = if object.has_ordinary_get_own_property_for(vm, property_key) {
+                object.storage_has(property_key)
+            } else if property_key.is_number()
+                && let Some(has_own_index) = object.methods().has_own_index
+            {
+                has_own_index(&object, property_key)
+            } else {
+                object
+                    .internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Neither)?
+                    .is_some()
+            };
 
             // 2. If hasOwn is not undefined, return true.
-            if has_own.is_some() {
+            if has_own {
                 return Ok(true);
             }
 
@@ -2636,17 +2717,32 @@ impl Object {
         property_key: &PropertyKey,
         receiver: Value,
         mut cacheable_metadata: Option<&mut CacheableGetPropertyMetadata>,
-        phase: PropertyLookupPhase,
+        mut phase: PropertyLookupPhase,
     ) -> ThrowCompletionOr<Value> {
         assert!(!receiver.is_empty());
 
-        // 1. Let desc be ? O.[[GetOwnProperty]](P).
-        let descriptor = self.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Getter)?;
+        // OPTIMIZATION: An indexed data property has no offset to cache. For ordinary objects and
+        //               arrays we can return its value without making a property descriptor.
+        if property_key.is_number()
+            && (self.is_array_exotic_object() || self.has_ordinary_get_own_property_for(vm, property_key))
+            && let Some(entry) = self.indexed_get(property_key.as_number())
+            && !entry.value.is_accessor()
+        {
+            return Ok(entry.value);
+        }
 
-        // 2. If desc is undefined, then
-        let Some(descriptor) = descriptor else {
+        let mut object = self.as_gc();
+        let descriptor = loop {
+            // 1. Let desc be ? O.[[GetOwnProperty]](P).
+            if let Some(descriptor) =
+                object.internal_get_own_property_with_parts(vm, property_key, WantedAccessorParts::Getter)?
+            {
+                break descriptor;
+            }
+
+            // 2. If desc is undefined, then
             // a. Let parent be ? O.[[GetPrototypeOf]]().
-            let parent = self.internal_get_prototype_of(vm)?;
+            let parent = object.internal_get_prototype_of(vm)?;
 
             // b. If parent is null, return undefined.
             let Some(parent) = parent else {
@@ -2659,10 +2755,6 @@ impl Object {
             };
 
             // c. Return ? parent.[[Get]](P, Receiver).
-            // AD-HOC: Avoid a native stack overflow when walking a pathologically-deep prototype chain.
-            if vm.did_reach_stack_space_limit() {
-                return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-            }
             if let Some(cacheable_metadata) = cacheable_metadata.as_deref_mut()
                 && !parent.is_cacheable_for_absence_of(vm, property_key)
             {
@@ -2670,16 +2762,20 @@ impl Object {
             }
             // NB: An object whose own lookup can start answering for a name at any time cannot vouch for a
             //     result found further up the prototype chain.
-            if cacheable_metadata.is_some() && !self.is_cacheable_for_inherited_property() {
+            if cacheable_metadata.is_some() && !object.is_cacheable_for_inherited_property() {
                 cacheable_metadata = None;
             }
-            return parent.internal_get(
-                vm,
-                property_key,
-                receiver,
-                cacheable_metadata,
-                PropertyLookupPhase::PrototypeChain,
-            );
+            phase = PropertyLookupPhase::PrototypeChain;
+            // Keep walking ordinary prototypes here. An exotic [[GetPrototypeOf]] can introduce a
+            // cycle, so leave the stack check in place at that boundary as well as for exotic [[Get]].
+            if is_ordinary_method!(parent.methods(), internal_get) && parent.has_ordinary_get_prototype_of() {
+                object = parent;
+                continue;
+            }
+            if vm.did_reach_stack_space_limit() {
+                return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
+            }
+            return parent.internal_get(vm, property_key, receiver, cacheable_metadata, phase);
         };
 
         let allow_cached_accessors = cacheable_metadata
@@ -2700,9 +2796,10 @@ impl Object {
                     };
                 }
                 PropertyLookupPhase::PrototypeChain => {
-                    assert!(self.shape().is_prototype_shape());
+                    assert!(object.shape().is_prototype_shape());
                     assert!(
-                        self.shape()
+                        object
+                            .shape()
                             .prototype_chain_validity()
                             .expect("a prototype shape has a validity")
                             .is_valid()
@@ -2710,7 +2807,7 @@ impl Object {
                     *cacheable_metadata = CacheableGetPropertyMetadata {
                         r#type: CacheableGetPropertyMetadataType::GetPropertyInPrototypeChain,
                         property_offset: Some(property_offset),
-                        prototype: Some(self.as_gc()),
+                        prototype: Some(object),
                         ..Default::default()
                     };
                 }
@@ -2743,19 +2840,19 @@ impl Object {
         let mut accessor = None;
         let mut cache_object = None;
         if let Some(property_offset) = descriptor.property_offset {
-            let value = self.get_direct(property_offset);
+            let value = object.get_direct(property_offset);
             if value.is_accessor() {
                 let holder_accessor = value.as_accessor();
                 accessor = Some(holder_accessor);
                 let can_cache = receiver.is_object()
                     && (holder_accessor.cache_on_receiver()
-                        || receiver.as_object() == self.as_gc()
-                        || receiver.as_object().prototype() == Some(self.as_gc()));
+                        || receiver.as_object() == object
+                        || receiver.as_object().prototype() == Some(object));
                 if can_cache {
                     cache_object = Some(if holder_accessor.cache_on_receiver() {
                         receiver.as_object()
                     } else {
-                        self.as_gc()
+                        object
                     });
                 }
                 if let Some(cached_value_key) = holder_accessor.cached_value_key()
@@ -2766,7 +2863,7 @@ impl Object {
                         return Ok(cached_value.value);
                     }
                     // NB: An inherited receiver cache keeps the accessor's offset in the prototype lookup cache.
-                    update_inline_cache(if cache_object == self.as_gc() {
+                    update_inline_cache(if cache_object == object {
                         cached_value
                             .property_offset
                             .expect("an engine private property is a named property")
@@ -2789,7 +2886,7 @@ impl Object {
             && let Some(cache_object) = cache_object
             && let Some(cached_value_key) = accessor.cached_value_key()
         {
-            let property = self.storage_get(vm, property_key);
+            let property = object.storage_get(vm, property_key);
             if property.is_some_and(|property| property.value.is_accessor() && property.value.as_accessor() == accessor)
             {
                 cache_object.set_engine_private_property(vm, cached_value_key, result);

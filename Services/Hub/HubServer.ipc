@@ -247,6 +247,7 @@ endpoint HubServer
     extension_popup_dismissed(u64 view_id) =|
     install_extension_from_file(ByteString path) =|
     answer_extension_install(u64 request_id, bool accepted) =|
+    answer_extension_permission_prompt(u64 request_id, bool accepted) =|
     notification_shown(u64 id) =|
     notification_failed(u64 id) =|
     notification_clicked(u64 id) =|
@@ -291,6 +292,9 @@ endpoint HubServer
     history_page_visited(WebView::ExtensionHistoryPage page) =|
     history_pages_removed(bool all_history, Vector<String> urls) =|
     extension_bookmarks_read(u64 request_id, String items_json) =|
+    extension_closed_tabs_read(u64 request_id, String closed_tabs_json) =|
+    extension_closed_tab_restored(u64 request_id, Optional<String> error, u64 tab_id) =|
+    closed_tabs_changed() =|
     answer_clipboard_text(u64 request_id, Utf16String text) =|
     answer_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem item) =|
     answer_download_path(u64 request_id, Optional<ByteString> path) =|
@@ -306,6 +310,7 @@ endpoint HubServer
     view_set_screen_rects(u64 view_id, WebView::ViewImplementation::ScreenRects screen_rects) =|
     view_set_page_background_color_to_system_canvas(u64 view_id, bool dark) =|
     release_backing_store(u64 page_id, i32 bitmap_id) =|
+    did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval) =|
     view_enqueue_key_event(u64 view_id, u64 input_id, Web::KeyEvent event) =|
     view_enqueue_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event) =|
     view_enqueue_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|

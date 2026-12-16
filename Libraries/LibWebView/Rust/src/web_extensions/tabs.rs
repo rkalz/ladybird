@@ -20,6 +20,7 @@ use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
 use serde_json::{Map, Value, json};
 
 use super::api::{self, MAX_ARGUMENTS_LENGTH};
+use super::cookies::DEFAULT_STORE_ID;
 use super::manifest::{ContentScriptWorld, Manifest, RunAt};
 use super::parse_url;
 use super::window_model::{Window, WindowState};
@@ -258,12 +259,18 @@ pub enum Action {
         injection: Injection,
     },
     /// search.query() and search.search(): searches for the text with the search engine with the name, or the default
-    /// one, in the tab with the ID, or in a new tab, and resolves with nothing.
+    /// one, in the tab with the ID, or in a new window opened from the window with the key, or in a new tab, and
+    /// resolves with nothing. With `opens_window`, as windows.create() does from a window that no UI knows, the
+    /// search in a new tab is refused where a UI places tabs in windows.
     Search {
         text: String,
         engine: Option<String>,
         tab_id: Option<u64>,
+        opens_window: bool,
+        window_key: Option<u64>,
     },
+    /// search.get(): resolves with the search engines of the browser.
+    ListSearchEngines,
 }
 
 /// What an injection does.
@@ -558,19 +565,32 @@ fn title_matches(pattern: &str, title: &str) -> bool {
 impl TabAccess {
     /// What the extension with the manifest, the flavor and the UUID may do with tabs.
     pub fn new(manifest: &Manifest, flavor: ExtensionFlavor, uuid: &str) -> Self {
-        // NB: The manifest parser left out each host permission that is not a valid match pattern.
-        let host_permissions =
-            MatchPatternSet::parse(manifest.permissions.hosts.iter().map(String::as_str)).unwrap_or_default();
-        Self {
-            has_tabs_permission: manifest.permissions.has("tabs"),
-            has_scripting_permission: manifest.permissions.has("scripting"),
-            has_search_permission: manifest.permissions.has("search"),
-            host_permissions,
-            has_active_tab_permission: manifest.permissions.has("activeTab"),
+        let mut access = Self {
+            has_tabs_permission: false,
+            has_scripting_permission: false,
+            has_search_permission: false,
+            host_permissions: MatchPatternSet::default(),
+            has_active_tab_permission: false,
             active_tabs: HashMap::new(),
             uuid: uuid.to_owned(),
             flavor,
             own_base_url: format!("{}://{uuid}/", flavor.scheme()),
+        };
+        access.permissions_did_change(manifest);
+        access
+    }
+
+    /// Takes the permissions of the manifest as they are now, as after the user granted or took away some.
+    pub fn permissions_did_change(&mut self, manifest: &Manifest) {
+        // NB: The manifest parser left out each host permission that is not a valid match pattern.
+        self.host_permissions =
+            MatchPatternSet::parse(manifest.permissions.hosts.iter().map(String::as_str)).unwrap_or_default();
+        self.has_tabs_permission = manifest.permissions.has("tabs");
+        self.has_scripting_permission = manifest.permissions.has("scripting");
+        self.has_search_permission = manifest.permissions.has("search");
+        self.has_active_tab_permission = manifest.permissions.has("activeTab");
+        if !self.has_active_tab_permission {
+            self.active_tabs.clear();
         }
     }
 
@@ -621,6 +641,12 @@ impl TabAccess {
         self.has_tabs_permission || self.sees_page(url, Some(tab_id))
     }
 
+    /// Whether the extension sees the URL of a closed tab, as of an open one, see sees_details_of(). A closed tab has no
+    /// activeTab grant.
+    pub fn sees_closed_tab_url(&self, url: &str) -> bool {
+        self.has_tabs_permission || self.sees_page(url, None)
+    }
+
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/Tab
     pub fn tab_json(&self, tab: &Tab) -> Value {
         let mut object = Map::new();
@@ -640,6 +666,8 @@ impl TabAccess {
         object.insert("successorTabId".to_owned(), json!(-1));
         object.insert("discarded".to_owned(), json!(false));
         object.insert("incognito".to_owned(), json!(false));
+        // NB: Every tab that extensions see uses the default cookie store, as only tabs outside private windows do.
+        object.insert("cookieStoreId".to_owned(), json!(DEFAULT_STORE_ID));
         object.insert(
             "status".to_owned(),
             json!(if tab.loading { "loading" } else { "complete" }),
@@ -1024,6 +1052,13 @@ impl TabAccess {
             }
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/query
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/search
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/get
+            ("search.get", _) => {
+                if !self.has_search_permission {
+                    return Err("The extension does not have the search permission".to_owned());
+                }
+                Ok(Action::ListSearchEngines)
+            }
             ("search.query" | "search.search", [search_properties]) => {
                 if !self.has_search_permission {
                     return Err("The extension does not have the search permission".to_owned());
@@ -1055,14 +1090,23 @@ impl TabAccess {
                     (Some(tab_id), _) => Some(tab_id),
                     (None, None) if is_query => Some(tab_or_current(&Value::Null)?),
                     (None, Some("CURRENT_TAB")) => Some(tab_or_current(&Value::Null)?),
-                    (None, None | Some("NEW_TAB")) => None,
-                    (None, Some("NEW_WINDOW")) => return Err("A search cannot open a new window".to_owned()),
+                    (None, None | Some("NEW_TAB" | "NEW_WINDOW")) => None,
                     (None, Some(_)) => return Err("disposition is not CURRENT_TAB, NEW_TAB or NEW_WINDOW".to_owned()),
+                };
+                // NB: As windows.create() does, a new window opens from the window that the caller acts from. Where no UI
+                //     places tabs in windows, a new tab is a window of its own.
+                let opens_window = disposition == Some("NEW_WINDOW");
+                let window_key = if opens_window {
+                    current_window.and_then(|id| windows::key_of(id, windows))
+                } else {
+                    None
                 };
                 Ok(Action::Search {
                     text: text.to_owned(),
                     engine,
                     tab_id,
+                    opens_window,
+                    window_key,
                 })
             }
             ("remove", [ids]) => Ok(Action::Remove(tab_ids_of(ids)?)),

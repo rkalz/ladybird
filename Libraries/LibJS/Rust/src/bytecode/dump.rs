@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use libjs_abi::{ArgumentsKind, GetIteratorMode};
+
 use super::executable::{Executable, append_constant, append_double_formatted_like_ak, append_value_formatted_like_ak};
 use super::executable_data::ExceptionHandler;
 use super::instruction::dump_instruction_from_bytes;
@@ -274,6 +276,29 @@ impl BytecodeDumper<'_> {
         self.append(name);
         self.append(":");
         self.append(kind);
+    }
+
+    pub fn append_arguments_kind(&mut self, name: &str, value: u8) {
+        let kind = match value {
+            kind if kind == ArgumentsKind::Mapped as u8 => "Mapped",
+            kind if kind == ArgumentsKind::Unmapped as u8 => "Unmapped",
+            _ => unreachable!("invalid ArgumentsKind"),
+        };
+        self.append(name);
+        self.append(":");
+        self.append(kind);
+    }
+
+    pub fn append_get_iterator_mode(&mut self, name: &str, value: u8) {
+        let mode = match value {
+            mode if mode == GetIteratorMode::Sync as u8 => "Sync",
+            mode if mode == GetIteratorMode::SyncAllowFastArray as u8 => "SyncAllowFastArray",
+            mode if mode == GetIteratorMode::Async as u8 => "Async",
+            _ => unreachable!("invalid GetIteratorMode"),
+        };
+        self.append(name);
+        self.append(":");
+        self.append(mode);
     }
 
     pub fn append_operand_list(&mut self, name: &str, bytes: &[u8], offset: usize, count: usize) {

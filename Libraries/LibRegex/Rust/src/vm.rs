@@ -16,6 +16,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bytecode::*;
+use crate::literal_alternatives::ascii_characters_equal_to;
 use ak::unicode_utils::{
     decode_utf16_surrogate_pair, encode_utf16_surrogate_pair, is_utf16_high_surrogate, is_utf16_low_surrogate,
 };
@@ -593,20 +594,21 @@ fn first_filter_matches<I: Input>(program: &Program, input: I, pos: usize, filte
         SimpleMatch::AnyChar { dot_all } => *dot_all || !is_line_terminator(cp),
         SimpleMatch::Char(c) => cp == *c,
         SimpleMatch::CharNoCase(lo, _hi) => case_fold_eq(cp, *lo, program.unicode),
-        SimpleMatch::UnicodeProperty(data) => {
-            let matched =
-                match_unicode_property_resolved(cp, &data.name, data.value.as_deref(), data.resolved.as_ref());
-            matched != data.negated
-        }
+        SimpleMatch::UnicodeProperty(data) => data.matches(cp, false),
         SimpleMatch::Union(lhs, rhs) => {
             first_filter_matches(program, input, pos, lhs) || first_filter_matches(program, input, pos, rhs)
         }
+        SimpleMatch::Not(matcher) => !first_filter_matches(program, input, pos, matcher),
     }
 }
 
 #[inline(always)]
 fn next_candidate_start<I: Input>(program: &Program, input: I, hints: &PatternHints, mut pos: usize) -> Option<usize> {
     while pos <= input.len() {
+        if let Some(start_characters) = &hints.start_characters {
+            pos = start_characters.find(input, pos)?;
+        }
+
         if program.unicode
             && pos > 0
             && pos < input.len()
@@ -1038,14 +1040,11 @@ fn match_simple_with_modifiers(matcher: &SimpleMatch, cp: u32, modifiers: &Activ
             in_class != *negated
         }
         SimpleMatch::BuiltinClass(class) => match_builtin_class(cp, *class, false),
-        SimpleMatch::UnicodeProperty(data) => {
-            let matched =
-                match_unicode_property_resolved(cp, &data.name, data.value.as_deref(), data.resolved.as_ref());
-            matched != data.negated
-        }
+        SimpleMatch::UnicodeProperty(data) => data.matches(cp, false),
         SimpleMatch::Union(lhs, rhs) => {
             match_simple_with_modifiers(lhs, cp, modifiers) || match_simple_with_modifiers(rhs, cp, modifiers)
         }
+        SimpleMatch::Not(matcher) => !match_simple_with_modifiers(matcher, cp, modifiers),
     }
 }
 
@@ -1058,12 +1057,34 @@ fn match_simple_match(matcher: &SimpleMatch, cp: u32) -> bool {
         SimpleMatch::CharNoCase(c1, c2) => cp == *c1 || cp == *c2,
         SimpleMatch::CharClass { ranges, negated } => ranges.contains(cp) != *negated,
         SimpleMatch::BuiltinClass(class) => match_builtin_class(cp, *class, false),
-        SimpleMatch::UnicodeProperty(data) => {
-            let matched =
-                match_unicode_property_resolved(cp, &data.name, data.value.as_deref(), data.resolved.as_ref());
-            matched != data.negated
-        }
+        SimpleMatch::UnicodeProperty(data) => data.matches(cp, false),
         SimpleMatch::Union(lhs, rhs) => match_simple_match(lhs, cp) || match_simple_match(rhs, cp),
+        SimpleMatch::Not(matcher) => !match_simple_match(matcher, cp),
+    }
+}
+
+#[inline(always)]
+fn match_simple_in_program(program: &Program, modifiers: &ActiveModifiers, cp: u32, matcher: &SimpleMatch) -> bool {
+    let unicode_ignore_case = modifiers.ignore_case && program.unicode;
+    match matcher {
+        SimpleMatch::AnyChar { dot_all } => *dot_all || modifiers.dot_all || !is_line_terminator(cp),
+        SimpleMatch::Char(c) => {
+            if modifiers.ignore_case {
+                case_fold_eq(cp, *c, program.unicode)
+            } else {
+                cp == *c
+            }
+        }
+        SimpleMatch::CharNoCase(lo, _hi) => case_fold_eq(cp, *lo, program.unicode),
+        SimpleMatch::CharClass { ranges, negated } => {
+            match_char_class(cp, ranges, modifiers.ignore_case, program.unicode, program.unicode_sets) != *negated
+        }
+        SimpleMatch::BuiltinClass(class) => match_builtin_class(cp, *class, unicode_ignore_case),
+        SimpleMatch::UnicodeProperty(data) => data.matches(cp, unicode_ignore_case),
+        SimpleMatch::Union(lhs, rhs) => {
+            match_simple_in_program(program, modifiers, cp, lhs) || match_simple_in_program(program, modifiers, cp, rhs)
+        }
+        SimpleMatch::Not(matcher) => !match_simple_in_program(program, modifiers, cp, matcher),
     }
 }
 
@@ -1169,6 +1190,8 @@ pub struct PatternHints {
     start_position_hint: Option<StartPositionHint>,
     /// Four required ASCII characters or classes at the start of each alternative.
     alternative_prefixes: Option<Box<AlternativePrefixes>>,
+    /// The characters that a match can start with, if none of the hints above tells where a match can start.
+    start_characters: Option<StartCharacters>,
     /// Pattern starts with ^ (AssertStart) — only try at line starts (or input start).
     starts_with_anchor: bool,
     /// Whether the anchor is multiline (^ matches at line starts, not just input start).
@@ -1259,6 +1282,101 @@ impl AlternativePrefixes {
     }
 }
 
+impl PatternHints {
+    /// Not a part of `analyze_pattern()`, whose unit tests are not linked with the C++ LibUnicode that this calls.
+    pub(crate) fn find_start_characters_if_no_other_start_hint(&mut self, program: &Program) {
+        let has_start_hint = self.first_char.is_some()
+            || self.first_filter.is_some()
+            || self.start_position_hint.is_some()
+            || self.alternative_prefixes.is_some()
+            || self.starts_with_anchor;
+        if !has_start_hint {
+            self.start_characters = StartCharacters::of(program);
+        }
+    }
+}
+
+/// The ASCII characters that a match can start with, other than at the start of the input, as a bitmap. A match can
+/// start with any other character too.
+struct StartCharacters {
+    ascii: u128,
+}
+
+impl StartCharacters {
+    /// Returns None if a match might not start with a character, like an empty match or a lookaround.
+    fn of(program: &Program) -> Option<Self> {
+        let modifiers = ActiveModifiers::of_flags(program);
+        let ascii_characters_where =
+            |matches: &dyn Fn(u32) -> bool| (0..0x80).fold(0, |ascii, cp| ascii | u128::from(matches(cp)) << cp);
+        let ascii_characters_of = |matcher: &SimpleMatch| {
+            ascii_characters_where(&|cp| match_simple_in_program(program, &modifiers, cp, matcher))
+        };
+
+        let mut ascii = 0;
+        let mut pending = vec![0];
+        let mut is_visited = vec![false; program.instructions.len()];
+        while let Some(pc) = pending.pop() {
+            if core::mem::replace(is_visited.get_mut(pc)?, true) {
+                continue;
+            }
+            ascii |= match &program.instructions[pc] {
+                Instruction::Save(_) | Instruction::ClearRegister(_) | Instruction::Nop => {
+                    pending.push(pc + 1);
+                    0
+                }
+                Instruction::Jump(target) => {
+                    pending.push(*target as usize);
+                    0
+                }
+                Instruction::Split { prefer, other } => {
+                    pending.extend([*prefer as usize, *other as usize]);
+                    0
+                }
+                Instruction::AssertStart { multiline: false } if !modifiers.multiline => 0,
+                Instruction::Char(_) | Instruction::CharNoCase(..) | Instruction::Literal { .. } => {
+                    let (character, ignore_case) = first_char_at(program, pc)?;
+                    ascii_characters_equal_to(character, ignore_case)
+                }
+                Instruction::CharClass { class, negated } => {
+                    let Program {
+                        unicode, unicode_sets, ..
+                    } = *program;
+                    let ranges = program.class(*class);
+                    ascii_characters_where(&|cp| {
+                        match_char_class(cp, ranges, modifiers.ignore_case, unicode, unicode_sets) != *negated
+                    })
+                }
+                Instruction::BuiltinClass(class) => ascii_characters_of(&SimpleMatch::BuiltinClass(*class)),
+                Instruction::UnicodeProperty(index) => {
+                    let property = program.unicode_property(*index);
+                    ascii_characters_where(&|cp| property.matches(cp, modifiers.ignore_case))
+                }
+                Instruction::SimpleMatch(index) => ascii_characters_of(program.matcher(*index)),
+                Instruction::GreedyLoop { index, .. } | Instruction::LazyLoop(index) => {
+                    let simple_loop = program.simple_loop(*index);
+                    if simple_loop.min == 0 {
+                        pending.push(pc + 1);
+                    }
+                    ascii_characters_of(&simple_loop.matcher)
+                }
+                _ => return None,
+            };
+        }
+        (ascii != u128::MAX).then_some(Self { ascii })
+    }
+
+    #[inline(always)]
+    fn find<I: Input>(&self, input: I, start: usize) -> Option<usize> {
+        if start == 0 {
+            return Some(0);
+        }
+        (start..input.len()).find(|&pos| {
+            let code_unit = input.code_unit(pos);
+            code_unit >= 0x80 || self.ascii & (1 << code_unit) != 0
+        })
+    }
+}
+
 /// A simple pattern that can be scanned without the full VM.
 enum SimpleScan {
     /// A single character class.
@@ -1311,7 +1429,7 @@ fn find_common_first_char(program: &Program, start: u32) -> Option<(u32, bool)> 
 }
 
 /// Get the first character-matching instruction at a given position.
-fn first_char_at(program: &Program, pc: usize) -> Option<(u32, bool)> {
+pub(crate) fn first_char_at(program: &Program, pc: usize) -> Option<(u32, bool)> {
     match program.instructions.get(pc)? {
         Instruction::Char(c) => Some((*c, false)),
         Instruction::CharNoCase(c, _) => Some((*c, true)),
@@ -1542,6 +1660,7 @@ pub(crate) fn analyze_pattern(
         first_filter,
         start_position_hint,
         alternative_prefixes: vm_pattern.and_then(AlternativePrefixes::from_pattern),
+        start_characters: None,
         starts_with_anchor,
         anchor_multiline,
         trailing_literal,
@@ -1642,6 +1761,17 @@ struct ActiveModifiers {
     dot_all: bool,
 }
 
+impl ActiveModifiers {
+    #[inline(always)]
+    fn of_flags(program: &Program) -> Self {
+        Self {
+            ignore_case: program.ignore_case,
+            multiline: program.multiline,
+            dot_all: program.dot_all,
+        }
+    }
+}
+
 /// Reusable scratch space for the VM. Cached in the Regex struct to avoid
 /// per-call allocation of registers, backtrack stack, and register pool.
 #[derive(Default)]
@@ -1712,11 +1842,7 @@ impl<'a, I: Input> Vm<'a, I> {
             step_limit: MATCH_LIMIT,
             next_interrupt_poll: INTERRUPT_POLL_INTERVAL,
             next_checkpoint: INTERRUPT_POLL_INTERVAL.min(MATCH_LIMIT),
-            modifiers: ActiveModifiers {
-                ignore_case: program.ignore_case,
-                multiline: program.multiline,
-                dot_all: program.dot_all,
-            },
+            modifiers: ActiveModifiers::of_flags(program),
             modifier_stack: &mut scratch.modifier_stack,
             modifier_trail: &mut scratch.modifier_trail,
             backward: false,
@@ -1746,11 +1872,7 @@ impl<'a, I: Input> Vm<'a, I> {
         self.register_trail.clear();
         self.step_limit = self.steps + MATCH_LIMIT;
         self.next_checkpoint = self.next_interrupt_poll.min(self.step_limit);
-        self.modifiers = ActiveModifiers {
-            ignore_case: self.program.ignore_case,
-            multiline: self.program.multiline,
-            dot_all: self.program.dot_all,
-        };
+        self.modifiers = ActiveModifiers::of_flags(self.program);
         self.modifier_stack.clear();
         self.modifier_trail.clear();
         self.backward = false;
@@ -1959,7 +2081,12 @@ impl<'a, I: Input> Vm<'a, I> {
 
                 Instruction::UnicodeProperty(index) => {
                     let data = program.unicode_property(*index);
-                    self.consume_char_if::<FAST>(|vm, cp| vm.match_unicode_property(cp, data))
+                    self.consume_char_if::<FAST>(|vm, cp| data.matches(cp, vm.modifiers.ignore_case && unicode))
+                }
+
+                Instruction::SimpleMatch(index) => {
+                    let matcher = program.matcher(*index);
+                    self.consume_char_if::<FAST>(|vm, cp| vm.match_simple(cp, matcher))
                 }
 
                 Instruction::Jump(target) => {
@@ -1979,6 +2106,18 @@ impl<'a, I: Input> Vm<'a, I> {
                     } else {
                         self.push_backtrack(*other, self.pos);
                         self.pc = *prefer;
+                    }
+                    true
+                }
+
+                Instruction::LiteralAlternatives(index) => {
+                    let alternatives = &program.literal_alternatives[*index as usize];
+                    match self.code_point_in::<FAST>() {
+                        Some(cp) if cp < 0x80 => self.pc = alternatives.starts_by_ascii_character[cp as usize],
+                        _ => {
+                            self.push_backtrack(alternatives.other, self.pos);
+                            self.pc = alternatives.prefer;
+                        }
                     }
                     true
                 }
@@ -2447,14 +2586,7 @@ impl<'a, I: Input> Vm<'a, I> {
         }
 
         // Fall back to single-codepoint property match.
-        self.consume_char_if::<false>(|_, cp| {
-            match_unicode_property_resolved(
-                cp,
-                &property.name,
-                property.value.as_deref(),
-                property.resolved.as_ref(),
-            )
-        })
+        self.consume_char_if::<false>(|_, cp| property.matches(cp, false))
     }
 
     /// Get the current code point.
@@ -3074,51 +3206,7 @@ impl<'a, I: Input> Vm<'a, I> {
     /// Check if a code point matches a SimpleMatch.
     #[inline(always)]
     fn match_simple(&self, cp: u32, matcher: &SimpleMatch) -> bool {
-        match matcher {
-            SimpleMatch::AnyChar { dot_all } => {
-                let dot_all = *dot_all || self.modifiers.dot_all;
-                dot_all || !is_line_terminator(cp)
-            }
-            SimpleMatch::Char(c) => {
-                if self.modifiers.ignore_case {
-                    case_fold_eq(cp, *c, self.program.unicode)
-                } else {
-                    cp == *c
-                }
-            }
-            SimpleMatch::CharNoCase(lo, _hi) => case_fold_eq(cp, *lo, self.program.unicode),
-            SimpleMatch::CharClass { ranges, negated } => {
-                let in_class = match_char_class(
-                    cp,
-                    ranges,
-                    self.modifiers.ignore_case,
-                    self.program.unicode,
-                    self.program.unicode_sets,
-                );
-                in_class != *negated
-            }
-            SimpleMatch::BuiltinClass(class) => {
-                match_builtin_class(cp, *class, self.modifiers.ignore_case && self.program.unicode)
-            }
-            SimpleMatch::UnicodeProperty(data) => self.match_unicode_property(cp, data),
-            SimpleMatch::Union(lhs, rhs) => self.match_simple(cp, lhs) || self.match_simple(cp, rhs),
-        }
-    }
-
-    #[inline(always)]
-    fn match_unicode_property(&self, cp: u32, data: &UnicodePropertyData) -> bool {
-        if self.modifiers.ignore_case && self.program.unicode {
-            if data.negated && !self.program.unicode_sets {
-                !match_unicode_property_all_case_equivalents(cp, &data.name, data.value.as_deref())
-            } else {
-                let matched = match_unicode_property_case_insensitive(cp, &data.name, data.value.as_deref());
-                matched != data.negated
-            }
-        } else {
-            let matched =
-                match_unicode_property_resolved(cp, &data.name, data.value.as_deref(), data.resolved.as_ref());
-            matched != data.negated
-        }
+        match_simple_in_program(self.program, &self.modifiers, cp, matcher)
     }
 
     /// Move position back by one character (handling surrogate pairs in unicode mode).
@@ -3251,21 +3339,16 @@ impl<'a, I: Input> Vm<'a, I> {
             SimpleMatch::UnicodeProperty(data) => {
                 while *pos < len && count < limit {
                     let cp = input.code_unit(*pos) as u32;
-                    let matched =
-                        match_unicode_property_resolved(cp, &data.name, data.value.as_deref(), data.resolved.as_ref());
-                    if matched == data.negated {
+                    if !data.matches(cp, false) {
                         break;
                     }
                     *pos += 1;
                     count += 1;
                 }
             }
-            SimpleMatch::Union(lhs, rhs) => {
+            SimpleMatch::Union(..) | SimpleMatch::Not(_) => {
                 while *pos < len && count < limit {
-                    let cp = input.code_unit(*pos) as u32;
-                    if !match_simple_with_modifiers(lhs, cp, modifiers)
-                        && !match_simple_with_modifiers(rhs, cp, modifiers)
-                    {
+                    if !match_simple_with_modifiers(matcher, input.code_unit(*pos) as u32, modifiers) {
                         break;
                     }
                     *pos += 1;
@@ -3644,42 +3727,6 @@ pub(crate) fn match_builtin_class(cp: u32, class: BuiltinCharacterClass, unicode
         BuiltinCharacterClass::Whitespace => is_whitespace(cp),
         BuiltinCharacterClass::NonWhitespace => !is_whitespace(cp),
     }
-}
-
-/// Match a Unicode property considering case closure for ignore-case matching.
-/// <https://tc39.es/ecma262/#sec-maybesimplecasefolding>
-pub(crate) fn match_unicode_property_case_insensitive(cp: u32, name: &str, value: Option<&str>) -> bool {
-    libunicode_rust::character_types::property_matches_case_insensitive(cp, name, value)
-}
-
-/// Check if all case-equivalents of `cp` have the property.
-/// <https://tc39.es/ecma262/#sec-maybesimplecasefolding>
-pub(crate) fn match_unicode_property_all_case_equivalents(cp: u32, name: &str, value: Option<&str>) -> bool {
-    libunicode_rust::character_types::property_all_case_equivalents_match(cp, name, value)
-}
-
-/// Match a Unicode property via FFI to C++ LibUnicode.
-/// - <https://tc39.es/ecma262/#sec-runtime-semantics-unicodematchproperty-p>
-/// - <https://tc39.es/ecma262/#sec-runtime-semantics-unicodematchpropertyvalue-p-v>
-fn match_unicode_property(cp: u32, name: &str, value: Option<&str>) -> bool {
-    libunicode_rust::character_types::property_matches(cp, name, value)
-}
-
-/// Match a Unicode property using a resolved ICU property ID if available,
-/// falling back to string-based lookup.
-/// - <https://tc39.es/ecma262/#sec-runtime-semantics-unicodematchproperty-p>
-/// - <https://tc39.es/ecma262/#sec-runtime-semantics-unicodematchpropertyvalue-p-v>
-#[inline(always)]
-pub(crate) fn match_unicode_property_resolved(
-    cp: u32,
-    name: &str,
-    value: Option<&str>,
-    resolved: Option<&ResolvedProperty>,
-) -> bool {
-    if let Some(r) = resolved {
-        return libunicode_rust::character_types::resolved_property_matches(cp, *r);
-    }
-    match_unicode_property(cp, name, value)
 }
 
 #[cfg(test)]

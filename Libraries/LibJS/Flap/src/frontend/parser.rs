@@ -584,12 +584,12 @@ impl<'a> Parser<'a> {
             Type::U16
         } else if matches!(
             name.as_str(),
-            "EnvironmentShapeCacheIndex" | "ObjectPropertyIteratorCacheIndex" | "TemplateObjectCacheIndex"
+            "ObjectPropertyIteratorCacheIndex" | "TemplateObjectCacheIndex"
         ) {
             Type::U32
         } else if matches!(
             name.as_str(),
-            "ArgumentsKind" | "EnvironmentMode" | "FunctionNamePrefix" | "IteratorHint" | "PutKind"
+            "ArgumentsKind" | "FunctionNamePrefix" | "GetIteratorMode" | "PutKind"
         ) {
             Type::U8
         } else {

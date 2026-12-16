@@ -17,6 +17,7 @@ use crate::ast::SyntaxTree;
 use crate::bytecode::constant::AbstractOperationKind;
 use crate::bytecode::constant::WellKnownSymbolKind;
 use crate::bytecode::executable_data::ConstantValue;
+use crate::bytecode::executable_data::EnvironmentLayout;
 use crate::bytecode::executable_data::ExecutableCacheCounts;
 use crate::bytecode::executable_data::PendingClassBlueprint;
 use crate::bytecode::instruction::typed as op;
@@ -50,8 +51,9 @@ pub struct CodegenContext {
     pub(super) constants: ConstantTable,
     pub(super) names: NameTables,
 
+    pub(super) function_environment_layout: Option<Arc<EnvironmentLayout>>,
+    pub(super) environment_layouts: Vec<Option<Arc<EnvironmentLayout>>>,
     pub(super) environment_coordinate_scope_stack: Vec<EnvironmentCoordinateScope>,
-    pub(super) initialized_locals: Vec<bool>,
     pub(super) annexb_function_names: Vec<Name>,
 
     /// The memo of what `binding_location_for_identifier()` found, by identifier, while `environment_generation` stays.
@@ -66,7 +68,8 @@ impl CodegenContext {
     /// Drops what the last compile left, so that the next one starts from nothing.
     fn clear(&mut self) {
         self.environment_coordinate_scope_stack.clear();
-        self.initialized_locals.clear();
+        self.function_environment_layout = None;
+        self.environment_layouts.clear();
         self.annexb_function_names.clear();
         self.environment_generation = self.environment_generation.wrapping_add(1);
         self.stream.clear();
@@ -326,35 +329,8 @@ impl<'t> Generator<'t> {
     next_cache_method!(next_template_object_cache, template_object);
     next_shared_cache_method!(next_object_shape_cache, object_shape);
     next_cache_method!(next_object_property_iterator_cache, object_property_iterator);
-    next_cache_method!(next_environment_shape_cache, environment_shape);
     next_feedback_slot_method!(next_arith_feedback, arith_feedback);
     next_feedback_slot_method!(next_value_feedback, value_feedback);
     next_feedback_slot_method!(next_call_feedback, call_feedback);
     next_feedback_slot_method!(next_keyed_feedback, keyed_feedback);
-
-    // --- Local variable initialization tracking ---
-
-    #[inline(always)]
-    pub(super) fn is_local_initialized(&self, index: u32) -> bool {
-        self.context
-            .initialized_locals
-            .get(index as usize)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// Whether a local starts out uninitialized. Besides what a declaration binds lexically, that goes for the names of a
-    /// binding pattern of a parameter or a catch clause: initializers in the pattern can read them before they are bound.
-    #[inline(always)]
-    pub(super) fn local_has_temporal_dead_zone(&self, index: u32) -> bool {
-        self.context.scope.is_local_lexical(index)
-    }
-
-    pub(super) fn mark_local_initialized(&mut self, index: u32) {
-        let index = index as usize;
-        if index >= self.context.initialized_locals.len() {
-            self.context.initialized_locals.resize(index + 1, false);
-        }
-        self.context.initialized_locals[index] = true;
-    }
 }

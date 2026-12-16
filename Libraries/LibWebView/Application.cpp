@@ -64,6 +64,7 @@
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionCookies.h>
+#include <LibWebView/ExtensionDownloads.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -965,6 +966,7 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     //     if it had been answered.
     ExtensionPorts::extension_did_unload(uuid);
     WebContentPage::extension_did_unload(uuid);
+    deny_extension_permission_prompts_if([&](auto const& pending) { return pending.extension == extension; });
     // NB: A frame of the extension in a page of another origin stays, and the process that hosts it no longer acts with
     //     the permissions of the extension.
     WebContentClient::for_each_client([&](WebContentClient& client) {
@@ -975,6 +977,7 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     ExtensionWebRequests::extension_did_unload(*extension);
     ExtensionContentScripts::extension_did_unload(*extension);
     ExtensionWebNavigation::extension_did_unload(*extension);
+    ExtensionDownloads::extension_did_unload(uuid);
     for (auto owner_view_id : popups_to_close)
         close_extension_popup(owner_view_id);
     m_extension_registry->unload(*extension);
@@ -1103,6 +1106,151 @@ void Application::show_extension_install_prompt(ExtensionInstallPrompt const& pr
 void Application::show_extension_notice(String const& title, String const& text)
 {
     warnln("{}: {}", title, text);
+}
+
+void Application::show_extension_permission_prompt(ExtensionPermissionPrompt const& prompt)
+{
+    answer_extension_permission_prompt(prompt.request_id, false);
+}
+
+void Application::request_extension_permissions(Extension& extension, WebContentPage& page, Web::HTML::CrossProcessId document_id, u64 request_id, String const& permissions_json)
+{
+    auto reject = [&](StringView error) {
+        page.async_deliver_extension_api_response(document_id, {}, request_id, MUST(String::from_utf8(error)), {});
+    };
+    Optional<ExtensionPermissionPrompt> prompt;
+    if (!m_extension_registry->permission_prompt(extension, permissions_json, prompt)) {
+        reject("The permissions are not valid"sv);
+        return;
+    }
+    if (!prompt.has_value()) {
+        if (!extension_permissions_did_change(extension, permissions_json, "permissions.onAdded"sv)) {
+            reject("The permissions could not be granted"sv);
+            return;
+        }
+        page.async_deliver_extension_api_response(document_id, {}, request_id, {}, "true"_string);
+        return;
+    }
+    // NB: A prompt whose page closed or whose extension stopped since is answered no first, so that it stops no other.
+    deny_extension_permission_prompts_if([](auto const& pending) {
+        return (!pending.page->is_open() && !pending.outlives_its_page()) || !pending.extension->is_loaded();
+    });
+    auto answer_for_testing = m_next_extension_permission_answers_for_testing.take(extension.id());
+    auto is_shown = !answer_for_testing.has_value();
+    // NB: One prompt shows at a time, so that no extension stacks prompts over another, as one asks the user who
+    //     cannot tell which extension asks, and an extension waits for the answer to its prompt before it asks again.
+    auto is_open = any_of(m_pending_extension_permission_prompts, [&](auto const& pending) {
+        return pending.extension->id() == extension.id() || (is_shown && pending.is_shown);
+    });
+    if (is_open) {
+        reject("Another permission prompt is open"sv);
+        return;
+    }
+    prompt->request_id = m_next_extension_permission_prompt_id++;
+    auto* view = page.view_if_exists();
+    m_pending_extension_permission_prompts.append({
+        .prompt_id = prompt->request_id,
+        .extension = extension,
+        .page = page,
+        .document_id = document_id,
+        .request_id = request_id,
+        .permissions_json = permissions_json,
+        .is_shown = is_shown,
+        .is_of_popup = view && extension_popup_with_view(view->view_id()),
+    });
+    if (answer_for_testing == ExtensionPermissionAnswerForTesting::Hold)
+        return;
+    if (answer_for_testing.has_value()) {
+        answer_extension_permission_prompt(prompt->request_id, answer_for_testing == ExtensionPermissionAnswerForTesting::Allow);
+        return;
+    }
+    show_extension_permission_prompt(*prompt);
+}
+
+void Application::answer_extension_permission_prompt(u64 request_id, bool accepted)
+{
+    auto index = m_pending_extension_permission_prompts.find_first_index_if([&](auto const& pending) { return pending.prompt_id == request_id; });
+    if (!index.has_value())
+        return;
+    auto pending = m_pending_extension_permission_prompts.take(*index);
+    // NB: A popup closes as its prompt takes the focus, and the dialog keeps the user from closing it otherwise, so
+    //     the user's answer still applies, as in other browsers. There is no page left to tell.
+    if (!pending.page->is_open() && !pending.outlives_its_page())
+        return;
+    auto respond = [&](Optional<String> error, Optional<String> result) {
+        if (pending.page->is_open())
+            pending.page->async_deliver_extension_api_response(pending.document_id, {}, pending.request_id, move(error), move(result));
+    };
+    // NB: An extension that stopped meanwhile gets nothing, as one that loads again is another one.
+    if (!accepted || !pending.extension->is_loaded()) {
+        respond({}, "false"_string);
+        return;
+    }
+    if (!extension_permissions_did_change(*pending.extension, pending.permissions_json, "permissions.onAdded"sv)) {
+        respond("The permissions could not be granted"_string, {});
+        return;
+    }
+    respond({}, "true"_string);
+}
+
+void Application::deny_extension_permission_prompts_if(Function<bool(PendingExtensionPermissionPrompt const&)> const& condition)
+{
+    Vector<PendingExtensionPermissionPrompt> denied;
+    m_pending_extension_permission_prompts.remove_all_matching([&](auto& pending) {
+        if (!condition(pending))
+            return false;
+        denied.append(move(pending));
+        return true;
+    });
+    for (auto& pending : denied) {
+        if (pending.is_shown)
+            close_extension_permission_prompt(pending.prompt_id);
+        if (pending.page->is_open())
+            pending.page->async_deliver_extension_api_response(pending.document_id, {}, pending.request_id, {}, "false"_string);
+    }
+}
+
+bool Application::remove_extension_permissions(Extension& extension, String const& permissions_json)
+{
+    return extension_permissions_did_change(extension, permissions_json, "permissions.onRemoved"sv);
+}
+
+void Application::answer_next_extension_permission_prompt_for_testing(String extension_id, StringView answer)
+{
+    auto value = ExtensionPermissionAnswerForTesting::Deny;
+    if (answer == "allow"sv)
+        value = ExtensionPermissionAnswerForTesting::Allow;
+    else if (answer == "hold"sv)
+        value = ExtensionPermissionAnswerForTesting::Hold;
+    m_next_extension_permission_answers_for_testing.set(move(extension_id), value);
+}
+
+// NB: The Hub decides with the permissions as they are now from here on. The processes of the extension build the API
+//     of the pages they create from now on with them too, and the open pages hear of the change and rebuild theirs.
+bool Application::extension_permissions_did_change(Extension& extension, String const& permissions_json, StringView event_name)
+{
+    auto changed = m_extension_registry->change_granted_permissions(extension, permissions_json, event_name == "permissions.onAdded"sv);
+    if (changed.is_error())
+        return false;
+    if (changed.value().is_empty())
+        return true;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (client.is_open() && client.hosted_extension() == &extension)
+            client.async_set_hosted_extension(extension.uuid(), extension.api_bootstrap_json());
+        return IterationDecision::Continue;
+    });
+    ExtensionWebRequests::extension_permissions_did_change(extension);
+    extension.schedule_alarms();
+    // NB: Settings that the extension controlled through a permission it gave up go back.
+    extension_settings_may_have_changed();
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/onAdded
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/onRemoved
+    // NB: The pages rebuild their API from the bootstrap, so that their namespaces follow the change.
+    auto arguments = MUST(String::formatted("[{},{}]", changed.value(), extension.api_bootstrap_json()));
+    for (auto is_private : { IsPrivate::No, IsPrivate::Yes }) {
+        WebContentPage::for_each_extension_document(extension, is_private, [&](WebContentPage& page, Web::HTML::CrossProcessId id) { page.async_deliver_extension_event(id, {}, 0, MUST(String::from_utf8(event_name)), arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+    }
+    return true;
 }
 
 void Application::answer_extension_install(u64 request_id, bool accepted)
@@ -2051,6 +2199,15 @@ void Application::update_compositor_display_metadata(Web::CompositorContextId co
     VERIFY(m_compositor_client);
 
     m_compositor_client->async_set_display_metadata(context_id, display_id, sanitized_display_refresh_rate(refresh_rate), high_dynamic_range_headroom);
+}
+
+void Application::notify_compositor_display_refreshed(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval)
+{
+    if (!can_send_compositor_process_ipc(m_compositor_client))
+        return;
+    VERIFY(m_compositor_client);
+
+    m_compositor_client->async_did_refresh_display(display_id, refresh_time, refresh_interval);
 }
 
 void Application::update_compositor_context_visibility(Web::CompositorContextId context_id, Web::HTML::VisibilityState visibility_state)
@@ -3131,6 +3288,44 @@ ErrorOr<void> Application::launch_request_server()
     return {};
 }
 
+// A request of script of an extension's page or worker to a host that the extension has a host permission for uses the
+// cookies of that host as its own pages do, first-party. LibFetch claims same-site status only for a request of script
+// (fetch() or XMLHttpRequest) whose every URL so far its origin may read as its own. The Hub takes that claim only from
+// a process that runs a loaded extension, for a context whose top-level site is the extension's own and that has no
+// cross-site ancestor, and only for a URL that this extension has a host permission for.
+// INTEROP: Other browsers treat every load that an extension starts to such a host as not foreign, also those of
+//          subresources and those after a redirect through other hosts. Those keep the usual cross-site treatment here.
+static void use_cookies_as_extension_with_host_permission(int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext>& partition_context, HTTP::Cookie::SameSiteContext& same_site_context)
+{
+    if (same_site_context.status != HTTP::Cookie::SameSiteStatus::SameSite)
+        return;
+    if (url.scheme() != "http"sv && url.scheme() != "https"sv)
+        return;
+    auto extension = ExtensionWebRequests::extension_of_client(client_id);
+    if (!extension)
+        return;
+
+    auto accept = [&] {
+        if (!extension->is_loaded() || !partition_context.has_value() || partition_context->has_cross_site_ancestor)
+            return false;
+        if (partition_context->top_level_site != URL::Site::serialize_for_partitioning(extension->base_url().origin()))
+            return false;
+        if (!extension->has_host_permission(url))
+            return false;
+        auto site = URL::Site::serialize_for_partitioning(url.origin());
+        if (!site.has_value())
+            return false;
+        partition_context = HTTP::Cookie::PartitionContext { .top_level_site = site.release_value(), .has_cross_site_ancestor = false };
+        return true;
+    };
+    if (accept())
+        return;
+
+    // NB: An HTTP(S) URL is never same-site with the context of an extension's page or worker, so a same-site status
+    //     that the Hub did not take is LibFetch's claim, which then has no effect.
+    same_site_context.status = HTTP::Cookie::SameSiteStatus::CrossSite;
+}
+
 void Application::configure_request_server_control_client(Requests::RequestControlClient& control_client)
 {
     // NB: Each RequestServer counts the IDs of its webRequest decisions from its own start.
@@ -3144,12 +3339,14 @@ void Application::configure_request_server_control_client(Requests::RequestContr
             on_died();
     };
 
-    control_client.on_store_response_cookies_and_hsts_policy = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context, Vector<HTTP::Cookie::ParsedCookie> const& cookies, Optional<HTTP::HSTS::ParsedHSTSPolicy> const& hsts_policy) {
+    control_client.on_store_response_cookies_and_hsts_policy = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, Vector<HTTP::Cookie::ParsedCookie> const& cookies, Optional<HTTP::HSTS::ParsedHSTSPolicy> const& hsts_policy) {
         auto session = the().session_for_request_server_client(client_id);
         if (!session)
             return;
 
+        // NB: The client must be bound to the context that it names before the Hub may give it another one.
         if (the().request_server_client_may_use_cookies_in(client_id, partition_context)) {
+            use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context);
             for (auto const& cookie : cookies)
                 session->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::Http, partition_context, same_site_context);
         }
@@ -3158,12 +3355,14 @@ void Application::configure_request_server_control_client(Requests::RequestContr
             session->hsts_store->store_policy(url.host()->get<String>(), *hsts_policy);
     };
 
-    control_client.on_retrieve_http_cookie = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context) -> String {
+    control_client.on_retrieve_http_cookie = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context) -> String {
         auto session = the().session_for_request_server_client(client_id);
         if (!session)
             return {};
+        // NB: The client must be bound to the context that it names before the Hub may give it another one.
         if (!the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return {};
+        use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context);
         auto& cookie_jar = *session->cookie_jar;
         if constexpr (!REQUESTSERVER_WIRE_DEBUG)
             return cookie_jar.get_cookie(url, HTTP::Cookie::Source::Http, partition_context, same_site_context);

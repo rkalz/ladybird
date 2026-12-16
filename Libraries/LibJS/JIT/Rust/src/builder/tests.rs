@@ -2248,26 +2248,18 @@ pub(crate) mod inlining {
               [[V15]] = Phi ([[V9]], [[V12]])
               EnsureFrameInitialized
               [[V16]] = CallSlowPath Add @16 ([[V6]], [[V15]]) [[[FS1]]]
-              BranchBindingMutable 2 ([[V5]]) -> [[B4]], [[B8]]
-            [[B4]] <- [[B3]]:
               [[V20]] = LoadEnvironmentBinding 2 ([[V5]])
-              BranchTaggedNotEquals ([[V20]], #empty) -> [[B5]], [[B9]]
-            [[B5]] <- [[B4]]:
+              BranchTaggedNotEquals ([[V20]], #empty) -> [[B4]], [[B6]]
+            [[B4]] <- [[B3]]:
               StoreEnvironmentBinding 2 ([[V5]], [[V16]])
-              Jump [[B6]]
-            [[B6]] <- [[B5]], [[B10]]:
               [[V29]] = EmptyToUndefined ([[V16]])
               Return ([[V29]])
             [[B7]] <- [[B1]] cold:
               [[V12]] = CallSlowPath GetGlobal @8 [[[FS0]]]
               Jump [[B3]]
-            [[B8]] <- [[B3]] cold:
-              Jump [[B10]]
-            [[B9]] <- [[B4]] cold:
-              Jump [[B10]]
-            [[B10]] <- [[B8]], [[B9]] cold:
+            [[B6]] <- [[B3]] cold:
               CallSlowPath SetLexicalBinding @22 ([[V16]]) [[[FS2]]]
-              Jump [[B6]]
+              Unreachable
             frame states:
               [[FS0]]: pc 8 at {r5=[[V6]]}
               [[FS1]]: pc 16 after -> r7 {} frame [r7]
@@ -2295,29 +2287,21 @@ pub(crate) mod inlining {
               [[V20]] = Phi ([[V14]], [[V17]])
               PublishFrame
               [[V21]] = CallSlowPath Add @e1:16 ([[V11]], [[V20]]) [[[FS3]]]
-              BranchBindingMutable 2 ([[V10]]) -> [[B5]], [[B10]]
-            [[B5]] <- [[B4]]:
               [[V25]] = LoadEnvironmentBinding 2 ([[V10]])
-              BranchTaggedNotEquals ([[V25]], #empty) -> [[B6]], [[B11]]
-            [[B6]] <- [[B5]]:
+              BranchTaggedNotEquals ([[V25]], #empty) -> [[B5]], [[B10]]
+            [[B5]] <- [[B4]]:
               StoreEnvironmentBinding 2 ([[V10]], [[V21]])
-              Jump [[B7]]
-            [[B7]] <- [[B6]], [[B12]]:
               [[V34]] = EmptyToUndefined ([[V21]])
               Jump [[B8]]
-            [[B8]] <- [[B7]]:
+            [[B8]] <- [[B5]]:
               Return ([[V34]])
             [[B9]] <- [[B2]] cold:
               PublishFrame
               [[V17]] = CallSlowPath GetGlobal @e1:8 [[[FS2]]]
               Jump [[B4]]
             [[B10]] <- [[B4]] cold:
-              Jump [[B12]]
-            [[B11]] <- [[B5]] cold:
-              Jump [[B12]]
-            [[B12]] <- [[B10]], [[B11]] cold:
               CallSlowPath SetLexicalBinding @e1:22 ([[V21]]) [[[FS4]]]
-              Jump [[B7]]
+              Unreachable
             frame states:
               [[FS0]]: pc 1 at {} frame [a0]
               [[FS1]]: pc 1 after -> r5 {}
@@ -2554,7 +2538,7 @@ pub(crate) mod inlining {
         let creates_environment = assemble(|_| {
             vec![
                 Instruction::Enter,
-                Instruction::CreateVariableEnvironment { capacity: 1 },
+                Instruction::CreateVariableEnvironment { dst: r(5), layout: 0 },
                 Instruction::Return { value: a(0) },
             ]
         });
@@ -2805,6 +2789,8 @@ pub(crate) mod inlining {
 }
 
 mod arguments {
+    use libjs_abi::ArgumentsKind;
+
     use super::*;
     use crate::builder::tests::inlining::call;
     use crate::builder::tests::property_access::add_caches;
@@ -2818,9 +2804,11 @@ mod arguments {
     fn create_arguments(mapped: bool) -> Instruction<'static> {
         Instruction::CreateArguments {
             dst: Some(l(0)),
-            kind: u8::from(!mapped),
-            is_immutable: false,
-            creates_parameter_bindings: false,
+            kind: if mapped {
+                ArgumentsKind::Mapped
+            } else {
+                ArgumentsKind::Unmapped
+            } as u8,
         }
     }
 
@@ -2962,6 +2950,7 @@ mod arguments {
             ]
         });
         assert!(build(&writes_argument, |_| {}).contains("Generic CreateArguments"));
+
         let reads_length = |mapped| {
             assemble(move |_| {
                 vec![

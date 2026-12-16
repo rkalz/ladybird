@@ -547,14 +547,12 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         let node = element.style_node_id().expect("a published element has an identity");
         let kind = self.kind_of(main_thread, element);
 
-        let mut has_own_language = false;
-        let mut has_dir_attribute = false;
-        for attribute in element.element_core().expect("the node is an element").attributes() {
-            let local_name = attribute.name().local_name();
-            has_own_language |= units_equal_ascii(local_name.units(), "lang");
-            has_dir_attribute |= units_equal_ascii(local_name.units(), "dir");
-        }
-
+        let core = element.element_core().expect("the node is an element");
+        let has_own_language = core.may_have_lang_attribute()
+            && core
+                .attributes()
+                .iter()
+                .any(|attribute| units_equal_ascii(attribute.name().local_name().units(), "lang"));
         let parent_or_host = element.parent_or_shadow_host().filter(|parent| parent.is_element());
         let parent = element.parent();
         let asks_parent = self.pop_to_parent(parent_or_host);
@@ -638,16 +636,11 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
                 own_language_atom.unwrap_or_default()
             }
         };
-        let has_own_directionality = element_facts::has_own_directionality(main_thread, element) || has_dir_attribute;
-        let own_directionality = if has_own_directionality {
-            directionality::directionality_unless_from_parent(main_thread, element)
-        } else {
-            None
-        };
-        let directionality = own_directionality.unwrap_or_else(|| match inherited {
-            Some(inherited) => inherited.directionality,
+        let directionality = match inherited {
+            Some(inherited) => directionality::directionality_unless_from_parent(main_thread, element)
+                .unwrap_or(inherited.directionality),
             None => directionality::directionality(main_thread, element),
-        });
+        };
         self.published(
             element,
             Inherited {

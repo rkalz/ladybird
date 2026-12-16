@@ -262,6 +262,15 @@ pub struct WebRequestListeners {
     primed: Vec<Listener>,
 }
 
+/// The type of a request as RESOURCE_TYPES names it.
+fn normalized_resource_type(resource_type: &str) -> &str {
+    if RESOURCE_TYPES.contains(&resource_type) {
+        resource_type
+    } else {
+        "other"
+    }
+}
+
 fn origin_of(url: &Url) -> Option<String> {
     let host = url.serialized_host()?;
     Some(match url.port() {
@@ -276,21 +285,52 @@ impl WebRequestListeners {
         if !manifest.permissions.has("webRequest") {
             return None;
         }
-        // NB: The manifest parser left out each host permission that is not a valid match pattern.
-        let host_permissions = MatchPatternSet::parse(manifest.permissions.hosts.iter().map(String::as_str)).ok()?;
-        Some(Self {
-            host_permissions,
-            host_permission_patterns: manifest.permissions.hosts.clone(),
-            may_block: manifest.permissions.has("webRequestBlocking"),
-            may_provide_auth: manifest.permissions.has("webRequestBlocking")
-                || manifest.permissions.has("webRequestAuthProvider"),
-            may_filter_responses: manifest.permissions.has("webRequestBlocking")
-                && (manifest.manifest_version < 3 || manifest.permissions.has("webRequestFilterResponse")),
+        let mut listeners = Self {
+            host_permissions: MatchPatternSet::default(),
+            host_permission_patterns: Vec::new(),
+            may_block: false,
+            may_provide_auth: false,
+            may_filter_responses: false,
             uuid: uuid.to_owned(),
             own_origin: format!("{}://{uuid}", flavor.scheme()),
             listeners: BTreeMap::new(),
             primed: Vec::new(),
-        })
+        };
+        listeners.permissions_did_change(manifest).then_some(listeners)
+    }
+
+    /// Takes the permissions of the manifest as they are now, as after the user granted or took away some, for the
+    /// requests that start from now on. Returns false if the extension may no longer use webRequest.
+    pub fn permissions_did_change(&mut self, manifest: &Manifest) -> bool {
+        let permissions = &manifest.permissions;
+        // NB: The manifest parser left out each host permission that is not a valid match pattern.
+        let Ok(host_permissions) = MatchPatternSet::parse(permissions.hosts.iter().map(String::as_str)) else {
+            return false;
+        };
+        self.host_permissions = host_permissions;
+        self.host_permission_patterns = permissions.hosts.clone();
+        self.may_block = permissions.has("webRequestBlocking");
+        self.may_provide_auth = permissions.has("webRequestBlocking") || permissions.has("webRequestAuthProvider");
+        self.may_filter_responses = permissions.has("webRequestBlocking")
+            && (manifest.manifest_version < 3 || permissions.has("webRequestFilterResponse"));
+        // NB: A listener keeps no more than it would get if it were added now: one that may no longer block only sees
+        //     the requests, and one of the last session that may no longer block holds none.
+        let mut listeners = std::mem::take(&mut self.listeners);
+        for listener in listeners.values_mut().flat_map(BTreeMap::values_mut) {
+            listener.blocking &= self.may_block_event(&listener.event);
+        }
+        self.listeners = listeners;
+        let primed = std::mem::take(&mut self.primed);
+        self.primed = primed
+            .into_iter()
+            .filter(|listener| self.may_block_event(&listener.event))
+            .collect();
+        permissions.has("webRequest")
+    }
+
+    /// Whether the listeners of the event may block requests, and so be waited for.
+    pub fn may_block_event(&self, event: &str) -> bool {
+        self.may_block || (event == "onAuthRequired" && self.may_provide_auth)
     }
 
     /// Runs webRequest.addListener() or webRequest.removeListener() for the document, with its arguments.
@@ -415,7 +455,7 @@ impl WebRequestListeners {
             return Err("The blocking and asyncBlocking options exclude each other".to_owned());
         }
         blocking |= async_blocking;
-        if blocking && !(self.may_block || (event == "onAuthRequired" && self.may_provide_auth)) {
+        if blocking && !self.may_block_event(event) {
             return Err("Blocking listeners need the webRequestBlocking permission".to_owned());
         }
         Ok(Listener {
@@ -572,9 +612,19 @@ impl WebRequestListeners {
                 .is_some_and(|document_url| self.may_see_document(&document_url))
     }
 
-    /// Whether webRequest.filterResponseData() may filter the response to a request to the URL.
-    pub fn may_filter_response(&self, url: &str) -> bool {
-        self.may_filter_responses && parse_url(url).is_some_and(|url| self.host_permissions.grants_host_of(&url))
+    /// Whether webRequest.filterResponseData() may filter the response to the request to the URL, of the type, of the
+    /// document.
+    pub fn may_filter_response(&self, url: &str, resource_type: &str, document_url: Option<&str>) -> bool {
+        // NB: The filter follows the same rule as the listener that attached it, so that both end together.
+        self.may_filter_responses
+            && parse_url(url).is_some_and(|url| {
+                self.host_permissions.grants_host_of(&url)
+                    && self.may_see_request(
+                        &url,
+                        document_url.and_then(parse_url).as_ref(),
+                        normalized_resource_type(resource_type),
+                    )
+            })
     }
 
     /// Stops holding requests for the listeners of the last session. Returns whether it held any.
@@ -593,11 +643,7 @@ impl WebRequestListeners {
         if !self.may_see_requests_for(&url) {
             return false;
         }
-        let resource_type = if RESOURCE_TYPES.contains(&resource_type) {
-            resource_type
-        } else {
-            "other"
-        };
+        let resource_type = normalized_resource_type(resource_type);
         self.primed.iter().any(|listener| {
             listener.event == event
                 && listener.urls.matches(&url)
@@ -670,42 +716,55 @@ impl WebRequestListeners {
         patterns
     }
 
+    /// Whether the extension may see the request to the URL, of the document, of the type as RESOURCE_TYPES names it.
+    fn may_see_request(&self, url: &Url, document_url: Option<&Url>, resource_type: &str) -> bool {
+        if !self.may_see_requests_for(url) {
+            return false;
+        }
+        let Some(document_url) = document_url else {
+            return true;
+        };
+        let is_own_document = origin_of(document_url).as_deref() == Some(self.own_origin.as_str());
+        // Requests of the pages of another extension are its own business.
+        if is_extension_scheme(document_url.scheme()) && !is_own_document {
+            return false;
+        }
+        // INTEROP: An extension sees a request only if it may also see the document that the request is for, as other
+        //          browsers do for requests that are not top-level navigations. A top-level navigation is shown without
+        //          the document that started it.
+        // NB: A request for a file of the extension is its own business whatever document makes it, so that a page
+        //     cannot hide its probes in a document that the extension may not see, such as an about:srcdoc frame.
+        self.may_see_document(document_url)
+            || resource_type == "main_frame"
+            || origin_of(url).as_deref() == Some(self.own_origin.as_str())
+    }
+
+    /// Whether a blocking listener of the extension may still answer the event of a request that waits for it, after
+    /// its permissions changed.
+    pub fn may_block_request(&self, event: &str, url: &str, resource_type: &str, document_url: Option<&str>) -> bool {
+        let Some(url) = parse_url(url) else {
+            return false;
+        };
+        let document_url = document_url.and_then(parse_url);
+        self.may_block_event(event)
+            && self.may_see_request(&url, document_url.as_ref(), normalized_resource_type(resource_type))
+    }
+
     /// The listeners that the event of the request goes to, by document.
     pub fn recipients(&self, event: &str, request: &RequestInfo) -> Vec<Recipient> {
         let Some(url) = parse_url(request.url) else {
             return Vec::new();
         };
-        if !self.may_see_requests_for(&url) {
-            return Vec::new();
-        }
         let document_url = request.document_url.and_then(parse_url);
-        let initiator = document_url.as_ref().and_then(origin_of);
-        let is_own_document = initiator.as_deref() == Some(self.own_origin.as_str());
-        // Requests of the pages of another extension are its own business.
-        if let Some(document_url) = &document_url
-            && is_extension_scheme(document_url.scheme())
-            && !is_own_document
-        {
+        // NB: RequestServer passes on the type that the process of the page names.
+        let resource_type = normalized_resource_type(request.resource_type);
+        if !self.may_see_request(&url, document_url.as_ref(), resource_type) {
             return Vec::new();
         }
-        // NB: RequestServer passes on the type that the process of the page names.
-        let resource_type = if RESOURCE_TYPES.contains(&request.resource_type) {
-            request.resource_type
-        } else {
-            "other"
-        };
-        // INTEROP: An extension sees a request only if it may also see the document that the request is for, as other
-        //          browsers do for requests that are not top-level navigations. A top-level navigation is shown without
-        //          the document that started it.
+        let initiator = document_url.as_ref().and_then(origin_of);
         let may_see_document = document_url
             .as_ref()
             .is_some_and(|document_url| self.may_see_document(document_url));
-        // NB: A request for a file of the extension is its own business whatever document makes it, so that a page
-        //     cannot hide its probes in a document that the extension may not see, such as an about:srcdoc frame.
-        let is_own_file = origin_of(&url).as_deref() == Some(self.own_origin.as_str());
-        if document_url.is_some() && !may_see_document && resource_type != "main_frame" && !is_own_file {
-            return Vec::new();
-        }
 
         let mut details = Map::new();
         details.insert("requestId".to_owned(), json!(request.web_request_id.to_string()));
@@ -1066,9 +1125,26 @@ mod tests {
     #[test]
     fn response_filters_need_blocking_and_the_host_permission() {
         let url = "https://a.org/x.js";
-        assert!(listeners(&["webRequest", "webRequestBlocking", "*://a.org/*"]).may_filter_response(url));
-        assert!(!listeners(&["webRequest", "*://a.org/*"]).may_filter_response(url));
-        assert!(!listeners(&["webRequest", "webRequestBlocking", "*://b.org/*"]).may_filter_response(url));
+        assert!(
+            listeners(&["webRequest", "webRequestBlocking", "*://a.org/*"]).may_filter_response(
+                url,
+                "xmlhttprequest",
+                None
+            )
+        );
+        assert!(!listeners(&["webRequest", "*://a.org/*"]).may_filter_response(url, "xmlhttprequest", None));
+        // NB: The document of the request must be one that the extension may see, as for its listeners.
+        let blocking = listeners(&["webRequest", "webRequestBlocking", "*://a.org/*"]);
+        assert!(blocking.may_filter_response(url, "xmlhttprequest", Some("https://a.org/page")));
+        assert!(!blocking.may_filter_response(url, "xmlhttprequest", Some("https://c.org/page")));
+        assert!(blocking.may_filter_response(url, "main_frame", Some("https://c.org/page")));
+        assert!(
+            !listeners(&["webRequest", "webRequestBlocking", "*://b.org/*"]).may_filter_response(
+                url,
+                "xmlhttprequest",
+                None
+            )
+        );
 
         let mv3 = |permissions: &[&str]| {
             let mut manifest = Manifest::default();
@@ -1077,8 +1153,14 @@ mod tests {
             manifest.permissions.hosts.push("<all_urls>".to_owned());
             WebRequestListeners::new(&manifest, ExtensionFlavor::Firefox, UUID).unwrap()
         };
-        assert!(!mv3(&["webRequest", "webRequestBlocking"]).may_filter_response(url));
-        assert!(mv3(&["webRequest", "webRequestBlocking", "webRequestFilterResponse"]).may_filter_response(url));
+        assert!(!mv3(&["webRequest", "webRequestBlocking"]).may_filter_response(url, "xmlhttprequest", None));
+        assert!(
+            mv3(&["webRequest", "webRequestBlocking", "webRequestFilterResponse"]).may_filter_response(
+                url,
+                "xmlhttprequest",
+                None
+            )
+        );
     }
 
     fn add(listeners: &mut WebRequestListeners, arguments: &str) -> Result<(), String> {
@@ -1485,6 +1567,40 @@ mod tests {
             parse(r#"{"responseHeaders":[[]]}"#, "onBeforeSendHeaders").headers,
             None
         );
+    }
+
+    #[test]
+    fn listeners_stop_blocking_with_the_permission() {
+        let mut manifest = Manifest::default();
+        manifest.permissions.api = vec![
+            "webRequest".to_owned(),
+            "webRequestBlocking".to_owned(),
+            "webRequestAuthProvider".to_owned(),
+        ];
+        manifest.permissions.hosts = vec!["<all_urls>".to_owned()];
+        let mut listeners = WebRequestListeners::new(&manifest, ExtensionFlavor::Firefox, UUID).unwrap();
+        for arguments in [
+            json!(["onBeforeRequest", 1, { "urls": ["<all_urls>"] }, ["blocking"]]),
+            json!(["onAuthRequired", 2, { "urls": ["<all_urls>"] }, ["blocking"]]),
+        ] {
+            let Value::Array(arguments) = arguments else {
+                unreachable!()
+            };
+            listeners.handle(DOCUMENT, "addListener", &arguments).unwrap();
+        }
+        let recorded = listeners.blocking_listeners_of(DOCUMENT);
+        listeners.prime(&recorded);
+        manifest.permissions.api.retain(|name| name != "webRequestBlocking");
+        assert!(listeners.permissions_did_change(&manifest));
+        assert!(!listeners.may_block_event("onBeforeRequest"));
+        assert!(listeners.may_block_event("onAuthRequired"));
+        assert!(listeners.blocking_listeners_of(DOCUMENT).contains("onAuthRequired"));
+        assert!(!listeners.blocking_listeners_of(DOCUMENT).contains("onBeforeRequest"));
+        assert!(!listeners.holds_at_start("onBeforeRequest", "https://a.org/", "script"));
+        manifest.permissions.api.retain(|name| name != "webRequestAuthProvider");
+        assert!(listeners.permissions_did_change(&manifest));
+        assert_eq!(listeners.blocking_listeners_of(DOCUMENT), "[]");
+        assert!(!listeners.clear_primed());
     }
 
     #[test]

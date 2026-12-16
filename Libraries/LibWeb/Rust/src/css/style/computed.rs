@@ -238,6 +238,40 @@ impl<'a> ViewLonghands<'a> {
             .map(crate::css::animated_overlay::FfiAnimatedOverlayEntry::value_handle)
     }
 
+    /// The packed values a group build reads, with the winning entries of the overlay applied.
+    pub(crate) fn style_bits(
+        self,
+        overlay: Option<&crate::css::animated_overlay::AnimatedOverlay>,
+    ) -> crate::css::computed_value_types::StyleBits {
+        use crate::css::computed_value_types::StyleBits;
+        use crate::css::computed_values::StyleBitField;
+
+        // A derived record keeps its source's longhands but has its own effective zoom.
+        let mut bits = self.0.value_groups().style_bits();
+        bits.inherited.effective_zoom_bits = self.effective_zoom().to_bits();
+        if let Some(overlay) = overlay {
+            for entry in overlay.entries() {
+                if let Some(field) = StyleBitField::of(entry.property)
+                    && crate::css::animated_overlay::overlay_wins(entry, self.is_important(entry.property))
+                {
+                    let value = entry.value_handle();
+                    bits = match value.optional_data() {
+                        Some(_) => bits.with_value(field, value),
+                        None => bits.with(field, StyleBits::INITIAL.get(field)),
+                    };
+                }
+            }
+        }
+        debug_assert_eq!(
+            bits,
+            StyleBits::of_values(
+                |property| self.effective_value(overlay, property),
+                self.effective_zoom()
+            )
+        );
+        bits
+    }
+
     /// The value of `property` as specified: its recorded specified value where the computation did
     /// not evaluate it, else its computed value.
     pub(crate) fn specified_value(self, property: u16) -> Option<&'a RetainedStyleValueData> {
@@ -1708,6 +1742,15 @@ impl ComputedGroupSets {
         Some(self.final_style_record(row.installed?, row.installed_overlay_slot))
     }
 
+    /// Look up the element's pseudo-elements once for both the built-in and the named
+    /// highlights. Like pseudo_style_record_of(), count only rows with an installed record.
+    pub(super) fn has_highlight_style(&self, node: StyleNodeID) -> bool {
+        self.pseudo_rows(node).iter().any(|row| {
+            row.installed.is_some()
+                && (!row.highlight_name.is_none() || super::pipeline::HIGHLIGHT_KINDS.contains(&row.kind))
+        })
+    }
+
     pub(super) fn custom_highlight_records(
         &self,
         node: StyleNodeID,
@@ -2001,6 +2044,34 @@ mod tests {
     }
 
     #[test]
+    fn overlay_bits_use_the_source_longhands_and_the_derived_zoom() {
+        use crate::css::animated_overlay::AnimatedOverlay;
+        use crate::css::computed_values::StyleBitField;
+        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+
+        let original = initial_record();
+        let base = original.payloads.style_bits();
+        let mut adjusted = base.with(StyleBitField::Visibility, 1);
+        adjusted.inherited.effective_zoom_bits = 1.5_f32.to_bits();
+        let payloads = original.payloads.clone().with_style_bits(adjusted);
+        let derived = super::super::pipeline::Record::derived(&original, &payloads);
+        let values = ViewLonghands::of_record(&derived);
+        let mut expected = base;
+        expected.inherited.effective_zoom_bits = adjusted.inherited.effective_zoom_bits;
+        assert_eq!(values.style_bits(None), expected);
+
+        let mut overlay = AnimatedOverlay::default();
+        for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
+            let Some(field) = StyleBitField::of(property) else {
+                continue;
+            };
+            expected = expected.with(field, u8::from(base.get(field) == 0));
+            overlay.set_owned(property, expected.value(field).clone(), false, false);
+            assert_eq!(values.style_bits(Some(&overlay)), expected);
+        }
+    }
+
+    #[test]
     fn skipping_a_longhand_requires_sharing_its_value_in_every_flow() {
         use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
         use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT, map_logical_alias_to_physical};
@@ -2117,6 +2188,31 @@ mod tests {
             false,
         )
         .expect("the target holds a record")
+    }
+
+    #[test]
+    fn only_installed_highlights_count_towards_an_elements_highlight_styles() {
+        use super::super::pipeline::{HIGHLIGHT_KINDS, PseudoElementTarget};
+        use super::super::publication::pseudo_kind::BEFORE;
+
+        let mut sets = ComputedGroupSets::default();
+        let node = StyleNodeID::element(1);
+        let record = assign(&mut sets, ComputedStyleTarget::new(node, BEFORE), 0, 0);
+        assert!(!sets.has_highlight_style(node));
+
+        let named = PseudoElementTarget::custom_highlight(super::StyleAtomID(7));
+        for target in HIGHLIGHT_KINDS
+            .map(PseudoElementTarget::of_kind)
+            .into_iter()
+            .chain([named])
+        {
+            sets.ensure_pseudo_row(node, target);
+            assert!(!sets.has_highlight_style(node));
+            sets.assign_installed_pseudo_record_of(node, target, record);
+            assert!(sets.has_highlight_style(node));
+            assert_eq!(sets.remove_pseudo_of(node, target), Some(record));
+            assert!(!sets.has_highlight_style(node));
+        }
     }
 
     #[test]

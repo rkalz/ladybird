@@ -2402,27 +2402,16 @@ impl<'context> InlineFormattingContext<'context> {
         block_offset: CssPixels,
         line_block_size: CssPixels,
     ) -> AvailableSize {
-        if !matches!(self.input.available_space.inline_size, AvailableSize::Definite(_)) {
+        let AvailableSize::Definite(width) = self.input.available_space.inline_size else {
             return self.input.available_space.inline_size;
-        }
-        let intrusions = self.intrusion_by_floats_into_containing_block(block_offset, block_offset + line_block_size);
-        AvailableSize::definite(
-            self.input.available_space.inline_size.to_px_or_zero() - intrusions.left - intrusions.right,
-        )
+        };
+        self.intrusion_by_floats_into_containing_block(block_offset, block_offset + line_block_size)
+            .space_left_in(width)
     }
 
     pub(crate) fn any_floats_intrude_in_block_range(&self, block_start: CssPixels, block_end: CssPixels) -> bool {
-        let intrusions = self.intrusion_by_floats_into_containing_block(block_start, block_end);
-        intrusions.left > CssPixels::default() || intrusions.right > CssPixels::default()
-    }
-
-    pub(crate) fn can_fit_new_line_at_block_offset(&self, block_offset: CssPixels, line_block_size: CssPixels) -> bool {
-        if !matches!(self.input.available_space.inline_size, AvailableSize::Definite(_)) {
-            return true;
-        }
-        self.available_space_for_line(block_offset, line_block_size)
-            .to_px_or_zero()
-            > CssPixels::default()
+        self.intrusion_by_floats_into_containing_block(block_start, block_end)
+            .intrudes()
     }
 
     pub(crate) fn next_float_band_block_start_after(&self, block_offset: CssPixels) -> Option<CssPixels> {
@@ -2789,16 +2778,16 @@ impl<'context> InlineFormattingContext<'context> {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn text_item_wrap_opportunity(
+    fn text_item_wrap_opportunity<Sequence>(
         &self,
         prepared: &prepared_inline_content::PreparedInlineContent,
         item: &inline_level_iterator::Item,
         style: StyleValues<'_>,
         is_whitespace: bool,
-        remaining_items: &[inline_level_iterator::Item],
+        whitespace_sequence: impl FnOnce() -> Option<Sequence>,
         line_ends_in_whitespace: impl FnOnce() -> bool,
         can_break_after_previous_overflow_item: bool,
-    ) -> TextItemWrapOpportunity {
+    ) -> TextItemWrapOpportunity<Sequence> {
         if style.text_wrap_mode() != text_wrap_mode::WRAP || item.continues_grapheme(prepared) {
             return TextItemWrapOpportunity::None;
         }
@@ -2813,11 +2802,10 @@ impl<'context> InlineFormattingContext<'context> {
                     TextItemWrapOpportunity::None
                 };
             }
-            return inline_level_iterator::whitespace_and_sequence_inline_size(self, prepared, item, remaining_items)
-                .map_or(
-                    TextItemWrapOpportunity::None,
-                    TextItemWrapOpportunity::BeforeWhitespaceSequence,
-                );
+            return whitespace_sequence().map_or(
+                TextItemWrapOpportunity::None,
+                TextItemWrapOpportunity::BeforeWhitespaceSequence,
+            );
         }
         if item.can_break_before || line_ends_in_whitespace() {
             TextItemWrapOpportunity::BeforeText
@@ -3578,8 +3566,14 @@ impl<'context> InlineFormattingContext<'context> {
                 })
             };
 
-            // Carry the leading edges past floats.
-            if item.type_ != inline_level_iterator::ItemType::FloatingElement {
+            // Carry the leading edges past floats. Usually no preceding item left any
+            // edges to transfer. Bidi edges can remain even when the start sides are zero.
+            if item.type_ != inline_level_iterator::ItemType::FloatingElement
+                && (has_leading_edges
+                    || item_state.leading_right_to_left_end_margin != CssPixels::default()
+                    || item_state.bidi_leading_edges_on_left != CssPixels::default()
+                    || !item_state.bidi_leading_box_edges.is_empty())
+            {
                 item.margin_start += std::mem::take(&mut item_state.leading_margin);
                 item.border_start += std::mem::take(&mut item_state.leading_border);
                 item.padding_start += std::mem::take(&mut item_state.leading_padding);
@@ -3855,7 +3849,14 @@ impl<'context> InlineFormattingContext<'context> {
                             &item,
                             style,
                             is_whitespace,
-                            iterator.items(),
+                            || {
+                                inline_level_iterator::whitespace_and_sequence_inline_size(
+                                    self,
+                                    iterator.prepared_content(),
+                                    &item,
+                                    iterator.items(),
+                                )
+                            },
                             line_ends_in_whitespace,
                             can_break_after_previous_overflow_item,
                         );
@@ -5021,6 +5022,16 @@ pub(crate) struct SpaceUsedByFloats {
     pub right: CssPixels,
 }
 
+impl SpaceUsedByFloats {
+    pub(super) fn intrudes(self) -> bool {
+        self.left > CssPixels::default() || self.right > CssPixels::default()
+    }
+
+    pub(super) fn space_left_in(self, width: CssPixels) -> AvailableSize {
+        AvailableSize::definite(width - self.left - self.right)
+    }
+}
+
 fn breaks_between_graphemes(style: StyleValues<'_>) -> bool {
     style.overflow_wrap() == overflow_wrap::ANYWHERE || style.word_break() == word_break::BREAK_WORD
 }
@@ -5277,6 +5288,9 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
             return;
         }
         let remaining_items = &items[index + 1..];
+        let whitespace_sequence = || {
+            inline_level_iterator::can_break_before_whitespace(context, prepared, item, remaining_items).then_some(())
+        };
         let previous_text_item_breaks_between_graphemes =
             std::mem::take(&mut self.previous_text_item_breaks_between_graphemes);
         if item.is_collapsible_whitespace
@@ -5292,7 +5306,7 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
                         item,
                         *text_style.expect("a text item has a style"),
                         true,
-                        remaining_items,
+                        whitespace_sequence,
                         || line_is_empty_or_ends_in_whitespace,
                         false,
                     ),
@@ -5414,7 +5428,7 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
                             item,
                             style,
                             is_whitespace,
-                            remaining_items,
+                            whitespace_sequence,
                             || {
                                 self.lines.is_empty_or_ends_in_whitespace_that_wraps()
                                     || can_break_after_previous_grapheme_broken_item
@@ -5586,9 +5600,9 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextItemWrapOpportunity {
+enum TextItemWrapOpportunity<Sequence> {
     None,
-    BeforeWhitespaceSequence(CssPixels),
+    BeforeWhitespaceSequence(Sequence),
     BeforeText,
     AfterOverflowBreakableText,
 }

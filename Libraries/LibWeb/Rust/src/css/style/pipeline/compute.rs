@@ -519,18 +519,17 @@ impl RetainedState {
                             }
                         )
                 }));
-        let mut plain_dependencies = (can_take_plain_values && !may_revert_native_appearance).then_some(0_u32);
+        let try_plain_winners = can_take_plain_values && !may_revert_native_appearance;
+        let mut plain_dependencies = 0_u32;
+        let plain_winners = if try_plain_winners { winners } else { &[] };
         let mut plain_block = None;
         for &Winner {
             property,
             source,
             index,
             ..
-        } in winners
+        } in plain_winners
         {
-            let Some(dependencies) = plain_dependencies else {
-                break;
-            };
             // NB: A block's winners come one after another.
             if plain_block.is_none_or(|(held, _)| held != source) {
                 plain_block = Some((
@@ -557,7 +556,6 @@ impl RetainedState {
                 || declaration.operator() != CascadeOperator::Declared
                 || is_quirk_inherit(property, written)
             {
-                plain_dependencies = None;
                 break;
             }
             let prepared = checks.dependencies();
@@ -573,39 +571,44 @@ impl RetainedState {
             ));
             decided.direct_inheritance.push((property, false));
             decided.reads.environment_reads |= property_environment_reads(property);
-            plain_dependencies = Some(dependencies | (prepared & winner_store::DEPENDENCY_BITS));
+            plain_dependencies |= prepared & winner_store::DEPENDENCY_BITS;
         }
-        if plain_dependencies.is_none() {
-            decided.easy.clear();
-            decided.direct_inheritance.clear();
-            decided.reads.environment_reads = StyleEnvironment::default();
-        }
-        if let Some(dependencies) = plain_dependencies {
-            let dependencies = winner_store::unpack_dependencies(dependencies);
+        let plain_count = decided.easy.len();
+        let is_plain = try_plain_winners && plain_count == winners.len();
+        if plain_count != 0 {
+            let dependencies = winner_store::unpack_dependencies(plain_dependencies);
             decided.reads.reads_root_font = dependencies.root_font_reads;
             decided.reads.reads_font_metric_lengths = dependencies.font_metric_relative_length;
             decided.reads.reads_own_font_metric_lengths = dependencies.font_metric_relative_length;
             decided.reads.environment_reads |= dependency_environment_reads(dependencies);
+            if !is_plain {
+                // Keep the winners we already classified. None substituted or rolled back, so
+                // only the remaining winners can change the cascade. A later zoom can make the
+                // unzoomed computation inapplicable even for a value in this prefix.
+                decided.deciding.extend_from_slice(&winners[..plain_count]);
+                decided.substituted.resize_with(plain_count, || None);
+                for (_, _, _, known) in decided.easy.iter_mut() {
+                    *known = Default::default();
+                }
+            }
         }
-        let is_plain = plain_dependencies.is_some();
         // NB: A winner decides as it is classified, in the order of the winners, until one rolls back.
         let rolls_back = may_revert_native_appearance
-            || !is_plain
-                && winners.iter().any(|&winner| {
-                    let classified = self.classify_winner(
-                        &element_declarations,
-                        custom_properties,
-                        winner.property,
-                        winner.source,
-                        winner.index,
-                        quirks_color,
-                    );
-                    let rolls_back = classified.rolls_back();
-                    if !rolls_back {
-                        decided.take(winner, classified, &defaulting);
-                    }
-                    rolls_back
-                });
+            || winners[plain_count..].iter().any(|&winner| {
+                let classified = self.classify_winner(
+                    &element_declarations,
+                    custom_properties,
+                    winner.property,
+                    winner.source,
+                    winner.index,
+                    quirks_color,
+                );
+                let rolls_back = classified.rolls_back();
+                if !rolls_back {
+                    decided.take(winner, classified, &defaulting);
+                }
+                rolls_back
+            });
         if rolls_back {
             self.decide_rolling_back(
                 &mut decided,
@@ -821,11 +824,10 @@ impl RetainedState {
             initial.dependency_flags,
         );
         match overrides_of_seed {
-            Some(overrides) => writer.inherit(seeds[1], overrides.into_iter()),
+            Some(overrides) => writer.inherit(overrides.into_iter()),
             None => {
                 let parent_longhands = parent_longhands.expect("the style engine answers every row");
                 writer.inherit(
-                    seeds[1],
                     crate::css::computed_values::GroupValueLayout::inherited_longhands()
                         .filter_map(|property| Some((property, parent_longhands.handle(property)?.clone())))
                         .chain(parent_longhands.inherited_overrides(parent_overlay)),
@@ -1138,7 +1140,7 @@ impl RetainedState {
         let mut assembled: smallvec::SmallVec<[GroupLookup<'_>; 4]> = smallvec::SmallVec::new();
         let group_inputs = GroupCache::inputs(&values, color_inputs.0, &length);
         // The groups the cache had, which hold the element's values.
-        let mut found_holding = 0_u32;
+        let mut holding = 0_u32;
         let mut payloads = [std::ptr::null(); group_index::COUNT];
         let mut borrowed = crate::css::computed_values::BorrowedGroups::default();
         for (group, payload) in payloads.iter_mut().enumerate() {
@@ -1182,7 +1184,7 @@ impl RetainedState {
                     },
                     Some(payload) => {
                         crate::css::computed_values::retain_group_payload(group, payload);
-                        found_holding |= 1 << group;
+                        holding |= 1 << group;
                         payload
                     }
                     None => {
@@ -1218,16 +1220,20 @@ impl RetainedState {
                     true => parent_payload,
                     false => initial_payloads[group],
                 };
-                match values.hold_the_seed(group, shared) && borrowed.note_if_of_a_set(group) {
-                    true => {}
-                    false => crate::css::computed_values::retain_group_payload(group, shared),
+                // A shared group that holds its own seed already has the values that put_into would put in it.
+                let holds_seed = values.hold_the_seed(group, shared);
+                if holds_seed {
+                    holding |= 1 << group;
+                }
+                if !holds_seed || !borrowed.note_if_of_a_set(group) {
+                    crate::css::computed_values::retain_group_payload(group, shared);
                 }
                 shared
             };
         }
         // SAFETY: Each payload is a live payload of its group holding a reference for the element,
         //         but the borrowed ones, whose values are the very values the element holds.
-        unsafe { values.put_into(&mut payloads, found_holding) };
+        unsafe { values.put_into(&mut payloads, holding) };
         if self.process_style.verifies_reads {
             Self::verify_value_built_groups(
                 &values,
@@ -1871,9 +1877,12 @@ impl RetainedState {
         let prepared = checks.dependencies();
         let dependencies =
             (prepared & winner_store::DEPENDENCIES_COMPUTED != 0).then(|| winner_store::unpack_dependencies(prepared));
-        let computation = match value
-            .optional_data()
-            .is_some_and(|data| crate::css::style_compute::value_computes_directly(property, data, dependencies))
+        // A plain declaration has already passed value_computes_directly() when its
+        // written value was prepared, even if another winner needs a full computation.
+        let computation = match checks.is_plain()
+            || value
+                .optional_data()
+                .is_some_and(|data| crate::css::style_compute::value_computes_directly(property, data, dependencies))
         {
             true => WinnerComputation::Direct(dependencies),
             false => WinnerComputation::Full,
@@ -2550,10 +2559,8 @@ impl<'a> DecidedWinners<'_, 'a> {
         let ClassifiedWinner {
             value,
             computation,
-            reads,
+            mut reads,
         } = classified;
-        let mut custom_properties = reads.custom_properties;
-        self.reads.custom_property_reads.append(&mut custom_properties);
         self.reads.reads_unnamed_custom_properties |= reads.unnamed_custom_properties;
         self.reads.substitution_reads |= reads.substitution;
         let property = winner.property;
@@ -2579,6 +2586,14 @@ impl<'a> DecidedWinners<'_, 'a> {
             self.reads.reads_parent_font_metric_lengths |= is_font_size || line_height_reads;
         }
         self.reads.environment_reads |= reads.environment | property_environment_reads(property);
+        // The first winner that reads custom properties already owns a list we can keep.
+        if !reads.custom_properties.is_empty() {
+            if self.reads.custom_property_reads.is_empty() {
+                self.reads.custom_property_reads = reads.custom_properties;
+            } else {
+                self.reads.custom_property_reads.append(&mut reads.custom_properties);
+            }
+        }
         let written = value.value();
         // https://drafts.csswg.org/css-cascade-5/#defaulting-keywords
         // A CSS-wide keyword's computed value is the initial value or the parent's computed

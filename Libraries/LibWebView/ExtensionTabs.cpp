@@ -1046,6 +1046,18 @@ static void when_ready(ViewImplementation& view, bool needs_activation, Function
     awaited_tabs().append({ view.make_weak_ptr(), needs_activation, move(callback) });
 }
 
+void when_tab_placed(u64 tab_id, Function<void(ViewImplementation const*)> callback)
+{
+    auto view = ViewImplementation::find_view_by_id(tab_id);
+    if (!view.has_value() || !is_tab(*view)) {
+        callback(nullptr);
+        return;
+    }
+    when_ready(*view, false, [callback = move(callback)](ViewImplementation const& view) {
+        callback(placement_of(view).has_value() ? &view : nullptr);
+    });
+}
+
 void view_did_become_active(ViewImplementation const& view)
 {
     if (s_an_extension_is_loaded)
@@ -1588,6 +1600,23 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
             reject("The search could not be made"_string);
             return;
         }
+        // NB: The new window opens as windows.create() opens one.
+        if (action.window_key != 0) {
+            WindowRequest request;
+            request.kind = WindowRequest::Kind::OpenWindow;
+            request.focused = true;
+            request.urls.append(url.release_value());
+            send_window_request(action.window_key, move(request), [call](Optional<String> error, Optional<u64> new_window_key) {
+                if (!error.has_value() && !new_window_key.has_value())
+                    error = "The window could not be opened"_string;
+                call.respond(move(error));
+            });
+            return;
+        }
+        if (action.opens_window && has_ui()) {
+            reject("The browser cannot open such a window"_string);
+            return;
+        }
         auto view = action.tab_id != 0 ? Optional<ViewImplementation&> { *view_of_tab(action.tab_id) }
             : sender_view.has_value()  ? sender_view->open_blank_new_tab_for_extension(Web::HTML::ActivateTab::Yes)
                                        : Optional<ViewImplementation&> {};
@@ -1597,6 +1626,25 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
         }
         view->load_from_browser_ui(*url);
         resolve({});
+        return;
+    }
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/get
+    // NB: The query URLs of the engines are not given out, as in other browsers.
+    case ExtensionTabsAction::Kind::ListSearchEngines: {
+        auto const& settings = Application::settings();
+        auto default_engine = settings.search_engine_settings().engine;
+        JsonArray engines;
+        auto append = [&](SearchEngine const& engine) {
+            JsonObject object;
+            object.set("name"sv, engine.name);
+            object.set("isDefault"sv, default_engine.has_value() && default_engine->name == engine.name);
+            engines.must_append(move(object));
+        };
+        for (auto const& engine : builtin_search_engines())
+            append(engine);
+        for (auto const& engine : settings.custom_search_engines())
+            append(engine);
+        resolve(engines.serialized());
         return;
     }
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/update
@@ -1698,6 +1746,7 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
             if (action.tab_id != 0)
                 request.view_id = action.tab_id;
             request.urls = move(action.urls);
+            request.extension_name = extension.name();
             break;
         case ExtensionTabsAction::Kind::ChangeWindow:
             request.kind = WindowRequest::Kind::ChangeWindow;
