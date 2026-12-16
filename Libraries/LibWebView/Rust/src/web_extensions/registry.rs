@@ -18,9 +18,10 @@ use super::browser_settings;
 use super::extension_files::{ExtensionFiles, FileReader, OpenError, ResolvedFile};
 use super::extension_uuids::{ExtensionUuids, UuidError, generate_uuid, is_valid_uuid};
 use super::installed::{self, InstallPrompt, InstalledExtension, InstalledExtensions};
-use super::manifest::{self, Background, ContentScriptEntry, Manifest, ManifestError};
+use super::manifest::{self, Background, ContentScriptEntry, Manifest, ManifestError, Permissions};
 use super::messages::{LocalizedMessages, MessageCatalog, locale_fallback_chain};
 use super::permission_text::{Grants, PermissionGroup, describe_grants};
+use super::permissions;
 use super::resource_path::{self, ResourcePathError};
 use super::storage;
 use super::toolbar_pins::ToolbarPins;
@@ -260,6 +261,8 @@ pub struct Extension {
     pub manifest_json: Map<String, Value>,
     pub messages: LocalizedMessages,
     pub content_scripts: Vec<ContentScript>,
+    /// The file of user_scripts.api_script, read with the files of the content scripts.
+    pub user_script_api_script: Option<ContentScriptFile>,
     web_accessible_resources: WebAccessibleResources,
     display_name: String,
     /// Whether the profile had no UUID for the extension before it loaded, as for an extension that was just installed,
@@ -268,6 +271,8 @@ pub struct Extension {
     /// The version that ran before, if the version of the extension changed since it was last told of its install or
     /// update.
     pub previous_version: Option<String>,
+    /// The optional permissions that the user granted the extension, which `manifest.permissions` has too.
+    pub granted_optional_permissions: Permissions,
 }
 
 // Where an extension loaded from, and the ID that it was given, if any, so that it can load again from there.
@@ -553,9 +558,26 @@ impl Extension {
                             path: path.clone(),
                         });
                     }
-                    content_script_files.push((index, kind, key, path, resource));
+                    content_script_files.push((Some(index), kind, key, path, resource));
                 }
             }
+        }
+        // NB: The API script of the user scripts goes into documents as content scripts do, so it counts with them.
+        let api_script_key = "user_scripts.api_script";
+        if let Some(path) = manifest
+            .user_scripts
+            .as_ref()
+            .and_then(|user_scripts| user_scripts.api_script.as_ref())
+        {
+            let resource = resolve_file(&files, path, api_script_key)?;
+            total_length = total_length.saturating_add(resource.reader.length());
+            if total_length > MAX_CONTENT_SCRIPT_BYTES {
+                return Err(LoadError::ContentScriptsTooLarge {
+                    key: api_script_key.to_owned(),
+                    path: path.clone(),
+                });
+            }
+            content_script_files.push((None, "js", api_script_key.to_owned(), path, resource));
         }
         let mut content_scripts: Vec<ContentScript> = manifest
             .content_scripts
@@ -566,6 +588,7 @@ impl Extension {
                 css: Vec::new(),
             })
             .collect();
+        let mut user_script_api_script = None;
         let mut total_length = 0u64;
         for (index, kind, key, path, resource) in content_script_files {
             let contents = read_text(&resource, path, &key)?;
@@ -580,6 +603,10 @@ impl Extension {
             let file = ContentScriptFile {
                 path: url_path_of(path).unwrap_or_default().trim_start_matches('/').to_owned(),
                 contents,
+            };
+            let Some(index) = index else {
+                user_script_api_script = Some(file);
+                continue;
             };
             let script = &mut content_scripts[index];
             if kind == "js" {
@@ -641,10 +668,12 @@ impl Extension {
             manifest_json,
             messages,
             content_scripts,
+            user_script_api_script,
             web_accessible_resources,
             display_name,
             is_new_to_profile,
             previous_version,
+            granted_optional_permissions: Permissions::default(),
         })
     }
 
@@ -795,6 +824,9 @@ pub struct ExtensionRegistry {
     install_generations: HashMap<String, u64>,
     /// The origins of the UUIDs that were forgotten, whose site data the browser is still to delete.
     forgotten_origins: Vec<String>,
+    /// The optional permissions that the user granted extensions that are not installed, by ID, which are kept for as
+    /// long as the browser runs.
+    session_grants: HashMap<String, Permissions>,
 }
 
 #[derive(Debug)]
@@ -931,6 +963,27 @@ fn forget_with(
     Ok(unpinned.is_some() || forgotten.is_some())
 }
 
+/// The permissions of the extension without the optional ones that it was granted.
+fn required_permissions(extension: &Extension) -> Permissions {
+    let mut required = extension.manifest.permissions.clone();
+    permissions::take_away(&mut required, &extension.granted_optional_permissions);
+    required
+}
+
+/// Grants the extension that just loaded those of the stored optional permissions that it may still have. Returns
+/// whether some of them were left out.
+fn grant_stored_permissions(extension: &mut Extension, stored: &Permissions) -> bool {
+    let granted = permissions::grantable(
+        stored,
+        &extension.manifest.optional_permissions,
+        &extension.manifest.permissions,
+    );
+    let is_changed = granted != *stored;
+    permissions::add(&mut extension.manifest.permissions, &granted);
+    extension.granted_optional_permissions = granted;
+    is_changed
+}
+
 impl ExtensionRegistry {
     pub fn new(uuids_path: Option<&Path>, ui_locale: &str) -> Self {
         let extensions_directory = uuids_path.and_then(Path::parent);
@@ -955,6 +1008,7 @@ impl ExtensionRegistry {
             installed_grants: RefCell::new(HashMap::new()),
             install_generations: HashMap::new(),
             forgotten_origins: Vec::new(),
+            session_grants: HashMap::new(),
         }
     }
 
@@ -1022,8 +1076,19 @@ impl ExtensionRegistry {
                 given_id: Some(id.to_owned()),
             },
         };
+        let is_installed = matches!(source, LoadSource::Installed);
         self.load_sources.insert(extension.id.clone(), source);
         browser_settings::did_load(&extension.id);
+        let mut extension = extension;
+        if !is_installed {
+            let granted = self.session_grants.get(&extension.id).cloned().unwrap_or_default();
+            // NB: Grants that this version does not name as optional are forgotten, so that a later one that names
+            //     them again does not get them back unasked.
+            if grant_stored_permissions(&mut extension, &granted) {
+                self.session_grants
+                    .insert(extension.id.clone(), extension.granted_optional_permissions.clone());
+            }
+        }
         Ok(extension)
     }
 
@@ -1054,6 +1119,53 @@ impl ExtensionRegistry {
         Ok(extension)
     }
 
+    /// Grants the loaded extension the optional permissions that the user accepted, or takes away those that it gave
+    /// up, and keeps that for the extension: in the list of installed extensions if it was loaded from there, else for
+    /// as long as the browser runs. Returns what changed. Nothing changes if the list cannot be written, or if a grant
+    /// does not fit in what is kept.
+    pub fn change_granted_permissions(
+        &mut self,
+        extension: &mut Extension,
+        change: &Permissions,
+        is_grant: bool,
+    ) -> Result<Permissions, String> {
+        let previous = &extension.granted_optional_permissions;
+        let mut granted = previous.clone();
+        if is_grant {
+            permissions::add(&mut granted, change);
+        } else {
+            permissions::take_away(&mut granted, change);
+        }
+        let required = required_permissions(extension);
+        let granted = permissions::grantable(&granted, &extension.manifest.optional_permissions, &required);
+        let (from, to) = if is_grant {
+            (previous, &granted)
+        } else {
+            (&granted, previous)
+        };
+        let mut delta = to.clone();
+        permissions::take_away(&mut delta, from);
+        // NB: A grant that the limit cuts is refused as a whole, so that what the extension is told it has, it has.
+        if is_grant
+            && (change.api.iter().any(|name| !granted.has(name) && !required.has(name))
+                || change
+                    .hosts
+                    .iter()
+                    .any(|host| !granted.hosts.contains(host) && !required.hosts.contains(host)))
+        {
+            return Err("The extension has too many permissions".to_owned());
+        }
+        if self.loaded_installed.contains_key(&extension.id) {
+            self.installed.set_granted_permissions(&extension.id, &granted)?;
+        } else {
+            self.session_grants.insert(extension.id.clone(), granted.clone());
+        }
+        extension.manifest.permissions = required;
+        permissions::add(&mut extension.manifest.permissions, &granted);
+        extension.granted_optional_permissions = granted;
+        Ok(delta)
+    }
+
     pub fn did_unload(&mut self, id: &str) {
         browser_settings::did_unload(id);
         self.loaded_versions.remove(id);
@@ -1070,6 +1182,7 @@ impl ExtensionRegistry {
         // NB: The extension that loads with the ID next starts in the toolbar, as any new one does. That is changed first,
         //     so that a failure leaves the ID to be forgotten again.
         self.toolbar_pins.set_pinned(id, true)?;
+        self.session_grants.remove(id);
         forget_with(
             &mut self.uuids,
             self.storage_root.as_ref(),
@@ -1094,6 +1207,11 @@ impl ExtensionRegistry {
     /// NB: Data whose UUID is not known for sure to be unused is never deleted: a missing UUID file, one that cannot be
     ///     read, or one with an entry that is not understood, finds nothing, and so does a list of installed extensions
     ///     that cannot be read or has an entry that is skipped. That error is returned.
+    /// The installed extension with the ID, as the list of installed extensions has it.
+    pub fn installed_entry(&self, id: &str) -> Option<&InstalledExtension> {
+        self.installed.find(id)
+    }
+
     pub fn find_orphaned_origins(&mut self, storage_keys: &[String]) -> Result<(), String> {
         // NB: A profile without site data of extensions, as one that never had any, has nothing to look up.
         if self.ownership != ProfileOwnership::Owner || storage_keys.is_empty() {
@@ -1212,9 +1330,18 @@ impl ExtensionRegistry {
         let first_load_pending = extension.first_load_pending;
         let previous_version = extension.previous_version.clone();
         let approved_hosts = extension.approved_hosts.clone();
+        let granted_permissions = extension.granted_permissions.clone();
         // NB: The package in the profile was installed with this ID, so another one means it was changed since.
         let mut loaded = self.load_with(&path, UndeclaredId::Installed(id))?;
         loaded.manifest.keep_approved_hosts(approved_hosts.as_deref());
+        // NB: A new version keeps only the grants that it still names as optional, and the list forgets the others, so
+        //     that a later version that names them again does not get them back unasked.
+        if grant_stored_permissions(&mut loaded, &granted_permissions) {
+            let kept = loaded.granted_optional_permissions.clone();
+            if let Err(error) = self.installed.set_granted_permissions(id, &kept) {
+                self.installed_warnings.push(error);
+            }
+        }
         self.loaded_installed.insert(id.to_owned(), update_time);
         // NB: The UUID of an installed extension is bound as the user accepts the install, before it first loads, so the
         //     list tells whether it is new to the profile, or updated. Only the browser that owns the profile installs,
@@ -2113,6 +2240,28 @@ mod tests {
     }
 
     #[test]
+    fn the_api_script_of_user_scripts_is_read_with_the_content_scripts() {
+        let directory = extension_directory(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1", "user_scripts": { "api_script": "/api.js" } }"#,
+        );
+        directory.write("api.js", "api");
+        let extension = registry().load(&directory.path).unwrap();
+        let api_script = extension.user_script_api_script.unwrap();
+        assert_eq!(
+            (api_script.path.as_str(), api_script.contents.as_str()),
+            ("api.js", "api")
+        );
+
+        let directory = extension_directory(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1", "user_scripts": { "api_script": "gone.js" } }"#,
+        );
+        assert!(matches!(
+            registry().load(&directory.path).unwrap_err(),
+            LoadError::MissingFile { .. }
+        ));
+    }
+
+    #[test]
     fn content_script_files_may_not_leave_the_directory() {
         let directory = TemporaryDirectory::new("extension-escape");
         directory.write("secret.js", "secret");
@@ -2360,6 +2509,95 @@ mod tests {
     }
 
     #[test]
+    fn granted_optional_permissions_are_kept_across_a_restart_while_the_manifest_names_them() {
+        const OPTIONAL_V1: &str = r#"{ "manifest_version": 2, "name": "Optional", "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "optional@example.com" } },
+            "permissions": ["storage"], "optional_permissions": ["cookies", "https://*.example.org/*"] }"#;
+        const OPTIONAL_V2: &str = r#"{ "manifest_version": 2, "name": "Optional", "version": "2",
+            "browser_specific_settings": { "gecko": { "id": "optional@example.com" } },
+            "permissions": ["storage"], "optional_permissions": ["cookies"] }"#;
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v1.xpi", OPTIONAL_V1))
+            .unwrap();
+        let (id, _) = registry.answer_install(request, true, 10).unwrap().unwrap();
+        let mut extension = registry.load_installed(&id).unwrap();
+        let grant = Permissions {
+            api: vec!["cookies".to_owned()],
+            hosts: vec!["https://a.example.org/*".to_owned()],
+        };
+        registry
+            .change_granted_permissions(&mut extension, &grant, true)
+            .unwrap();
+        assert_eq!(extension.manifest.permissions.api, ["storage", "cookies"]);
+        assert_eq!(extension.manifest.permissions.hosts, ["https://a.example.org/*"]);
+
+        let mut restarted = profile_registry(&profile);
+        let mut extension = restarted.load_installed(&id).unwrap();
+        assert_eq!(extension.granted_optional_permissions, grant);
+        assert_eq!(extension.manifest.permissions.hosts, ["https://a.example.org/*"]);
+        let cookies = Permissions {
+            api: vec!["cookies".to_owned()],
+            hosts: Vec::new(),
+        };
+        // NB: A change that cannot be kept changes nothing, and the same call works once the list can be written.
+        restarted.installed.fail_list_writes = true;
+        assert!(
+            restarted
+                .change_granted_permissions(&mut extension, &cookies, false)
+                .is_err()
+        );
+        restarted.installed.fail_list_writes = false;
+        assert_eq!(extension.granted_optional_permissions, grant);
+        assert_eq!(extension.manifest.permissions.api, ["storage", "cookies"]);
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &cookies, false),
+            Ok(cookies.clone())
+        );
+        assert_eq!(extension.manifest.permissions.api, ["storage"]);
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &cookies, false),
+            Ok(Permissions::default())
+        );
+        // NB: What changed is only what the extension did not have.
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &grant, true),
+            Ok(cookies.clone())
+        );
+        // NB: A grant over the limit is refused as a whole.
+        let many = Permissions {
+            api: Vec::new(),
+            hosts: (0..permissions::MAX_GRANTED)
+                .map(|index| format!("https://a{index}.example.org/*"))
+                .collect(),
+        };
+        assert!(
+            restarted
+                .change_granted_permissions(&mut extension, &many, true)
+                .is_err()
+        );
+        assert_eq!(extension.granted_optional_permissions, grant);
+        restarted
+            .change_granted_permissions(&mut extension, &grant, false)
+            .unwrap();
+        restarted
+            .change_granted_permissions(&mut extension, &cookies, true)
+            .unwrap();
+        restarted.did_unload(&id);
+
+        // NB: An update keeps what it still names as optional, and the list forgets the rest.
+        let (request, _) = restarted
+            .begin_install(&write_package(&downloads, "v2.xpi", OPTIONAL_V2))
+            .unwrap();
+        restarted.answer_install(request, true, 20).unwrap();
+        let updated = restarted.load_installed(&id).unwrap();
+        assert_eq!(updated.granted_optional_permissions, cookies);
+        assert_eq!(restarted.installed_entry(&id).unwrap().granted_permissions, cookies);
+    }
+
+    #[test]
     fn an_extension_loads_again_from_where_it_loaded_with_its_changes() {
         let directory = extension_directory(
             r#"{ "manifest_version": 2, "name": "Test", "version": "1",
@@ -2391,6 +2629,38 @@ mod tests {
         // NB: Nothing was kept for the other ID, so the directory is new as that extension.
         assert!(!registry.load_sources.contains_key("other@example.com"));
         assert!(registry.load(&directory.path).unwrap().is_new_to_profile);
+    }
+
+    #[test]
+    fn a_session_grant_that_a_new_manifest_leaves_out_is_forgotten() {
+        const WITH_COOKIES: &str = r#"{ "manifest_version": 2, "name": "Test", "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "test@example.com" } }, "optional_permissions": ["cookies"] }"#;
+        let directory = extension_directory(WITH_COOKIES);
+        let mut registry = registry();
+        let mut extension = registry.load(&directory.path).unwrap();
+        let cookies = Permissions {
+            api: vec!["cookies".to_owned()],
+            hosts: Vec::new(),
+        };
+        registry
+            .change_granted_permissions(&mut extension, &cookies, true)
+            .unwrap();
+        directory.write(
+            "manifest.json",
+            r#"{ "manifest_version": 2, "name": "Test", "version": "1",
+                "browser_specific_settings": { "gecko": { "id": "test@example.com" } } }"#,
+        );
+        registry.did_unload(&extension.id);
+        assert_eq!(
+            registry.load_again(&extension.id).unwrap().granted_optional_permissions,
+            Permissions::default()
+        );
+        directory.write("manifest.json", WITH_COOKIES);
+        registry.did_unload(&extension.id);
+        assert_eq!(
+            registry.load_again(&extension.id).unwrap().granted_optional_permissions,
+            Permissions::default()
+        );
     }
 
     #[test]

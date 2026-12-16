@@ -39,6 +39,7 @@ set(SOURCES
     ExtensionBackgroundPage.cpp
     ExtensionContentScripts.cpp
     ExtensionCookies.cpp
+    ExtensionDownloads.cpp
     ExtensionPlaces.cpp
     ExtensionPopup.cpp
     ExtensionPorts.cpp
@@ -171,7 +172,7 @@ endif()
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
 else()
-    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp ZoneIdentifierWindows.cpp)
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp MediaSessionPlatformBackendWindows.cpp ZoneIdentifierWindows.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
@@ -285,7 +286,7 @@ if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
 endif()
 
 if (WIN32)
-    target_link_libraries(LibWebView PRIVATE ntdll.dll)
+    target_link_libraries(LibWebView PRIVATE ntdll.dll runtimeobject)
 endif()
 
 # Third-party

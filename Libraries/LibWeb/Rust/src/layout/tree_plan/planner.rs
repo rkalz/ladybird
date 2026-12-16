@@ -3374,7 +3374,7 @@ impl<'a> Planner<'a> {
     ) -> Option<u32> {
         use crate::layout::generated_content::{
             AccessibleText, ContentItem, ContentRecord, MarkerContent, content_is_normal, marker_content,
-            marker_counter_styles_in_use, resolve_content,
+            resolve_content,
         };
         let engine = self.engine;
         let arena = self.arena;
@@ -3390,11 +3390,11 @@ impl<'a> Planner<'a> {
         if shape.is_list_item_marker && content_is_normal(view.content_value()) {
             let list_item_style = list_item_style.expect("a list marker belongs to a list item box with a style");
             let content = marker_content(arena, tree_scope, view, list_item_style);
-            let counter_styles = marker_counter_styles_in_use(&content);
+            let shows_counter_value = content.shows_counter_value();
             self.content.records.push((
                 owner,
                 ContentRecord {
-                    counter_styles,
+                    shows_counter_value,
                     accessible_text: AccessibleText::Unchanged,
                 },
             ));
@@ -3419,11 +3419,7 @@ impl<'a> Planner<'a> {
                     None
                 }
                 MarkerContent::CounterStyle(counter_style) => {
-                    if !counter_style
-                        .as_deref()
-                        .unwrap_or(crate::css::counter_representation::decimal())
-                        .representation_is_constant()
-                    {
+                    if shows_counter_value {
                         self.report_list_item_counter_rendering(element);
                     }
                     let row = self.push_generated_text_row(element, generated_for);
@@ -3496,7 +3492,7 @@ impl<'a> Planner<'a> {
             self.content.records.push((
                 owner,
                 ContentRecord {
-                    counter_styles: resolved.counter_styles,
+                    shows_counter_value: resolved.shows_counter_value,
                     accessible_text: resolved.accessible_text,
                 },
             ));
@@ -3889,7 +3885,7 @@ impl<'a> Planner<'a> {
             .text_parent(text)
             .filter(|parent| parent.element_index().is_some())
             && !engine.publishes_no_pseudo_element_records(parent)
-            && self.holds_highlight_style(parent)
+            && self.engine.publishes_highlight_style(parent)
         {
             text_facts |= box_fact::PARENT_HOLDS_HIGHLIGHT_STYLE;
         }
@@ -4014,11 +4010,6 @@ impl<'a> Planner<'a> {
             return !kind_can_have_children(principal_box.kind, principal_box.flags) || style.display.is_table_column();
         }
         false
-    }
-
-    /// Whether the element published a record for a highlight pseudo-element.
-    fn holds_highlight_style(&self, element: StyleNodeID) -> bool {
-        element_holds_highlight_style(self.engine, element)
     }
 
     /// A text's contribution to what comes before later white space texts among its layout parent's boxes.
@@ -4172,17 +4163,6 @@ struct PseudoElementBoxShape {
     is_list_item_marker: bool,
     marker_position_is_inside: bool,
     decision: PseudoElementDecision,
-}
-
-pub(crate) fn element_holds_highlight_style(engine: &RetainedState, element: StyleNodeID) -> bool {
-    crate::painting::selection::HighlightPseudoElement::ALL
-        .iter()
-        .any(|highlight| {
-            engine
-                .pseudo_published_style_record(element, highlight.pseudo_kind())
-                .is_some()
-        })
-        || !engine.pseudo_published_custom_highlight_records(element).is_empty()
 }
 
 /// What the walk reads of an element to plan its box, before it places anything: what the style mirror published for
@@ -4354,7 +4334,7 @@ fn prepare_element(
         };
     };
     let publishes_no_pseudo_element_records = engine.publishes_no_pseudo_element_records(element);
-    let holds_highlight_style = !publishes_no_pseudo_element_records && element_holds_highlight_style(engine, element);
+    let holds_highlight_style = !publishes_no_pseudo_element_records && engine.publishes_highlight_style(element);
     let groups = published.payloads;
     let mut flags = node_facts::construction_flags(kind, false, construction_facts);
     // A media element renders the children of its shadow root, such as its controls.

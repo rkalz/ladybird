@@ -119,6 +119,8 @@ interface Internals {
     undefined sendTextThroughUIProcess(DOMString text);
     undefined sendKeyThroughUIProcess(DOMString keyName, optional unsigned short modifiers = 0);
     undefined grantTransientActivation();
+    // Whether this page blocks popups that script opens without the user's activation. Tests run with it off.
+    undefined setBlocksPopUps(boolean blocks);
     // These send input as the UI process would send the user's, after the compositor has every frame rendered so far,
     // and resolve once the UI process reports that the input has been handled.
     [CreatesPromise] Promise<undefined> clickThroughUIProcess(double x, double y);
@@ -435,6 +437,10 @@ interface Internals {
     Promise<DOMString> unloadExtension(DOMString id);
     // Resolves with the URL that opens once the user removes the loaded extension with the ID, or the empty string.
     Promise<DOMString> extensionUninstallURL(DOMString id);
+    // The next prompt that asks the user whether the loaded extension with the ID gets optional permissions is answered
+    // with the answer, "allow" or "deny", rather than shown, or with "hold" waits for no answer without being shown.
+    // Resolves with the empty string.
+    Promise<DOMString> answerNextExtensionPermissionPrompt(DOMString id, DOMString answer);
     // Unloads the extension with the ID and forgets its UUID, as removing it would, then loads it again with the same
     // UUID, as an extension with a fixed UUID would load. Resolves with the empty string once its background page has
     // loaded, or with why it could not.
@@ -447,9 +453,10 @@ interface Internals {
     // Resolves with the empty string once a request waits for the background page of an extension that starts.
     Promise<DOMString> extensionRequestHeldAtStart();
     Promise<DOMString> noExtensionEventWaitsForRequest(USVString url);
-    // Plays the part of the UI for the history and bookmarks that extensions read: "history-visit" with the JSON {url,
-    // title, time} records a visit of the page, "history-remove" with the JSON {url} removes the page, "bookmarks-set"
-    // with a JSON array of items sets the bookmarks. Resolves with the empty string, or with why it could not.
+    // Plays the part of the UI for the history, bookmarks and closed tabs that extensions read: "history-visit" with the
+    // JSON {url, title, time} records a visit of the page, "history-remove" with the JSON {url} removes the page,
+    // "bookmarks-set" with a JSON array of items sets the bookmarks, "sessions-close" with the JSON {extension, url,
+    // time} records a closed tab for the extension with that ID. Resolves with the empty string, or with why it could not.
     Promise<DOMString> changeHistoryForTesting(DOMString action, DOMString json);
     // How many speculative connections, lookups and prefetches this process made so far.
     unsigned long long speculativeRequestCount();

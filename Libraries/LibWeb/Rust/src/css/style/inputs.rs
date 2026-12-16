@@ -501,22 +501,6 @@ impl RetainedState {
             })
     }
 
-    /// Of the elements whose links were written, those under which the deepest element may have deepened: those that
-    /// arrived, and those standing under another parent than the last transaction committed.
-    pub(super) fn depth_recompute_nodes(&self, nodes: &[StyleNodeID]) -> HashSet<StyleNodeID> {
-        nodes
-            .iter()
-            .copied()
-            .filter(|&node| {
-                self.projection.written_relations(node).is_some_and(|relations| {
-                    self.projection
-                        .committed_relations(node)
-                        .is_none_or(|committed| committed.parent != relations.parent)
-                })
-            })
-            .collect()
-    }
-
     /// The depth of `node` in the tree as its links were written, which walks its ancestors.
     #[must_use]
     pub(super) fn element_depth(&self, node: StyleNodeID) -> u32 {
@@ -750,6 +734,19 @@ impl RetainedState {
     #[must_use]
     pub(crate) fn publishes_no_pseudo_element_records(&self, node: StyleNodeID) -> bool {
         !self.tick_shown.shows_any(node) && self.computed_group_sets.has_no_pseudo_rows(node)
+    }
+
+    /// Whether a highlight style is published, including one inherited from an ancestor.
+    /// A clock frame can temporarily show or hide a built-in pseudo-element's record.
+    #[must_use]
+    pub(crate) fn publishes_highlight_style(&self, node: StyleNodeID) -> bool {
+        if !self.tick_shown.shows_any(node) {
+            return self.computed_group_sets.has_highlight_style(node);
+        }
+        pipeline::HIGHLIGHT_KINDS
+            .iter()
+            .any(|&kind| self.published_pseudo_record(node, kind).is_some())
+            || self.computed_group_sets.custom_highlight_records(node).next().is_some()
     }
 
     #[must_use]
@@ -2257,48 +2254,29 @@ impl StyleEngine {
         if !self.retained.projection.has_written_links() {
             return;
         }
-        let mut nodes: Vec<StyleNodeID> = self.retained.projection.links_written().collect();
-        nodes.sort_unstable();
-        // Depth changes only for arrivals and for nodes whose parent differs from the one the last transaction
-        // committed: a sibling-only write must not count as a moved parent. A moved parent's subtree walk covers its
-        // moved descendants, so those are skipped below.
-        let depth_recompute_nodes = self.depth_recompute_nodes(&nodes);
-
         self.retained.tree.note_element_links_moved();
-        for &node in &nodes {
-            if !depth_recompute_nodes.contains(&node) || !self.retained.tree.is_live(node) {
-                continue;
-            }
-            let parent_is_recomputed = self
-                .retained
-                .projection
-                .written_relations(node)
-                .and_then(|relations| relations.parent)
-                .is_some_and(|parent| depth_recompute_nodes.contains(&parent));
-            if !parent_is_recomputed {
-                let deepest = self.retained.tree.deepest_depth_under(&self.retained.projection, node);
-                self.retained
-                    .deepest_element
-                    .fetch_max(deepest, std::sync::atomic::Ordering::Relaxed);
+        let projection = &self.retained.projection;
+        let mut deepest = 0;
+        for node in projection.depth_recompute_roots() {
+            if self.retained.tree.is_live(node) {
+                deepest = deepest.max(self.retained.tree.deepest_depth_under(projection, node));
             }
         }
-        let live_animation_overlays_before = self.retained.computed_group_sets.live_animation_overlay_records();
-        let mut retired_nodes: Vec<StyleNodeID> = Vec::new();
-        let mut departed: Vec<StyleNodeID> = self
-            .retained
-            .projection
+        if deepest > self.retained.deepest_element_depth() {
+            self.retained
+                .deepest_element
+                .fetch_max(deepest, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut retired_nodes: Vec<_> = projection
             .relations_written()
-            .filter(|&node| self.retained.projection.written_relations(node).is_none())
+            .filter(|&node| projection.written_relations(node).is_none() && self.retained.tree.is_live(node))
             .collect();
-        departed.sort_unstable();
-        for node in departed {
-            if !self.retained.tree.is_live(node) {
-                continue;
-            }
-            self.retained.retire_node_state(node);
-            retired_nodes.push(node);
-        }
         if !retired_nodes.is_empty() {
+            let live_animation_overlays_before = self.retained.computed_group_sets.live_animation_overlay_records();
+            retired_nodes.sort_unstable();
+            for &node in &retired_nodes {
+                self.retained.retire_node_state(node);
+            }
             // NB: The host retired the elements' rows as it published their departure.
             self.retained.tree.retire_elements(&retired_nodes);
             let live_animation_overlays_after = self.retained.computed_group_sets.live_animation_overlay_records();

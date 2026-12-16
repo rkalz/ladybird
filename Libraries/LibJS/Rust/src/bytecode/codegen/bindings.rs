@@ -41,23 +41,28 @@ pub(super) fn emit_get_binding_at(
             identifier,
             import_index,
         }),
-        (Some(BindingLocation::Environment(cache)), true) => {
+        (Some(binding @ (BindingLocation::Mutable(cache) | BindingLocation::Immutable(cache))), initialized) => {
             let value_feedback = generator.next_value_feedback();
             generator.note_binding_name(identifier);
-            generator.put(op::GetInitializedBinding {
-                value_feedback,
-                dst,
-                cache,
-            });
-        }
-        (Some(BindingLocation::Environment(cache)), false) => {
-            let value_feedback = generator.next_value_feedback();
-            generator.note_binding_name(identifier);
-            generator.put(op::GetBinding {
-                value_feedback,
-                dst,
-                cache,
-            });
+            if !initialized {
+                generator.put(op::GetBinding {
+                    value_feedback,
+                    dst,
+                    cache,
+                });
+            } else if matches!(binding, BindingLocation::Immutable(_)) {
+                generator.put(op::GetImmutableBinding {
+                    value_feedback,
+                    dst,
+                    cache,
+                });
+            } else {
+                generator.put(op::GetInitializedBinding {
+                    value_feedback,
+                    dst,
+                    cache,
+                });
+            }
         }
         (None, true) => {
             let cache = generator.next_environment_coordinate_cache();
@@ -113,27 +118,24 @@ pub(super) fn emit_initialize_lexical_binding(
     }
 }
 
-pub(super) fn emit_initialize_variable_binding(
+pub(super) fn emit_set_lexical_binding(
     generator: &mut Generator<'_>,
     identifier: IdentifierTableIndex,
     src: Operand,
+    known_initialized: bool,
 ) {
-    // Var bindings are resolved from vm.variable_environment(), not from the
-    // current lexical environment. Use the generator's variable-environment
-    // anchor so nested lexical scopes do not affect the coordinate hops.
-    if let Some(cache) = generator.variable_environment_coordinate_for_identifier(identifier) {
+    // Only mutable bindings can use the direct store. Leave assignments to immutable
+    // names to SetMutableBinding, which checks the TDZ before strictness and can
+    // silently ignore an assignment to a named function expression in sloppy code.
+    if let Some(BindingLocation::Mutable(cache)) =
+        location_for_instructions(generator.binding_location_for_identifier(identifier))
+    {
         generator.note_binding_name(identifier);
-        generator.put(op::InitializeVariableBinding { cache, src });
-    } else {
-        let cache = generator.next_environment_coordinate_cache();
-        generator.put(op::DynamicInitializeVariableBinding { identifier, src, cache });
-    }
-}
-
-pub(super) fn emit_set_lexical_binding(generator: &mut Generator<'_>, identifier: IdentifierTableIndex, src: Operand) {
-    if let Some(cache) = generator.environment_coordinate_for_identifier(identifier) {
-        generator.note_binding_name(identifier);
-        generator.put(op::SetLexicalBinding { cache, src });
+        if known_initialized {
+            generator.put(op::SetInitializedBinding { cache, src });
+        } else {
+            generator.put(op::SetLexicalBinding { cache, src });
+        }
     } else {
         let cache = generator.next_environment_coordinate_cache();
         generator.put(op::DynamicSetLexicalBinding { identifier, src, cache });
@@ -141,9 +143,14 @@ pub(super) fn emit_set_lexical_binding(generator: &mut Generator<'_>, identifier
 }
 
 pub(super) fn emit_set_variable_binding(generator: &mut Generator<'_>, identifier: IdentifierTableIndex, src: Operand) {
-    // See emit_initialize_variable_binding for why var coordinates use a
-    // different lookup anchor than ordinary lexical operations.
-    if let Some(cache) = generator.variable_environment_coordinate_for_identifier(identifier) {
+    // Var bindings are resolved from vm.variable_environment(), not from the
+    // current lexical environment. Use the generator's variable-environment
+    // anchor so nested lexical scopes do not affect the coordinate hops.
+    // These stores run after parameter initialization and the creation of
+    // var bindings with their initial value of undefined.
+    if let Some(BindingLocation::Mutable(cache)) =
+        location_for_instructions(generator.variable_binding_location_for_identifier(identifier))
+    {
         generator.note_binding_name(identifier);
         generator.put(op::SetVariableBinding { cache, src });
     } else {

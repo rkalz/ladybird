@@ -66,6 +66,7 @@ struct WebView::WindowRequest {
     u64 window_key;
     bool pinned;
     Vector<URL::URL> urls;
+    String extension_name;
     Optional<bool> focused;
     Optional<WebView::WindowState> state;
     bool is_popup;
@@ -218,6 +219,15 @@ struct Hub::ExtensionInstallPrompt {
     Vector<Hub::ExtensionPermissionGroup> kept_groups;
     String notice;
     bool replaces_folder_copy;
+}
+
+// What the user is asked before an extension gets optional permissions that it requested, all of it plain text that the
+// Hub words and the UI lays out. See LibWebView/ExtensionRegistry.h.
+struct Hub::ExtensionPermissionPrompt {
+    u64 request_id;
+    String title;
+    String intro;
+    Vector<Hub::ExtensionPermissionGroup> groups;
 }
 
 // What only the UI can tell, which the Hub needs from the start.
@@ -390,6 +400,8 @@ endpoint HubClient
     extension_popup_resize(u64 view_id, Gfx::IntSize size) =|
     extension_popup_close(u64 view_id) =|
     extension_install_prompt(Hub::ExtensionInstallPrompt prompt) =|
+    extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt) =|
+    extension_permission_prompt_close(u64 request_id) =|
     extension_notice(String title, String text) =|
     choose_extension_to_install() =|
     notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) =|
@@ -449,6 +461,9 @@ endpoint HubClient
     extension_history_search(WebView::ExtensionHistorySearch search) =|
     // A request of extensions for the bookmarks, which the UI answers with extension_bookmarks_read().
     extension_bookmarks_read(u64 request_id) =|
+    // A call of extensions of the sessions API, which the UI answers with extension_closed_tabs_read() or
+    // extension_closed_tab_restored(). See LibWebView/ExtensionPlaces.h.
+    extension_sessions_request(u64 request_id, bool restore, Optional<u64> closed_tab_id) =|
     app_display_error_dialog(String message) =|
     app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) =|
     app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod install_method, WebView::UpdateCheckTrigger trigger) =|

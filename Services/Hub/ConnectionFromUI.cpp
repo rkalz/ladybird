@@ -53,6 +53,9 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
     WebView::ExtensionPlaces::set_ui_bookmarks_handler([this](u64 request_id) {
         async_extension_bookmarks_read(request_id);
     });
+    WebView::ExtensionPlaces::set_ui_sessions_handler([this](u64 request_id, bool restore, Optional<u64> closed_tab_id) {
+        async_extension_sessions_request(request_id, restore, closed_tab_id);
+    });
 
     // NB: The UI reads the gamepads.
     WebView::GamepadManager::the().set_source(make<GamepadSourceInUI>());
@@ -85,6 +88,7 @@ ConnectionFromUI::~ConnectionFromUI()
     WebView::ExtensionTabs::set_ui_window_request_handler({});
     WebView::ExtensionPlaces::set_ui_history_search_handler({});
     WebView::ExtensionPlaces::set_ui_bookmarks_handler({});
+    WebView::ExtensionPlaces::set_ui_sessions_handler({});
     s_the = nullptr;
 }
 
@@ -170,6 +174,11 @@ void ConnectionFromUI::release_backing_store(u64 page_id, i32 bitmap_id)
         page->release_presented_bitmap(bitmap_id);
 }
 
+void ConnectionFromUI::did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval)
+{
+    WebView::Application::the().notify_compositor_display_refreshed(display_id, refresh_time, refresh_interval);
+}
+
 void ConnectionFromUI::view_answer(u64 view_id, u64 answer_id, bool answer)
 {
     if (auto* view = find_view(view_id)) {
@@ -216,6 +225,21 @@ void ConnectionFromUI::window_request_done(u64 request_id, Optional<String> erro
 void ConnectionFromUI::extension_history_search_done(u64 search_id, Vector<WebView::ExtensionHistoryPage> pages)
 {
     WebView::ExtensionPlaces::history_search_done(search_id, pages);
+}
+
+void ConnectionFromUI::extension_closed_tabs_read(u64 request_id, String closed_tabs_json)
+{
+    WebView::ExtensionPlaces::closed_tabs_read(request_id, closed_tabs_json);
+}
+
+void ConnectionFromUI::extension_closed_tab_restored(u64 request_id, Optional<String> error, u64 tab_id)
+{
+    WebView::ExtensionPlaces::closed_tab_restored(request_id, error, tab_id);
+}
+
+void ConnectionFromUI::closed_tabs_changed()
+{
+    WebView::ExtensionPlaces::closed_tabs_changed();
 }
 
 void ConnectionFromUI::history_page_visited(WebView::ExtensionHistoryPage page)
@@ -390,6 +414,11 @@ void ConnectionFromUI::install_extension_from_file(ByteString path)
 void ConnectionFromUI::answer_extension_install(u64 request_id, bool accepted)
 {
     Application::the().answer_extension_install(request_id, accepted);
+}
+
+void ConnectionFromUI::answer_extension_permission_prompt(u64 request_id, bool accepted)
+{
+    Application::the().answer_extension_permission_prompt(request_id, accepted);
 }
 
 void ConnectionFromUI::pip_did_resize(u64 view_id, Gfx::IntSize size)

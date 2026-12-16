@@ -44,6 +44,7 @@
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionCookies.h>
+#include <LibWebView/ExtensionDownloads.h>
 #include <LibWebView/ExtensionMenus.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPorts.h>
@@ -2071,9 +2072,19 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
+    // NB: The downloads of extensions go to the downloads list of the session that is not private, which a page in a
+    //     private session does not add to.
+    if (namespace_name == "downloads"sv) {
+        if (client().is_private() == IsPrivate::Yes)
+            async_deliver_extension_api_response(document_id, {}, request_id, "downloads is not available in private browsing"_string, {});
+        else
+            ExtensionDownloads::handle_request(*this, *extension, document_id, request_id, function_name, arguments_json);
+        return;
+    }
+
     // NB: Private sessions keep no history, and a page in one never reads the history of the others. The bookmarks are
-    //     read only outside them too, as they are what the user keeps.
-    if (namespace_name.is_one_of("history"sv, "bookmarks"sv)) {
+    //     read only outside them too, as they are what the user keeps, and so are the tabs closed outside them.
+    if (namespace_name.is_one_of("history"sv, "bookmarks"sv, "sessions"sv)) {
         if (client().is_private() == IsPrivate::Yes)
             async_deliver_extension_api_response(document_id, {}, request_id, MUST(String::formatted("{} is not available in private browsing", namespace_name)), {});
         else
@@ -2124,7 +2135,7 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     }
 
     // NB: The functions of the search API load the search into a tab, as tabs.update() and tabs.create() do.
-    if (namespace_name == "search"sv && function_name.is_one_of("query"sv, "search"sv)) {
+    if (namespace_name == "search"sv && function_name.is_one_of("get"sv, "query"sv, "search"sv)) {
         auto qualified_name = MUST(String::formatted("search.{}", function_name));
         ExtensionTabs::handle_request(*this, *extension, sender->navigable, sender->url, document_id, request_id, qualified_name, arguments_json);
         return;
@@ -2135,6 +2146,15 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     if (namespace_name == "scripting"sv && function_name.is_one_of("executeScript"sv, "insertCSS"sv, "removeCSS"sv)) {
         auto qualified_name = MUST(String::formatted("scripting.{}", function_name));
         ExtensionTabs::handle_request(*this, *extension, sender->navigable, sender->url, document_id, request_id, qualified_name, arguments_json);
+        return;
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/request
+    // NB: The Hub goes by the activation of the input that it delivered to the page, whatever the process claims. Each
+    //     request takes the activation, as the renderer does, so that a page cannot ask again without the user acting
+    //     again, and the two agree on what is left of it.
+    if (namespace_name == "permissions"sv && function_name == "request"sv && !consume_transient_user_activation()) {
+        async_deliver_extension_api_response(document_id, {}, request_id, "permissions.request may only be called from a user input handler"_string, {});
         return;
     }
 
@@ -2205,6 +2225,16 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
             instance.value()->ui_client().resolve_host(lookup.get_string("host"sv)->to_byte_string(), cache_use, move(on_resolved));
         break;
     }
+    case ExtensionAPIAnswer::Kind::RequestPermissions:
+        Application::the().request_extension_permissions(*extension, *this, document_id, request_id, answer.value);
+        break;
+    case ExtensionAPIAnswer::Kind::RemovePermissions:
+        if (!Application::the().remove_extension_permissions(*extension, answer.value)) {
+            async_deliver_extension_api_response(document_id, {}, request_id, "The permissions could not be removed"_string, {});
+            break;
+        }
+        async_deliver_extension_api_response(document_id, {}, request_id, {}, "true"_string);
+        break;
     }
 }
 
@@ -2278,6 +2308,8 @@ void WebContentPage::did_send_content_script_api_request(Web::HTML::CrossProcess
         break;
     case ExtensionAPIAnswer::Kind::Reload:
     case ExtensionAPIAnswer::Kind::ResolveHost:
+    case ExtensionAPIAnswer::Kind::RequestPermissions:
+    case ExtensionAPIAnswer::Kind::RemovePermissions:
         respond(MUST(String::formatted("{}.{}() is not available to content scripts", namespace_name, function_name)), {});
         break;
     }
@@ -5316,6 +5348,11 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentPage::did_req
         // NB: The popup blocker runs in the renderer, which a compromised renderer skips, so the UI process checks the
         //     activation of the input it delivered to the page.
         if (Application::the().blocks_pop_ups() && !has_transient_user_activation())
+            return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, {} };
+
+        // --> If sandboxingFlagSet has the sandboxed auxiliary navigation browsing context flag set
+        // NB: The renderer checks this too. The Hub checks its own record of the active document's sandboxing.
+        if (has_flag(current_navigable->active_document().active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedAuxiliaryNavigation))
             return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, {} };
     }
 

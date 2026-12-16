@@ -1098,7 +1098,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             ExtensionTabs::play_ui_for_testing(*view, action, argument, move(answer));
             return;
         }
-        if (action.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv)) {
+        if (action.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv, "sessions-close"sv)) {
             answer(ExtensionPlaces::play_ui_for_testing(action, argument));
             return;
         }
@@ -1139,6 +1139,11 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
                 answer(error.has_value() ? error.release_value() : String {});
             });
+            return;
+        }
+        if (action.is_one_of("permission-allow"sv, "permission-deny"sv, "permission-hold"sv)) {
+            Application::the().answer_next_extension_permission_prompt_for_testing(argument, action.bytes_as_string_view().substring_view("permission-"sv.length()));
+            answer(String {});
             return;
         }
         if (action == "uninstall-url"sv) {

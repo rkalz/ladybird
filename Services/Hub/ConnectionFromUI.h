@@ -138,6 +138,7 @@ private:
     virtual void extension_popup_dismissed(u64 view_id) override;
     virtual void install_extension_from_file(ByteString path) override;
     virtual void answer_extension_install(u64 request_id, bool accepted) override;
+    virtual void answer_extension_permission_prompt(u64 request_id, bool accepted) override;
     virtual void notification_shown(u64 id) override;
     virtual void notification_failed(u64 id) override;
     virtual void notification_clicked(u64 id) override;
@@ -178,6 +179,9 @@ private:
     virtual void history_page_visited(WebView::ExtensionHistoryPage page) override;
     virtual void history_pages_removed(bool all_history, Vector<String> urls) override;
     virtual void extension_bookmarks_read(u64 request_id, String items_json) override;
+    virtual void extension_closed_tabs_read(u64 request_id, String closed_tabs_json) override;
+    virtual void extension_closed_tab_restored(u64 request_id, Optional<String> error, u64 tab_id) override;
+    virtual void closed_tabs_changed() override;
     virtual void answer_clipboard_text(u64 request_id, Utf16String text) override;
     virtual void answer_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem item) override;
     virtual void answer_download_path(u64 request_id, Optional<ByteString> path) override;
@@ -193,6 +197,7 @@ private:
     virtual void view_set_screen_rects(u64 view_id, WebView::ViewImplementation::ScreenRects screen_rects) override;
     virtual void view_set_page_background_color_to_system_canvas(u64 view_id, bool dark) override;
     virtual void release_backing_store(u64 page_id, i32 bitmap_id) override;
+    virtual void did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval) override;
     virtual void view_enqueue_key_event(u64 view_id, u64 input_id, Web::KeyEvent event) override;
     virtual void view_enqueue_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event) override;
     virtual void view_enqueue_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) override;

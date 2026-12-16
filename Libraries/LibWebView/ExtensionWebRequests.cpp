@@ -333,6 +333,11 @@ static RefPtr<Extension> extension_of_process_of_client(int client_id)
     return extension;
 }
 
+RefPtr<Extension> extension_of_client(int client_id)
+{
+    return extension_of_process_of_client(client_id);
+}
+
 // NB: The Hub's own clients name the document that a request is for. A process of pages names it by the ID of a
 //     document that its page hosts, and by a URL, which the Hub takes only if it has the origin of that document: the
 //     URL may have changed since the document was created, but its origin did not.
@@ -370,6 +375,10 @@ struct ResponseFilterPeer {
     // The ID that the document gave the filter.
     u64 filter_id { 0 };
     NonnullRefPtr<Extension> extension;
+    // The request, which the extension must keep the access to.
+    URL::URL url;
+    ByteString resource_type;
+    Optional<URL::URL> document_url;
     // Ends the filter if the process of the page stops responding.
     NonnullRefPtr<ResponsivenessWatch> responsiveness_watch;
 };
@@ -451,14 +460,16 @@ static FFI::FfiResponseFilterSink const& response_filter_sink()
     return sink;
 }
 
-enum class ResponseFilterDrop {
+// NB: As response_filters.rs numbers them.
+enum class ResponseFilterDrop : u8 {
     WentAway,
     // NB: The process is still there, so its filters learn that they failed.
     NotResponding,
+    PermissionRemoved,
 };
 
-// The filters end as if they disconnected, as their document, process or extension went away, or their process stopped
-// responding.
+// The filters end as if they disconnected, as their document, process or extension went away, their process stopped
+// responding, or their extension may no longer filter the response.
 static void drop_response_filters(Function<bool(ResponseFilterPeer const&)> const& went_away, ResponseFilterDrop drop = ResponseFilterDrop::WentAway)
 {
     Vector<u64> links;
@@ -466,8 +477,10 @@ static void drop_response_filters(Function<bool(ResponseFilterPeer const&)> cons
         if (went_away(peer))
             links.append(link);
     }
-    for (auto link : links)
-        FFI::web_extensions_response_filters_drop_link(link, drop == ResponseFilterDrop::NotResponding, &response_filter_sink());
+    // NB: Pages close as the Hub exits too, when the filter state may already be gone.
+    if (links.is_empty())
+        return;
+    FFI::web_extensions_response_filters_drop_links(links.data(), links.size(), to_underlying(drop), &response_filter_sink());
 }
 
 // NB: As in other browsers, a request waits for as long as a blocking listener takes, but no longer than its process
@@ -692,6 +705,8 @@ static StringView error_name(Requests::NetworkError network_error)
         return "net::ERR_CONTENT_DECODING_FAILED"sv;
     case Requests::NetworkError::CacheReadFailed:
         return "net::ERR_CACHE_READ_FAILURE"sv;
+    case Requests::NetworkError::CanceledByEmbedder:
+        return "net::ERR_BLOCKED_BY_CLIENT"sv;
     case Requests::NetworkError::RequestServerDied:
     case Requests::NetworkError::Unknown:
         return "net::ERR_FAILED"sv;
@@ -703,7 +718,7 @@ static StringView error_name(Requests::NetworkError network_error)
 // NB: RequestServer does not report a request that a listener canceled, which fails here instead.
 static void did_cancel(ExtensionWebRequest request)
 {
-    request.error = "net::ERR_BLOCKED_BY_CLIENT"sv;
+    request.error = error_name(Requests::NetworkError::CanceledByEmbedder);
     notify("onErrorOccurred"sv, request);
 }
 
@@ -1061,6 +1076,32 @@ void extension_did_unload(Extension const& extension)
     stop_awaiting([&](auto, auto const& awaited) { return awaited.extension.ptr() == &extension; }, &extension);
 }
 
+void extension_permissions_did_change(Extension const& extension)
+{
+    Vector<u64> decided_tokens;
+    for (auto& [token, pending] : pending_events()) {
+        if (extension.web_request_may_block(pending->event_name, pending->url, pending->resource_type, pending->document_url))
+            continue;
+        pending->awaited_documents.remove_all_matching([&](auto document_id, auto const& awaited) {
+            if (awaited.extension.ptr() != &extension)
+                return false;
+            retire_deliveries(document_id, awaited);
+            return true;
+        });
+        if (pending->answers.remove_all_matching([&](auto const& answer) { return answer.extension.ptr() == &extension; }))
+            pending->decide_from_answers();
+        if (pending->awaited_documents.is_empty())
+            decided_tokens.append(token);
+    }
+    for (auto token : decided_tokens)
+        decide(token);
+    // NB: The rest of the body goes on unfiltered.
+    drop_response_filters([&](auto const& peer) { return peer.extension.ptr() == &extension && !extension.may_filter_response(peer.url, peer.resource_type, peer.document_url); }, ResponseFilterDrop::PermissionRemoved);
+    // NB: A request that the extension held at start, which it may no longer do, goes on.
+    start_hold_may_have_ended();
+    listeners_may_have_changed();
+}
+
 // The commands of did_control_response_filter() that the Hub handles itself. See response_filters.rs for the others.
 static constexpr u8 attach_response_filter_command = 0;
 
@@ -1088,7 +1129,7 @@ static void attach_response_filter(WebContentPage& page, Web::HTML::CrossProcess
         extension = awaited->extension;
         break;
     }
-    if (!event || event->resource_type == "websocket"sv || !extension->may_filter_response(event->url))
+    if (!event || event->resource_type == "websocket"sv || !extension->may_filter_response(event->url, event->resource_type, event->document_url))
         return refuse();
     // NB: The filter of a request whose RequestServer went away would never end.
     auto control_client = request_server_control_clients().get(event->web_request_id.server_id);
@@ -1101,7 +1142,7 @@ static void attach_response_filter(WebContentPage& page, Web::HTML::CrossProcess
     if (new_server_filter != 0)
         event->response_body_filter_id = new_server_filter;
     auto watch = ResponsivenessWatch::create(page, [process = NonnullRefPtr { page.client() }] { process_stopped_responding(process); });
-    response_filter_peers().set(link, { page, document_id, filter_id, extension.release_nonnull(), move(watch) });
+    response_filter_peers().set(link, { page, document_id, filter_id, extension.release_nonnull(), event->url, event->resource_type, event->document_url, move(watch) });
 }
 
 void did_control_response_filter(WebContentPage& page, Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ReadonlyBytes data)

@@ -82,6 +82,8 @@ RequestFrame frame_of_document(WebContentPage const&, Web::HTML::CrossProcessId 
 // Whether the request of the RequestServer client is of a document in the background page of an extension.
 bool is_request_of_background_page(int client_id, Optional<u64> page_id);
 Optional<u64> child_id_of_client(int client_id);
+// The extension whose pages or workers the process of the RequestServer client runs, if any.
+RefPtr<Extension> extension_of_client(int client_id);
 
 // A process of a session that is not private asks for the file of an extension that the request is for, which the
 // extension's own blocking listeners may cancel first. The requester is the page, worker or navigation that asks.
@@ -116,6 +118,9 @@ void requester_did_close(ResourceRequesterID);
 // The extension unloads, so the requests that wait for its blocking listeners go on as if it had none, and what it
 // answered no longer counts. listeners_may_have_changed() is for once it is gone.
 void extension_did_unload(Extension const&);
+// Waits no longer for the answers that the extension may no longer give, as its permissions changed, and the requests
+// that wait for none any more go on. An answer that comes later is ignored.
+void extension_permissions_did_change(Extension const&);
 
 // A command of a filter of webRequest.filterResponseData() of the document of the page, with the ID that the document
 // gave it, see web_extensions/response_filters.rs: 0 attaches it to the request with the ID that the argument is, for

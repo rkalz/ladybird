@@ -718,6 +718,11 @@ void Internals::grant_transient_activation()
     window().notify_about_user_activation();
 }
 
+void Internals::set_blocks_pop_ups(bool blocks)
+{
+    page().set_should_block_pop_ups(blocks);
+}
+
 namespace {
 
 struct MouseEventsTheUIProcessHasNotHandledYet : public RefCounted<MouseEventsTheUIProcessHasNotHandledYet> {
@@ -2910,6 +2915,14 @@ GC::Ref<WebIDL::Promise> Internals::load_test_extension(Utf16String const& name)
     });
 }
 
+GC::Ref<WebIDL::Promise> Internals::answer_next_extension_permission_prompt(Utf16String const& id, Utf16String const& answer)
+{
+    auto action = MUST(String::formatted("permission-{}", answer));
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing(action, id.to_utf8(), on_answer);
+    });
+}
+
 GC::Ref<WebIDL::Promise> Internals::unload_extension(Utf16String const& id)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
@@ -2963,7 +2976,7 @@ GC::Ref<WebIDL::Promise> Internals::change_history_for_testing(Utf16String const
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
         auto action_string = action.to_utf8();
-        if (!action_string.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv)) {
+        if (!action_string.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv, "sessions-close"sv)) {
             on_answer->function()("Unknown action"_string);
             return;
         }

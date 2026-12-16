@@ -77,6 +77,8 @@ struct WindowRequest {
     u64 window_key { 0 };
     bool pinned { false };
     Vector<URL::URL> urls;
+    // The extension that asks for OpenWindow.
+    String extension_name;
     // Whether OpenWindow and ChangeWindow focus the window. ChangeWindow does nothing for false.
     Optional<bool> focused;
     Optional<WindowState> state;
@@ -130,6 +132,8 @@ WEBVIEW_API void reset_test_ui_for_testing(ViewImplementation const&);
 
 // The JSON of the tab, as the extension sees it, if extensions heard of the tab.
 Optional<String> tab_json(Extension const&, ViewImplementation const& tab);
+// Calls the callback with the tab with the ID once it is in a window, or with nothing if it is no tab or goes away.
+void when_tab_placed(u64 tab_id, Function<void(ViewImplementation const*)>);
 
 // Opens the options page of the extension in a new tab, from the view that asked for it, or shows the tab that has it
 // already. Calls `on_open` once the UI was asked to show the tab.

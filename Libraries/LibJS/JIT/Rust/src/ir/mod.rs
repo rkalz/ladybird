@@ -206,17 +206,6 @@ pub enum BranchCondition {
     /// The input is a tagged value: is it the function object of builtin
     /// function `id` (`Builtin` in the runtime), of any realm?
     Builtin(u8),
-    /// Input 0 is a declarative environment (a `Repr::Pointer`): is its
-    /// binding `index` mutable? Bindings keep their mutability.
-    BindingMutable { index: u32 },
-    /// Input 0 is an environment (a `Repr::Pointer`): is the binding its
-    /// shape has next, after the ones it has, the binding `name` (an
-    /// identifier of the executable, see `ExecutableSnapshot::identifiers`)
-    /// with `flags`, which `Op::AppendEnvironmentBinding` can append, because it
-    /// is a declarative environment (no module environment) whose shape
-    /// gives every binding a different name, and its binding values have
-    /// room for it?
-    NextBindingOfShape { name: u64, flags: u8 },
     /// Input 0 is an object, input 1 the address of the property iterator cache of a for-in
     /// loop over it (`ObjectPropertyIteratorCacheData`): are the keys the
     /// cache holds still those of the object, because it has the shape (and
@@ -562,15 +551,16 @@ define_ops! {
         LoadEnvironmentBinding {
             index: u32,
         },
+        /// A static immutable binding whose initialization dominates this read. Only the binding
+        /// itself is invariant: the object it holds may still change.
+        LoadImmutableEnvironmentBinding {
+            index: u32,
+        },
         /// Stores input 1 into binding `index` of the declarative environment
         /// at the `Repr::Pointer` input 0.
         StoreEnvironmentBinding {
             index: u32,
         },
-        /// Appends the binding the shape of the declarative environment at the
-        /// `Repr::Pointer` input 0 has next to its bindings, uninitialized,
-        /// where a branch on `BranchCondition::NextBindingOfShape` found room.
-        AppendEnvironmentBinding,
         /// The tagged cell value of the cell at the `Repr::Pointer` input 0,
         /// which is no object: an environment, as bytecode registers hold it.
         BoxCell,
@@ -578,6 +568,8 @@ define_ops! {
         /// the frame's lexical environment. The node's value is its address, as
         /// a `Repr::Pointer` like `LoadFrameField` gives it.
         SetLexicalEnvironment,
+        /// CreateVariableEnvironment also installs the same record as the variable environment.
+        SetLexicalAndVariableEnvironment,
         /// The `LeavePrivateEnvironment` bytecode.
         LeavePrivateEnvironment,
         /// What `EnterWithOwnEnvironments` does besides `InitializeFrame`: a frame of a function keeps the function's
@@ -902,15 +894,12 @@ define_ops! {
             sample_slot: SampleSlot,
             legacy_caller: bool,
         },
-        /// A new lexical environment of the compiled function's
-        /// `CreateLexicalEnvironment` with environment shape cache `shape_cache`
-        /// and `capacity` bindings, from its template (see
+        /// A new declarative environment with `layout`, from its template (see
         /// `LexicalEnvironmentTemplateSnapshot`), with the environment (a cell
         /// value) in input 0 as its parent. Like `AllocateObject`, the node only
         /// allocates.
         AllocateEnvironment {
-            shape_cache: u32,
-            capacity: u32,
+            layout: u32,
         },
         /// `Array.prototype.slice.call(arguments, start)` with the running
         /// frame's arguments object, which was never created, and the start in

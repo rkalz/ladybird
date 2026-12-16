@@ -97,6 +97,8 @@ private:
     virtual void extension_popup_resize(u64 view_id, Gfx::IntSize size) override;
     virtual void extension_popup_close(u64 view_id) override;
     virtual void extension_install_prompt(Hub::ExtensionInstallPrompt prompt) override;
+    virtual void extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt) override;
+    virtual void extension_permission_prompt_close(u64 request_id) override;
     virtual void extension_notice(String title, String text) override;
     virtual void choose_extension_to_install() override;
     virtual void notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) override;
@@ -152,6 +154,7 @@ private:
     virtual void window_request(WebView::WindowRequest request) override;
     virtual void extension_history_search(WebView::ExtensionHistorySearch search) override;
     virtual void extension_bookmarks_read(u64 request_id) override;
+    virtual void extension_sessions_request(u64 request_id, bool restore, Optional<u64> closed_tab_id) override;
     virtual void app_display_error_dialog(String message) override;
     virtual void app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) override;
     virtual void app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger) override;

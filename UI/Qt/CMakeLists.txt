@@ -37,11 +37,13 @@ add_library(ladybird_impl STATIC
     EventLoopImplementationQtEventTarget.cpp
     ExtensionInstall.cpp
     ExtensionPopover.cpp
+    ExtensionWindow.cpp
     FeedbackPopover.cpp
     FindInPageWidget.cpp
     HiddenPageSizing.cpp
     HistoryPage.cpp
     HubConnection.cpp
+    HubWindow.cpp
     Icon.cpp
     InputMethodUtils.cpp
     JavaScriptDialog.cpp
@@ -52,8 +54,10 @@ add_library(ladybird_impl STATIC
     NativeWindowContainer.cpp
     NotificationBar.cpp
     PageCard.cpp
+    PageDialogs.cpp
     PerformanceMonitorWidget.cpp
     PageHost.cpp
+    PagePrompts.cpp
     PasskeyPopover.cpp
     PermissionPromptPopover.cpp
     PictureInPictureWindow.cpp
@@ -121,7 +125,7 @@ if (LINUX AND NOT ANDROID)
         # https://github.com/wayland-mirror/wayland-protocols/blob/1.41/unstable/relative-pointer/relative-pointer-unstable-v1.xml
         set(wayland_protocols xdg-activation-v1 pointer-constraints-unstable-v1 relative-pointer-unstable-v1)
         if (USE_VULKAN_DMABUF_IMAGES)
-            list(APPEND wayland_protocols linux-dmabuf-v1 viewporter)
+            list(APPEND wayland_protocols linux-dmabuf-v1 presentation-time viewporter)
         endif()
 
         foreach(protocol IN LISTS wayland_protocols)

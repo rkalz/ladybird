@@ -303,17 +303,17 @@ impl Op<'_> {
                 ..P::PURE
             }),
             Op::LoadOuterEnvironment | Op::BoxCell => OpInfo::pure(I::POINTER),
+            Op::LoadImmutableEnvironmentBinding { .. } => OpInfo::pure(I::POINTER).never_empty(),
             Op::LoadEnvironmentBinding { .. } => OpInfo::pure(I::POINTER)
                 .with_properties(P::reading(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS))),
             Op::StoreEnvironmentBinding { .. } => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Tagged]))
                 .with_properties(P::writing(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS))),
-            Op::AppendEnvironmentBinding => OpInfo::pure(I::POINTER)
-                .with_properties(P::writing(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS))),
-            Op::SetLexicalEnvironment => OpInfo::pure(I::TAGGED).with_properties(P {
-                reads: Locations::FRAME,
-                writes: Locations::FRAME,
-                ..P::PURE
-            }),
+            Op::SetLexicalEnvironment | Op::SetLexicalAndVariableEnvironment => OpInfo::pure(I::TAGGED)
+                .with_properties(P {
+                    reads: Locations::FRAME,
+                    writes: Locations::FRAME,
+                    ..P::PURE
+                }),
             Op::LeavePrivateEnvironment | Op::KeepOwnEnvironments => OpInfo::pure(I::NONE).with_properties(P {
                 reads: Locations::FRAME,
                 writes: Locations::FRAME,
@@ -724,9 +724,7 @@ impl BranchCondition {
             | BranchCondition::PlainArrayPrototypeChain
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
             | BranchCondition::HoldsValidWatchpointSet
-            | BranchCondition::ResolvedString
-            | BranchCondition::BindingMutable { .. }
-            | BranchCondition::NextBindingOfShape { .. } => &[Repr::Pointer],
+            | BranchCondition::ResolvedString => &[Repr::Pointer],
             BranchCondition::Shape(_) | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],
             BranchCondition::TaggedEquals { .. } | BranchCondition::IdentityComparable => &[Repr::Tagged, Repr::Tagged],

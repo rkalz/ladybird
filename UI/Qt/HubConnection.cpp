@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <LibCore/Process.h>
 #include <LibGamepad/SDLGamepadSource.h>
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportOutbox.h>
+#include <LibWebView/NotificationBackend.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ExtensionInstall.h>
@@ -17,6 +20,7 @@
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/RemoteView.h>
+#include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebUIPage.h>
@@ -67,11 +71,8 @@ void HubConnection::die()
 
 void HubConnection::crash_reports_changed()
 {
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    // NB: The Hub has an outbox of its own, and it is that one that saw the change. In one process there is only the one,
-    //     which has told its observers already, and telling them again here would have the Hub send this once more.
+    // NB: The Hub has an outbox of its own, and it is that one that saw the change.
     WebView::CrashReportOutbox::the().reports_changed();
-#endif
 }
 
 u64 HubConnection::fetch_search_suggestions(String engine_name, String query, WebView::IsPrivate is_private, Function<void(RequestResponse)> on_response)
@@ -416,12 +417,63 @@ void HubConnection::extension_history_search(WebView::ExtensionHistorySearch sea
             pages.unchecked_append({ .url = move(entry.url), .title = move(entry.title), .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time });
         HubConnection::the().async_extension_history_search_done(search_id, pages);
     };
-    // NB: A history that is not persisted is in memory only, where the omnibox thread does not see it.
-    if (!Application::the().autocomplete_service_reads_history()) {
-        answer(Application::history_store().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true }));
+    // NB: Without a database connection of its own, the omnibox thread does not see the history of the UI's store.
+    Application::the().autocomplete_service().search_history(search, [search = search, answer = move(answer)](auto entries) mutable {
+        if (!entries.has_value())
+            entries = Application::history_store().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true });
+        answer(entries.release_value());
+    });
+}
+
+// NB: Extensions get only the closed tabs of windows that are not private, and only those that were closed alone, as
+//     the sessions API gives no closed windows.
+void HubConnection::extension_sessions_request(u64 request_id, bool restore, Optional<u64> closed_tab_id)
+{
+    static constexpr size_t max_closed_tabs = 25;
+    auto& session = Application::session_store(WebView::IsPrivate::No);
+    // NB: The whole list is read, so that the closed windows do not use up the tabs that are listed or restored.
+    auto is_wanted = [&](RecentlyClosedSessionUnit const& unit) {
+        if (unit.was_window || unit.tab_count != 1)
+            return false;
+        return !restore || !closed_tab_id.has_value() || static_cast<u64>(unit.id) == *closed_tab_id;
+    };
+    Vector<RecentlyClosedSessionUnit> closed_tabs;
+    for (auto& unit : session.recently_closed_units(NumericLimits<size_t>::max())) {
+        if (!is_wanted(unit))
+            continue;
+        closed_tabs.append(move(unit));
+        if (closed_tabs.size() == (restore ? 1 : max_closed_tabs))
+            break;
+    }
+    if (!restore) {
+        JsonArray array;
+        for (auto const& unit : closed_tabs) {
+            JsonObject object;
+            object.set("id"sv, static_cast<u64>(unit.id));
+            object.set("url"sv, unit.active_url.serialize());
+            object.set("closedAt"sv, unit.closed_at.milliseconds_since_epoch());
+            if (unit.source_tab_index.has_value() && *unit.source_tab_index >= 0)
+                object.set("index"sv, *unit.source_tab_index);
+            object.set("pinned"sv, unit.pinned);
+            array.must_append(move(object));
+        }
+        async_extension_closed_tabs_read(request_id, array.serialized());
         return;
     }
-    Application::the().autocomplete_service().search_history(move(search), move(answer));
+    if (closed_tabs.is_empty()) {
+        async_extension_closed_tab_restored(request_id, "Could not restore object using sessionId."_string, 0);
+        return;
+    }
+    // NB: As in other browsers, the tab opens in the window it was closed from, or else in the active window.
+    auto* window = Application::the().non_private_window_if_any();
+    if (auto* active_window = Application::the().active_window_if_any(); active_window && active_window->is_private() == WebView::IsPrivate::No)
+        window = active_window;
+    auto* tab = Application::the().reopen_recently_closed_tab(window, closed_tabs.first().id, Application::ReopenClosedWindow::InNewWindow);
+    if (!tab) {
+        async_extension_closed_tab_restored(request_id, "The tab could not be reopened"_string, 0);
+        return;
+    }
+    async_extension_closed_tab_restored(request_id, {}, tab->view().view_id());
 }
 
 // NB: Extensions see no favicons of bookmarks, so the items go without them.
@@ -547,6 +599,16 @@ void HubConnection::extension_popup_close(u64 view_id)
 void HubConnection::extension_install_prompt(Hub::ExtensionInstallPrompt prompt)
 {
     show_extension_install_prompt(prompt);
+}
+
+void HubConnection::extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt)
+{
+    show_extension_permission_prompt(prompt);
+}
+
+void HubConnection::extension_permission_prompt_close(u64 request_id)
+{
+    close_extension_permission_prompt(request_id);
 }
 
 void HubConnection::extension_notice(String title, String text)
@@ -1042,7 +1104,7 @@ void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
         if (url_changed)
             view->update_bookmark_action();
         // NB: The application actions follow the active view only, and background tabs change state often.
-        if (auto* tab = Application::the().active_tab(); tab && tab->is_loaded() && &tab->view() == view)
+        if (Application::the().active_view() == view)
             Application::the().update_actions_for_active_view();
     }
 }

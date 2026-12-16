@@ -73,6 +73,11 @@ struct ExtensionAPIAnswer {
         Reload,
         // The browser looks up the hostname in the value, and the call resolves with dns_record().
         ResolveHost,
+        // The browser asks the user for the permissions, as JSON in the value, and the call resolves with whether
+        // they were granted.
+        RequestPermissions,
+        // The browser takes the permissions, as JSON in the value, away, and the call resolves with true.
+        RemovePermissions,
     };
     Kind kind;
     String value;
@@ -94,6 +99,25 @@ struct ExtensionCookiesAnswer {
     String value;
     // The JSON of the cookie to set or remove.
     String cookie_json;
+};
+
+// What the Hub does for a call of the downloads API, see downloads::Outcome in
+// LibWebView/Rust/src/web_extensions/downloads.rs.
+struct ExtensionDownloadsAnswer {
+    enum class Kind : u8 {
+        Result,
+        Error,
+        // The Hub starts the download of the JSON { "url", "filename" }, and the call resolves with its ID.
+        Start,
+        // The Hub cancels the download of the JSON ID, and the call resolves.
+        Cancel,
+        // The Hub forgets the downloads of the JSON list of IDs, and the call resolves with it.
+        Erase,
+    };
+    Kind kind { Kind::Error };
+    String value;
+    // Whether the user picks where the file of a download to start goes.
+    bool save_as { false };
 };
 
 // What the Hub answers a request of the action API, see LibWebView/Rust/src/web_extensions/action.rs.
@@ -273,6 +297,7 @@ struct ExtensionTabsAction {
         ChangeWindow,
         RemoveWindow,
         Search,
+        ListSearchEngines,
     };
     Kind kind { Kind::Error };
     // The JSON of a Result, the message of an Error, the JSON of the message of DeliverMessage, or the text that Search
@@ -301,7 +326,7 @@ struct ExtensionTabsAction {
     bool is_user_style_sheet { false };
     bool is_of_scripting_api { false };
     // Whether Create resolves with the window of the tab and its tabs, as windows.create() does from a window that no UI
-    // reported.
+    // reported, or Search opens a new window from such a window.
     bool opens_window { false };
     // Whether Update has the UI pin the tab or unpin it.
     Optional<bool> pinned;
@@ -413,6 +438,21 @@ public:
     // to a set() comes with the cookie that the jar kept, as JSON, or the empty string if it refused it.
     ExtensionCookiesAnswer handle_cookies_request(StringView function_name, StringView arguments_json, StringView cookies_json, ReadonlySpan<u64> tab_ids) const;
     ExtensionAPIAnswer cookies_set_result(StringView cookie_json, StringView stored_cookie_json) const;
+    // `exists` says whether the file at the path is still there.
+    ExtensionDownloadsAnswer handle_downloads_request(StringView function_name, StringView arguments_json, Function<bool(StringView path)> const& exists) const;
+    // The JSON of the item of a download that the extension started, for downloads.onCreated. Appends the IDs of the
+    // downloads that the extension no longer keeps to `evicted_ids`.
+    Optional<String> download_created(u64 id, StringView url, StringView path, Optional<u64> total_size, Vector<u64>& evicted_ids) const;
+    enum class DownloadState : u8 {
+        InProgress,
+        Interrupted,
+        Complete,
+    };
+    // The JSON of the delta of the download for downloads.onChanged, if anything that the event tells of changed.
+    Optional<String> download_changed(u64 id, DownloadState, StringView error, StringView path, u64 received_size, Optional<u64> total_size) const;
+    bool download_erased(u64 id) const;
+    // The save dialog of a download closed. Whether the download may start.
+    bool download_save_as_ended() const;
     bool has_cookie_access() const;
 
     bool has_api_permission(StringView name) const;
@@ -429,6 +469,16 @@ public:
     Optional<String> bookmarks_check(StringView function_name, StringView arguments_json) const;
     // The answer to the call, on the bookmarks that the UI gave, as the JSON of its items.
     static ExtensionAPIAnswer bookmarks_result(StringView function_name, StringView arguments_json, StringView items_json);
+    // What a call of the sessions API asks the UI for: the closed tabs, at most max_results, or to reopen the closed tab
+    // with the ID, or else the most recently closed tab.
+    struct SessionsRequest {
+        bool restore { false };
+        u64 max_results { 0 };
+        Optional<u64> closed_tab_id;
+    };
+    ErrorOr<SessionsRequest, String> sessions_request(StringView function_name, StringView arguments_json) const;
+    // The answer of sessions.getRecentlyClosed() from the JSON of the closed tabs that the UI gave, see ExtensionPlaces.h.
+    ExtensionAPIAnswer sessions_recently_closed_result(StringView closed_tabs_json, u64 max_results);
     // The JSON of the arguments of cookies.onChanged for a change of the cookie, if the extension sees it.
     // The arguments of the onChange event of the setting, "namespace.name", if the extension may read it.
     Optional<String> setting_change_event(StringView setting) const;
@@ -449,12 +499,18 @@ public:
     // The match patterns of the URLs of the requests whose body an onBeforeRequest listener of a page of the extension
     // reads, or of more URLs.
     Vector<String> web_request_body_url_patterns() const;
-    // Whether webRequest.filterResponseData() of the extension may filter the response to a request to the URL.
-    bool may_filter_response(URL::URL const&) const;
+    // Whether webRequest.filterResponseData() of the extension may filter the response to the request to the URL, of the
+    // type and the document.
+    bool may_filter_response(URL::URL const&, StringView resource_type, Optional<URL::URL> const& document_url) const;
+    // Whether a host permission of the extension grants the host of the URL.
+    bool has_host_permission(URL::URL const&) const;
     // Whether a blocking webRequest listener that the background page had in its last session matches the event of the
     // request to the URL, which then waits until that page added its listeners again. See
     // ExtensionRegistry::prime_web_request_listeners().
     bool web_request_holds_at_start(StringView event_name, URL::URL const&, StringView resource_type) const;
+    // Whether a blocking webRequest listener of the extension may still answer the event of the request, as its
+    // permissions are now.
+    bool web_request_may_block(StringView event_name, URL::URL const&, StringView resource_type, Optional<URL::URL> const& document_url) const;
     // Stops holding requests for the listeners of the last session. Returns whether it held any.
     bool clear_primed_web_request_listeners();
     // Forgets the webRequest listeners, and the content scripts that contentScripts.register() registered, of the
@@ -525,9 +581,12 @@ public:
     bool is_loaded() const { return m_extension; }
     void did_unload(Badge<ExtensionRegistry>);
     FFI::FfiExtension* ffi_extension(Badge<ExtensionRegistry>) const { return m_extension; }
+    // Takes what the permissions of the extension decide anew, as after the user granted or took away some.
+    void permissions_did_change(Badge<ExtensionRegistry>);
 
 private:
     explicit Extension(FFI::FfiExtension*);
+    void read_permission_state();
 
     void fire_due_alarms();
 
