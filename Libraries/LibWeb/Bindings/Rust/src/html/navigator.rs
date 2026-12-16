@@ -24,7 +24,9 @@ use crate::bindings::conversions::{CppInterface, UsvString};
 use crate::bindings::dom_node::{dom_exception, wrapped_cpp_object};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::{Interface, Ref, cell_from_abi, with_temporary_execution_context_and_callbacks};
+use crate::bindings::interface::{
+    Interface, Ref, cell_from_abi, cell_into_abi, with_temporary_execution_context_and_callbacks,
+};
 use crate::bindings::promise::{deferred_invoke, promise_from_abi};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
@@ -52,6 +54,8 @@ use crate::permissions_api::permissions::Permissions;
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 use crate::service_worker::service_worker_container::ServiceWorkerContainer;
 use crate::storage_api::storage_manager::StorageManager;
+use crate::web_gpu::gpu::GPU;
+use crate::web_gpu::navigator_gpu;
 use crate::web_locks::lock_manager::LockManager;
 
 /// The objects of a Navigator that web_html_navigator_object() reads.
@@ -70,6 +74,7 @@ enum NavigatorObject {
     Plugins = 9,
     MimeTypes = 10,
     BatteryPromise = 11,
+    Gpu = 12,
 }
 
 /// The booleans of a Navigator that web_html_navigator_boolean() reads.
@@ -89,6 +94,7 @@ unsafe extern "C" {
     fn web_html_navigator_object(navigator: *mut c_void, which: NavigatorObject) -> *mut c_void;
     fn web_html_navigator_boolean(navigator: *mut c_void, which: NavigatorBoolean) -> bool;
     fn web_html_navigator_set_battery_promise(navigator: *mut c_void, promise: *mut c_void);
+    fn web_html_navigator_set_gpu(navigator: *mut c_void, gpu: *mut c_void);
     fn web_html_beacon_keepalive_maximum_size() -> u64;
     fn web_html_beacon_fetch(
         relevant_settings_object: *mut c_void,
@@ -323,6 +329,19 @@ pub(crate) fn locks(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlRe
 
 pub(crate) fn global_privacy_control(_: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     Ok(navigator_mixins::global_privacy_control())
+}
+
+/// https://www.w3.org/TR/webgpu/#dom-navigatorgpu-gpu
+pub(crate) fn gpu(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<GPU>> {
+    let existing = navigator_object(this, NavigatorObject::Gpu);
+    if !existing.is_null() {
+        // SAFETY: `Navigator::m_gpu` holds the live `GPU` cell set below.
+        return Ok(unsafe { cell_from_abi::<GPU>(existing) });
+    }
+    let gpu = navigator_gpu::create_gpu(cx.vm());
+    // SAFETY: `this` is a live `Navigator`, which traces `m_gpu` for its lifetime.
+    unsafe { web_html_navigator_set_gpu(this.cell_ptr().as_ptr(), cell_into_abi(gpu)) };
+    Ok(gpu)
 }
 
 fn navigator_object(this: &CppInterface, which: NavigatorObject) -> *mut c_void {

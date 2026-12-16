@@ -28,6 +28,7 @@
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/WebGL/WebGL2RenderingContext.h>
+#include <LibWeb/WebGPU/GPUCanvasContext.h>
 #include <LibWeb/WebGL/WebGLRenderingContext.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
@@ -120,6 +121,9 @@ void HTMLCanvasElement::reset_context_to_default_state()
         [](GC::Ref<ImageBitmapRenderingContext>&) {
             // NB: An ImageBitmapRenderingContext has no state to reset.
         },
+        [](GC::Ref<WebGPU::GPUCanvasContext>&) {
+            // NB: A GPUCanvasContext has no state to reset on canvas resize beyond set_size().
+        },
         [](Empty) {
             // Do nothing.
         });
@@ -133,6 +137,13 @@ Canvas2DContextBase* HTMLCanvasElement::canvas_2d_context() const
 ImageBitmapRenderingContext* HTMLCanvasElement::canvas_bitmap_renderer_context() const
 {
     if (auto const* context = m_context.get_pointer<GC::Ref<ImageBitmapRenderingContext>>())
+        return context->ptr();
+    return nullptr;
+}
+
+WebGPU::GPUCanvasContext* HTMLCanvasElement::canvas_webgpu_context() const
+{
+    if (auto const* context = m_context.get_pointer<GC::Ref<WebGPU::GPUCanvasContext>>())
         return context->ptr();
     return nullptr;
 }
@@ -199,8 +210,8 @@ void HTMLCanvasElement::did_change_canvas_content()
     set_canvas_content_dirty();
     notify_capture_sources_about_changed_content();
 
-    // NB: The output bitmap of an ImageBitmapRenderingContext reaches the Compositor in the paint facts of the canvas,
-    //     so the display list has to record the canvas again.
+    // NB: The output bitmap of an ImageBitmapRenderingContext reaches the Compositor in the paint
+    //     facts of the canvas, so the display list has to record the canvas again.
     if (canvas_bitmap_renderer_context()) {
         Painting::push_canvas_paint_facts(*this);
         set_needs_repaint(InvalidateDisplayList::PaintCommands);
@@ -288,6 +299,9 @@ void HTMLCanvasElement::notify_context_about_canvas_size_change()
         [](GC::Ref<ImageBitmapRenderingContext>&) {
             // NB: A blank output bitmap takes the size of the canvas when something reads it, and a valid one keeps
             //     the size of its bitmap data.
+        },
+        [&](GC::Ref<WebGPU::GPUCanvasContext>& context) {
+            context->set_size(bitmap_size_for_canvas());
         },
         [](Empty) {
             // Do nothing.
@@ -402,11 +416,26 @@ void HTMLCanvasElement::prepare_for_compositing()
             [](GC::Ref<ImageBitmapRenderingContext>&) {
                 // NB: The output bitmap reaches the Compositor with the display list, as the paint facts of the canvas.
             },
+            [](GC::Ref<WebGPU::GPUCanvasContext>& context) {
+                context->prepare_for_compositing();
+            },
             [](Empty) {
                 // Do nothing.
             });
     }
     Painting::push_canvas_paint_facts(*this);
+}
+
+bool HTMLCanvasElement::has_webgpu_context() const
+{
+    return m_context.has<GC::Ref<WebGPU::GPUCanvasContext>>();
+}
+
+void HTMLCanvasElement::did_present_webgpu_frame()
+{
+    notify_capture_sources_about_changed_content();
+    Painting::push_canvas_paint_facts(*this);
+    set_needs_repaint(InvalidateDisplayList::PaintCommands);
 }
 
 // Defined in Bindings/Rust/src/canvas_2d/exports.rs.
@@ -549,6 +578,7 @@ enum class CanvasContextMode : u8 {
     BitmapRenderer,
     WebGL,
     WebGL2,
+    WebGPU,
     Placeholder,
 };
 
@@ -602,6 +632,10 @@ void web_html_canvas_element_context(Web::DOM::Node* node, CanvasElementContext*
             out_context->mode = CanvasContextMode::WebGL2;
             out_context->context = context.ptr();
         },
+        [&](GC::Ref<WebGPU::GPUCanvasContext> const& context) {
+            out_context->mode = CanvasContextMode::WebGPU;
+            out_context->context = context.ptr();
+        },
         [&](Empty) {
             if (canvas.is_placeholder())
                 out_context->mode = CanvasContextMode::Placeholder;
@@ -624,6 +658,9 @@ void web_html_canvas_element_set_context(Web::DOM::Node* node, CanvasContextMode
         return;
     case CanvasContextMode::WebGL2:
         canvas.set_context(GC::Ref { static_cast<WebGL::WebGL2RenderingContext&>(*context) });
+        return;
+    case CanvasContextMode::WebGPU:
+        canvas.set_context(GC::Ref { static_cast<WebGPU::GPUCanvasContext&>(*context) });
         return;
     case CanvasContextMode::None:
     case CanvasContextMode::Placeholder:

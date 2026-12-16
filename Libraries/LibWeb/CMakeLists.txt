@@ -526,6 +526,9 @@ set(SOURCES
     WebExtensions/ContentScripts.cpp
     WebExtensions/ExtensionAPI.cpp
     WebGL/WebGLRenderingContextBase.cpp
+    WebGPU/GPUCanvasContext.cpp
+    WebGPU/GPUPipelineError.cpp
+    WebGPUClient/Client.cpp
     WebIDL/AbstractOperations.cpp
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
@@ -622,6 +625,7 @@ generate_rust_ffi_headers(
     FFI_HEADERS
         HTMLTokenizerRustFFI.h
         MediaClient/RustFFI.h
+        WebGPUClient/RustFFI.h
         HTML/Parser/RustFFI.h
         RustFFI.h
         WebAudio/RustFFI.h

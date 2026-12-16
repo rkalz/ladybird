@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    async function readTexturePixel(device, texture, x, y) {
+        const readBuf = device.createBuffer({
+            size: 256,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        const enc = device.createCommandEncoder();
+        enc.copyTextureToBuffer(
+            { texture, origin: { x, y, z: 0 } },
+            { buffer: readBuf, bytesPerRow: 256 },
+            { width: 1, height: 1, depthOrArrayLayers: 1 }
+        );
+        device.queue.submit([enc.finish()]);
+        await readBuf.mapAsync(GPUMapMode.READ);
+        const px = new Uint8Array(readBuf.getMappedRange().slice(0, 4));
+        readBuf.unmap();
+        readBuf.destroy();
+        return Array.from(px);
+    }
+
+    asyncTest(async done => {
+        try {
+            const adapter = await navigator.gpu.requestAdapter();
+            const device = await adapter.requestDevice();
+
+            // 1. Render pipeline + render pass + depth attachment + copyTextureToBuffer
+            const shader = device.createShaderModule({
+                code: `
+                    @vertex fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+                        let pos = array<vec2<f32>, 3>(
+                            vec2<f32>(-1.0, -1.0),
+                            vec2<f32>(3.0, -1.0),
+                            vec2<f32>(-1.0, 3.0)
+                        );
+                        return vec4<f32>(pos[idx], 0.5, 1.0);
+                    }
+                    @fragment fn fs() -> @location(0) vec4<f32> {
+                        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+                    }
+                `,
+            });
+
+            const pipeline = device.createRenderPipeline({
+                layout: "auto",
+                vertex: { module: shader, entryPoint: "vs" },
+                fragment: {
+                    module: shader,
+                    entryPoint: "fs",
+                    targets: [{ format: "rgba8unorm" }],
+                },
+                depthStencil: {
+                    format: "depth24plus",
+                    depthWriteEnabled: true,
+                    depthCompare: "less",
+                },
+            });
+            const asyncPipeline = await device.createRenderPipelineAsync({
+                layout: "auto",
+                vertex: { module: shader, entryPoint: "vs" },
+                fragment: {
+                    module: shader,
+                    entryPoint: "fs",
+                    targets: [{ format: "rgba8unorm" }],
+                },
+            });
+            println(`createRenderPipelineAsync ok: ${asyncPipeline instanceof GPURenderPipeline}`);
+
+            const colorTex = device.createTexture({
+                size: [4, 4, 1],
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+            });
+            const depthTex = device.createTexture({
+                size: [4, 4, 1],
+                format: "depth24plus",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            });
+
+            const enc1 = device.createCommandEncoder();
+            const pass1 = enc1.beginRenderPass({
+                colorAttachments: [{
+                    view: colorTex.createView(),
+                    clearValue: [0, 0, 0, 1],
+                    loadOp: "clear",
+                    storeOp: "store",
+                }],
+                depthStencilAttachment: {
+                    view: depthTex.createView(),
+                    depthClearValue: 1.0,
+                    depthLoadOp: "clear",
+                    depthStoreOp: "store",
+                },
+            });
+            pass1.setPipeline(pipeline);
+            pass1.draw(3);
+            pass1.end();
+            device.queue.submit([enc1.finish()]);
+
+            const px1 = await readTexturePixel(device, colorTex, 1, 1);
+            println(`render pass pixel: ${px1.join(",")}`);
+
+            // 2. Textured quad + sampler + queue.writeTexture + GPURenderBundle
+            const srcTex = device.createTexture({
+                size: [2, 2, 1],
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            const texData = new Uint8Array([
+                0, 255, 0, 255,  0, 255, 0, 255,
+                0, 255, 0, 255,  0, 255, 0, 255,
+            ]);
+            device.queue.writeTexture(
+                { texture: srcTex },
+                texData,
+                { bytesPerRow: 8, rowsPerImage: 2 },
+                { width: 2, height: 2, depthOrArrayLayers: 1 }
+            );
+            const sampler = device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
+            const texShader = device.createShaderModule({
+                code: `
+                    @group(0) @binding(0) var s: sampler;
+                    @group(0) @binding(1) var t: texture_2d<f32>;
+                    @vertex fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+                        let pos = array<vec2<f32>, 3>(
+                            vec2<f32>(-1.0, -1.0),
+                            vec2<f32>(3.0, -1.0),
+                            vec2<f32>(-1.0, 3.0)
+                        );
+                        return vec4<f32>(pos[idx], 0.0, 1.0);
+                    }
+                    @fragment fn fs() -> @location(0) vec4<f32> {
+                        return textureSample(t, s, vec2<f32>(0.5, 0.5));
+                    }
+                `,
+            });
+            const texPipeline = device.createRenderPipeline({
+                layout: "auto",
+                vertex: { module: texShader, entryPoint: "vs" },
+                fragment: {
+                    module: texShader,
+                    entryPoint: "fs",
+                    targets: [{ format: "rgba8unorm" }],
+                },
+            });
+            const bg = device.createBindGroup({
+                layout: texPipeline.getBindGroupLayout(0),
+                entries: [
+                    { binding: 0, resource: sampler },
+                    { binding: 1, resource: srcTex.createView() },
+                ],
+            });
+            const bundleEnc = device.createRenderBundleEncoder({
+                colorFormats: ["rgba8unorm"],
+            });
+            bundleEnc.setPipeline(texPipeline);
+            bundleEnc.setBindGroup(0, bg);
+            bundleEnc.draw(3);
+            const bundle = bundleEnc.finish();
+
+            const enc2 = device.createCommandEncoder();
+            const pass2 = enc2.beginRenderPass({
+                colorAttachments: [{
+                    view: colorTex.createView(),
+                    clearValue: [0, 0, 0, 1],
+                    loadOp: "clear",
+                    storeOp: "store",
+                }],
+            });
+            pass2.executeBundles([bundle]);
+            pass2.end();
+            device.queue.submit([enc2.finish()]);
+
+            const px2 = await readTexturePixel(device, colorTex, 1, 1);
+            println(`bundle+sampler pixel: ${px2.join(",")}`);
+
+            // 3. copyExternalImageToTexture (ImageData + flipY, ImageBitmap, 2D Canvas)
+            const extTex = device.createTexture({
+                size: [2, 2, 1],
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+            });
+            const imgData = new ImageData(new Uint8ClampedArray([
+                10, 20, 30, 255,   40, 50, 60, 255,
+                70, 80, 90, 255,   100, 110, 120, 255,
+            ]), 2, 2);
+            device.queue.copyExternalImageToTexture(
+                { source: imgData, flipY: true },
+                { texture: extTex },
+                { width: 2, height: 2 }
+            );
+            const extPx = await readTexturePixel(device, extTex, 0, 0);
+            println(`copyExternalImage ImageData flipY (0,0): ${extPx.join(",")}`);
+
+            const bmp = await createImageBitmap(imgData);
+            device.queue.copyExternalImageToTexture(
+                { source: bmp },
+                { texture: extTex },
+                { width: 2, height: 2 }
+            );
+            const bmpPx = await readTexturePixel(device, extTex, 0, 0);
+            println(`copyExternalImage ImageBitmap (0,0): ${bmpPx.join(",")}`);
+
+            const srcCanvas = document.createElement("canvas");
+            srcCanvas.width = 4;
+            srcCanvas.height = 4;
+            const srcCtx2d = srcCanvas.getContext("2d");
+            srcCtx2d.fillStyle = "rgb(0, 0, 255)";
+            srcCtx2d.fillRect(0, 0, 4, 4);
+            device.queue.copyExternalImageToTexture(
+                { source: srcCanvas },
+                { texture: extTex },
+                { width: 2, height: 2 }
+            );
+            const canvasSrcPx = await readTexturePixel(device, extTex, 1, 1);
+            println(`copyExternalImage 2D canvas: ${canvasSrcPx.join(",")}`);
+
+            // 4. HTMLCanvasElement WebGPU context (>=16x16 IOSurface path + 8x8 shm fallback + rgba16float)
+            const prefFormat = navigator.gpu.getPreferredCanvasFormat();
+            println(`preferredCanvasFormat valid: ${prefFormat === "bgra8unorm" || prefFormat === "rgba8unorm"}`);
+
+            const gpuCanvas = document.createElement("canvas");
+            gpuCanvas.width = 16;
+            gpuCanvas.height = 16;
+            const gpuCtx = gpuCanvas.getContext("webgpu");
+            println(`canvas.getContext('webgpu') instanceof GPUCanvasContext: ${gpuCtx instanceof GPUCanvasContext}`);
+            println(`gpuCtx.canvas === gpuCanvas: ${gpuCtx.canvas === gpuCanvas}`);
+            gpuCtx.configure({
+                device,
+                format: prefFormat,
+                alphaMode: "premultiplied",
+            });
+            const cfg = gpuCtx.getConfiguration();
+            println(`getConfiguration format match: ${cfg !== null && cfg.format === prefFormat && cfg.alphaMode === "premultiplied"}`);
+
+            const curTex = gpuCtx.getCurrentTexture();
+            const enc3 = device.createCommandEncoder();
+            const pass3 = enc3.beginRenderPass({
+                colorAttachments: [{
+                    view: curTex.createView(),
+                    clearValue: { r: 0, g: 1, b: 0, a: 1 },
+                    loadOp: "clear",
+                    storeOp: "store",
+                }],
+            });
+            pass3.end();
+            device.queue.submit([enc3.finish()]);
+
+            const readbackCanvas = document.createElement("canvas");
+            readbackCanvas.width = 16;
+            readbackCanvas.height = 16;
+            const rbCtx = readbackCanvas.getContext("2d");
+            rbCtx.drawImage(gpuCanvas, 0, 0);
+            const rbData = rbCtx.getImageData(4, 4, 1, 1).data;
+            println(`16x16 canvas drawImage pixel: ${rbData[0]},${rbData[1]},${rbData[2]},${rbData[3]}`);
+
+            // Multi-frame async presentation via requestAnimationFrame
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const nextTex = gpuCtx.getCurrentTexture();
+            println(`rAF expired previous canvas texture: ${nextTex !== curTex}`);
+            const encNext = device.createCommandEncoder();
+            const passNext = encNext.beginRenderPass({
+                colorAttachments: [{
+                    view: nextTex.createView(),
+                    clearValue: { r: 1, g: 0, b: 0, a: 1 },
+                    loadOp: "clear",
+                    storeOp: "store",
+                }],
+            });
+            passNext.end();
+            device.queue.submit([encNext.finish()]);
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            rbCtx.clearRect(0, 0, 16, 16);
+            rbCtx.drawImage(gpuCanvas, 0, 0);
+            const asyncData = rbCtx.getImageData(4, 4, 1, 1).data;
+            println(`after async present pixel: ${asyncData[0]},${asyncData[1]},${asyncData[2]},${asyncData[3]}`);
+
+            // Resize triggers swapchain reallocation
+            gpuCanvas.width = 8;
+            gpuCanvas.height = 8;
+            const shmTex = gpuCtx.getCurrentTexture();
+            const enc4 = device.createCommandEncoder();
+            const pass4 = enc4.beginRenderPass({
+                colorAttachments: [{
+                    view: shmTex.createView(),
+                    clearValue: { r: 0, g: 0, b: 1, a: 1 },
+                    loadOp: "clear",
+                    storeOp: "store",
+                }],
+            });
+            pass4.end();
+            device.queue.submit([enc4.finish()]);
+            rbCtx.clearRect(0, 0, 16, 16);
+            rbCtx.drawImage(gpuCanvas, 0, 0);
+            const shmData = rbCtx.getImageData(2, 2, 1, 1).data;
+            println(`8x8 shm canvas pixel: ${shmData[0]},${shmData[1]},${shmData[2]},${shmData[3]}`);
+
+            // rgba16float canvas configuration
+            gpuCtx.configure({ device, format: "rgba16float", alphaMode: "opaque" });
+            const f16Tex = gpuCtx.getCurrentTexture();
+            const enc5 = device.createCommandEncoder();
+            const pass5 = enc5.beginRenderPass({
+                colorAttachments: [{
+                    view: f16Tex.createView(),
+                    clearValue: { r: 1, g: 1, b: 0, a: 1 },
+                    loadOp: "clear",
+                    storeOp: "store",
+                }],
+            });
+            pass5.end();
+            device.queue.submit([enc5.finish()]);
+            rbCtx.clearRect(0, 0, 16, 16);
+            rbCtx.drawImage(gpuCanvas, 0, 0);
+            const f16Data = rbCtx.getImageData(2, 2, 1, 1).data;
+            println(`rgba16float canvas pixel: ${f16Data[0]},${f16Data[1]},${f16Data[2]},${f16Data[3]}`);
+
+            gpuCtx.unconfigure();
+            println(`after unconfigure: ${gpuCtx.getConfiguration()}`);
+
+            // 5. OffscreenCanvas WebGPU context + transferToImageBitmap
+            const oc = new OffscreenCanvas(16, 16);
+            const ocCtx = oc.getContext("webgpu");
+            println(`OffscreenCanvas.getContext('webgpu') instanceof GPUCanvasContext: ${ocCtx instanceof GPUCanvasContext}`);
+            println(`ocCtx.canvas === oc: ${ocCtx.canvas === oc}`);
+            ocCtx.configure({ device, format: prefFormat });
+            const ocTex = ocCtx.getCurrentTexture();
+            const enc6 = device.createCommandEncoder();
+            const pass6 = enc6.beginRenderPass({
+                colorAttachments: [{
+                    view: ocTex.createView(),
+                    clearValue: { r: 1, g: 0, b: 1, a: 1 },
+                    loadOp: "clear",
+                    storeOp: "store",
+                }],
+            });
+            pass6.end();
+            device.queue.submit([enc6.finish()]);
+            const ocBmp = oc.transferToImageBitmap();
+            println(`transferToImageBitmap size: ${ocBmp.width}x${ocBmp.height}`);
+            rbCtx.clearRect(0, 0, 16, 16);
+            rbCtx.drawImage(ocBmp, 0, 0);
+            const ocData = rbCtx.getImageData(4, 4, 1, 1).data;
+            println(`OffscreenCanvas pixel: ${ocData[0]},${ocData[1]},${ocData[2]},${ocData[3]}`);
+
+            device.destroy();
+        } catch (e) {
+            println(`ERROR: ${e}`);
+        }
+        done();
+    });
+</script>

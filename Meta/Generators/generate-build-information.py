@@ -21,6 +21,7 @@ HELPERS = (
     "RequestServer",
     "VideoDecoderServer",
     "WebContent",
+    "WebGPUServer",
     "WebRTCClient",
 )
 

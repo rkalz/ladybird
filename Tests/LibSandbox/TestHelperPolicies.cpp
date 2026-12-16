@@ -13,6 +13,7 @@
 #include <RequestServer/SandboxPolicy.h>
 #include <Services/RendererSandboxPolicy.h>
 #include <VideoDecoderServer/SandboxPolicy.h>
+#include <WebGPUServer/SandboxPolicy.h>
 #include <WebRTCClient/SandboxPolicy.h>
 
 // Each helper says what it may reach in one policy, which its launcher and the helper itself both read, on every
@@ -113,6 +114,16 @@ TEST_CASE(video_decoder_server_reaches_only_the_decoders_of_the_system)
     EXPECT(policy.paths.is_empty());
     EXPECT(policy.network_access == NetworkAccess::Denied);
     EXPECT(policy.system_services == (SystemService::VideoDecoding | SystemService::SharedSurfaces));
+    EXPECT(policy.child_executables.is_empty());
+}
+
+TEST_CASE(webgpu_server_reaches_only_the_gpu_and_shared_surfaces)
+{
+    auto policy = WebGPUServer::sandbox_policy();
+    EXPECT_EQ(policy.name, "webgpu"sv);
+    EXPECT(policy.paths.is_empty());
+    EXPECT(policy.network_access == NetworkAccess::Denied);
+    EXPECT(policy.system_services == (SystemService::GPU | SystemService::SharedSurfaces));
     EXPECT(policy.child_executables.is_empty());
 }
 

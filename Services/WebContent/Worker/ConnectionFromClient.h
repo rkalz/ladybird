@@ -62,6 +62,7 @@ public:
     ErrorOr<IPC::TransportHandle> request_media_server_transport_handle();
     // Asks the Browser to connect this worker to the ImageDecoder of its process.
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_image_decoder_transport();
+    ErrorOr<IPC::TransportHandle> request_webgpu_server_transport_handle();
 
     void rtc_transform_init(u64 transform_id, Web::HTML::SerializedTransferRecord options_record);
     void rtc_transform_teardown(u64 transform_id);

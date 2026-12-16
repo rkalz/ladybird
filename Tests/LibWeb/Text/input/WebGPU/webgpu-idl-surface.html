@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        try {
+            println(`navigator.gpu instanceof GPU: ${navigator.gpu instanceof GPU}`);
+            println(`wgslLanguageFeatures instanceof WGSLLanguageFeatures: ${navigator.gpu.wgslLanguageFeatures instanceof WGSLLanguageFeatures}`);
+
+            println(`GPUBufferUsage.MAP_READ: 0x${GPUBufferUsage.MAP_READ.toString(16)}`);
+            println(`GPUBufferUsage.MAP_WRITE: 0x${GPUBufferUsage.MAP_WRITE.toString(16)}`);
+            println(`GPUBufferUsage.COPY_SRC: 0x${GPUBufferUsage.COPY_SRC.toString(16)}`);
+            println(`GPUBufferUsage.COPY_DST: 0x${GPUBufferUsage.COPY_DST.toString(16)}`);
+            println(`GPUBufferUsage.INDEX: 0x${GPUBufferUsage.INDEX.toString(16)}`);
+            println(`GPUBufferUsage.VERTEX: 0x${GPUBufferUsage.VERTEX.toString(16)}`);
+            println(`GPUBufferUsage.UNIFORM: 0x${GPUBufferUsage.UNIFORM.toString(16)}`);
+            println(`GPUBufferUsage.STORAGE: 0x${GPUBufferUsage.STORAGE.toString(16)}`);
+            println(`GPUBufferUsage.INDIRECT: 0x${GPUBufferUsage.INDIRECT.toString(16)}`);
+            println(`GPUBufferUsage.QUERY_RESOLVE: 0x${GPUBufferUsage.QUERY_RESOLVE.toString(16)}`);
+
+            println(`GPUMapMode.READ: 0x${GPUMapMode.READ.toString(16)}`);
+            println(`GPUMapMode.WRITE: 0x${GPUMapMode.WRITE.toString(16)}`);
+
+            println(`GPUShaderStage.VERTEX: 0x${GPUShaderStage.VERTEX.toString(16)}`);
+            println(`GPUShaderStage.FRAGMENT: 0x${GPUShaderStage.FRAGMENT.toString(16)}`);
+            println(`GPUShaderStage.COMPUTE: 0x${GPUShaderStage.COMPUTE.toString(16)}`);
+
+            println(`GPUTextureUsage.COPY_SRC: 0x${GPUTextureUsage.COPY_SRC.toString(16)}`);
+            println(`GPUTextureUsage.COPY_DST: 0x${GPUTextureUsage.COPY_DST.toString(16)}`);
+            println(`GPUTextureUsage.TEXTURE_BINDING: 0x${GPUTextureUsage.TEXTURE_BINDING.toString(16)}`);
+            println(`GPUTextureUsage.STORAGE_BINDING: 0x${GPUTextureUsage.STORAGE_BINDING.toString(16)}`);
+            println(`GPUTextureUsage.RENDER_ATTACHMENT: 0x${GPUTextureUsage.RENDER_ATTACHMENT.toString(16)}`);
+
+            println(`GPUColorWrite.RED: 0x${GPUColorWrite.RED.toString(16)}`);
+            println(`GPUColorWrite.GREEN: 0x${GPUColorWrite.GREEN.toString(16)}`);
+            println(`GPUColorWrite.BLUE: 0x${GPUColorWrite.BLUE.toString(16)}`);
+            println(`GPUColorWrite.ALPHA: 0x${GPUColorWrite.ALPHA.toString(16)}`);
+            println(`GPUColorWrite.ALL: 0x${GPUColorWrite.ALL.toString(16)}`);
+
+            const vErr = new GPUValidationError("bad");
+            const oomErr = new GPUOutOfMemoryError("oom");
+            const intErr = new GPUInternalError("internal");
+            println(`GPUValidationError instanceof GPUError: ${vErr instanceof GPUError}`);
+            println(`GPUOutOfMemoryError instanceof GPUError: ${oomErr instanceof GPUError}`);
+            println(`GPUInternalError instanceof GPUError: ${intErr instanceof GPUError}`);
+
+            const pErr = new GPUPipelineError("pipe", { reason: "validation" });
+            println(`GPUPipelineError instanceof DOMException: ${pErr instanceof DOMException}`);
+            println(`GPUPipelineError.reason: ${pErr.reason}`);
+            println(`GPUPipelineError.length: ${GPUPipelineError.length}`);
+            println(`GPUPipelineError undefined msg: ${new GPUPipelineError(undefined, { reason: "validation" }).reason}`);
+
+            const uEv = new GPUUncapturedErrorEvent("uncapturederror", { error: vErr });
+            println(`GPUUncapturedErrorEvent instanceof Event: ${uEv instanceof Event}`);
+            println(`GPUUncapturedErrorEvent.error === vErr: ${uEv.error === vErr}`);
+
+            const workerCode = `
+                self.onmessage = () => {
+                    postMessage({
+                        hasGpu: navigator.gpu instanceof GPU,
+                        hasMapMode: GPUMapMode.READ === 1 && GPUMapMode.WRITE === 2,
+                    });
+                };
+            `;
+            const workerURL = URL.createObjectURL(new Blob([workerCode], { type: "application/javascript" }));
+            const worker = new Worker(workerURL);
+            const workerRes = await new Promise((resolve, reject) => {
+                worker.onmessage = e => resolve(e.data);
+                worker.onerror = e => reject(new Error(e.message || "Worker error"));
+                worker.postMessage("check");
+            });
+            worker.terminate();
+            URL.revokeObjectURL(workerURL);
+            println(`Worker navigator.gpu instanceof GPU: ${workerRes.hasGpu}`);
+            println(`Worker GPUMapMode: ${workerRes.hasMapMode}`);
+        } catch (e) {
+            println(`FAIL: ${e}`);
+        } finally {
+            done();
+        }
+    });
+</script>

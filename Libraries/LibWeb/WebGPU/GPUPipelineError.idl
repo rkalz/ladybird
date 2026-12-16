@@ -1,0 +1,17 @@
+// https://gpuweb.github.io/gpuweb/#enumdef-gpupipelineerrorreason
+enum GPUPipelineErrorReason {
+    "validation",
+    "internal",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpupipelineerrorinit
+dictionary GPUPipelineErrorInit {
+    required GPUPipelineErrorReason reason;
+};
+
+// https://gpuweb.github.io/gpuweb/#gpupipelineerror
+[Exposed=(Window, Worker), SecureContext, RustBindings]
+interface GPUPipelineError : DOMException {
+    [ImplementedIn=Rust] constructor(optional DOMString message = "", GPUPipelineErrorInit options);
+    [ImplementedIn=Rust] readonly attribute GPUPipelineErrorReason reason;
+};

@@ -1,0 +1,26 @@
+// https://gpuweb.github.io/gpuweb/#enumdef-gputextureaspect
+enum GPUTextureAspect {
+    "all",
+    "stencil-only",
+    "depth-only",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gputextureviewdescriptor
+dictionary GPUTextureViewDescriptor : GPUObjectDescriptorBase {
+    GPUTextureFormat format;
+    GPUTextureViewDimension dimension;
+    GPUTextureUsageFlags usage = 0;
+    GPUTextureAspect aspect = "all";
+    GPUIntegerCoordinate baseMipLevel = 0;
+    GPUIntegerCoordinate mipLevelCount;
+    GPUIntegerCoordinate baseArrayLayer = 0;
+    GPUIntegerCoordinate arrayLayerCount;
+    DOMString swizzle = "rgba";
+};
+
+// https://gpuweb.github.io/gpuweb/#gputextureview
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUTextureView {
+};
+
+GPUTextureView includes GPUObjectBase;

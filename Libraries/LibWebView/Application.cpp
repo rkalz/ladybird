@@ -108,6 +108,7 @@
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebDriverBiDi.h>
 #include <LibWebView/WebDriverBrowserConnection.h>
+#include <LibWebView/WebGPUServerManager.h>
 #include <LibWebView/WebUI/ExtensionsUI.h>
 #include <LibWebView/WebUI/SettingsUI.h>
 #include <LibWebView/WebUI/SupportUI.h>
@@ -2812,6 +2813,7 @@ ErrorOr<void> Application::launch_services()
     }
 
     m_image_decoder_manager = make<ImageDecoderManager>();
+    m_webgpu_server_manager = make<WebGPUServerManager>();
     TRY(launch_request_server());
     if (prepare_platform_features() == CompositorLaunch::Now) {
         TRY(launch_compositor_process());
@@ -3605,6 +3607,7 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
         return;
 
     m_image_decoder_manager->process_did_exit(process.child_id());
+    m_webgpu_server_manager->process_did_exit(process.child_id());
 
     dbgln_if(WEBVIEW_PROCESS_DEBUG, "Process {} died, type: {}", process.pid(), process_name_from_type(process.type()));
 
@@ -3633,6 +3636,9 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
     case ProcessType::VideoDecoderServer:
         // The MediaServer it served asks for a new one once its decoders notice the loss.
         video_decoder_server_exited(process.child_id(), exit_status.has_value() && !exited_on_its_own_without_error(*exit_status));
+        break;
+    case ProcessType::WebGPUServer:
+        // Renderer and worker clients resolve `device.lost` and reconnect lazily on their next `requestAdapter()`.
         break;
     case ProcessType::WebRTCClient:
         // The WebContent process it served asks for a new one the next time it needs one.

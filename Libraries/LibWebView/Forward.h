@@ -91,6 +91,8 @@ class TraversableSessionHistory;
 class UpdateChecker;
 class VideoDecoderServerControlClient;
 class ViewImplementation;
+class WebGPUServerControlClient;
+class WebGPUServerManager;
 class WebContentClient;
 class WebContentTestClient;
 class WebDriverBrowserConnection;

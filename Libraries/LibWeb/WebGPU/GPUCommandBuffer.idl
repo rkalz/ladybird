@@ -1,0 +1,10 @@
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucommandbufferdescriptor
+dictionary GPUCommandBufferDescriptor : GPUObjectDescriptorBase {
+};
+
+// https://gpuweb.github.io/gpuweb/#gpucommandbuffer
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUCommandBuffer {
+};
+
+GPUCommandBuffer includes GPUObjectBase;

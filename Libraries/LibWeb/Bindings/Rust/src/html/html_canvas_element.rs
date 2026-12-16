@@ -42,6 +42,7 @@ use crate::web_gl::state::{ContextRef, WebGLVersion};
 use crate::web_gl::web_gl_rendering_context::WebGLRenderingContext;
 use crate::web_gl::web_gl_rendering_context_base::WebGLContextAttributes;
 use crate::web_gl::web_gl2_rendering_context::WebGL2RenderingContext;
+use crate::web_gpu::gpu_canvas_context::GPUCanvasContext;
 
 unsafe extern "C" {
     /// A copy of the bitmap of the canvas element, as a serialization of it as a file of the type takes it, in the
@@ -92,6 +93,7 @@ pub(crate) enum RenderingContext {
     ImageBitmapRenderingContext(Ref<ImageBitmapRenderingContext>),
     WebGLRenderingContext(Ref<WebGLRenderingContext>),
     WebGL2RenderingContext(Ref<WebGL2RenderingContext>),
+    GPUCanvasContext(Ref<GPUCanvasContext>),
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-context-mode, in the order of the C++ enum of
@@ -104,6 +106,7 @@ enum CanvasContextMode {
     BitmapRenderer,
     WebGL,
     WebGL2,
+    WebGPU,
     Placeholder,
 }
 
@@ -241,6 +244,8 @@ pub(crate) fn get_context(
             RenderingContextSettingsType::WebGLContextAttributes,
             CanvasContextMode::WebGL2,
         )
+    } else if context_id == "webgpu" {
+        (RenderingContextSettingsType::None, CanvasContextMode::WebGPU)
     } else {
         (RenderingContextSettingsType::None, CanvasContextMode::None)
     };
@@ -296,6 +301,15 @@ pub(crate) fn get_context(
                     ImageBitmapRenderingContext::new(defer_gc, Canvas2D::Element { cell, host }, alpha)
                 }))
             }
+            CanvasContextMode::WebGPU => {
+                let size = IntSize {
+                    width: state.width,
+                    height: state.height,
+                };
+                RenderingContext::GPUCanvasContext(allocate(vm, |defer_gc| {
+                    GPUCanvasContext::new_for_element(defer_gc, Canvas2D::Element { cell, host }, size)
+                }))
+            }
             _ => {
                 // 1. Let context be the result of following the instructions given in the WebGL specifications'
                 //    Context Creation sections. [WEBGL]
@@ -323,6 +337,7 @@ pub(crate) fn get_context(
             RenderingContext::ImageBitmapRenderingContext(context) => cell_into_abi(context),
             RenderingContext::WebGLRenderingContext(context) => cell_into_abi(context),
             RenderingContext::WebGL2RenderingContext(context) => cell_into_abi(context),
+            RenderingContext::GPUCanvasContext(context) => cell_into_abi(context),
         };
         // SAFETY: The node is a live canvas element whose canvas context mode is none, and the context is live.
         unsafe { web_html_canvas_element_set_context(this.as_ptr(), requested_mode, context_cell) };
@@ -341,6 +356,9 @@ pub(crate) fn get_context(
                 ),
                 CanvasContextMode::WebGL => {
                     RenderingContext::WebGLRenderingContext(cell_if_abi(state.context).expect("a WebGL context"))
+                }
+                CanvasContextMode::WebGPU => {
+                    RenderingContext::GPUCanvasContext(cell_if_abi(state.context).expect("a WebGPU context"))
                 }
                 _ => RenderingContext::WebGL2RenderingContext(cell_if_abi(state.context).expect("a WebGL 2 context")),
             }

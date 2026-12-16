@@ -13,6 +13,7 @@
 #include <LibWeb/HTML/Canvas/SerializeBitmap.h>
 #include <LibWeb/HTML/ImageBitmapRenderingContext.h>
 #include <LibWeb/WebGL/WebGLRenderingContextBase.h>
+#include <LibWeb/WebGPU/GPUCanvasContext.h>
 
 namespace Web::HTML {
 
@@ -62,6 +63,13 @@ Optional<Gfx::DecodedImageFrame> CanvasHost::get_srgb_frame_from_surface()
         return {};
     }
 
+    if (auto* webgpu_context = canvas_webgpu_context()) {
+        webgpu_context->prepare_snapshot();
+        if (auto const* frame = webgpu_context->frame())
+            return frame->with_pixels_reinterpreted_in({});
+        return transparent_canvas_frame(size);
+    }
+
     if (auto* webgl_context = canvas_webgl_context())
         return webgl_context->read_back_drawing_buffer({ {}, size });
 
@@ -82,6 +90,13 @@ Optional<Gfx::DecodedImageFrame> CanvasHost::get_frame_from_surface()
         if (auto const* frame = context->frame())
             return *frame;
         return {};
+    }
+
+    if (auto* webgpu_context = canvas_webgpu_context()) {
+        webgpu_context->prepare_snapshot();
+        if (auto const* frame = webgpu_context->frame())
+            return *frame;
+        return transparent_canvas_frame(bitmap_size_for_canvas());
     }
 
     if (auto* context = canvas_2d_context(); context && context->color_space() != Bindings::PredefinedColorSpace::Srgb) {

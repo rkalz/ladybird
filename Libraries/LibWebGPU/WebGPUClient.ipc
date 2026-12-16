@@ -1,0 +1,14 @@
+endpoint WebGPUClient
+{
+    adapter_response(u64 request_id, bool found, String vendor, String architecture, String device, String description, u32 subgroup_min_size, u32 subgroup_max_size, bool is_fallback_adapter, u32 features_mask, Vector<u64> limits) =|
+    device_response(u64 request_id, u8 status, u32 features_mask, Vector<u64> limits, String error_message) =|
+    pop_error_scope_response(u64 request_id, u8 status, u8 error_kind, String error_message) =|
+    compilation_info_response(u64 request_id, Vector<String> messages, Vector<u8> kinds, Vector<u64> line_nums, Vector<u64> line_poses, Vector<u64> offsets, Vector<u64> lengths) =|
+    compute_pipeline_async_response(u64 request_id, u8 status, String error_message) =|
+    render_pipeline_async_response(u64 request_id, u8 status, String error_message) =|
+    map_buffer_complete(u64 request_id, u64 buffer_id, u8 status, String error_message) =|
+    submitted_work_done(u64 request_id) =|
+    canvas_texture_presented(u64 request_id, bool ok) =|
+    uncaptured_error(u64 device_id, u8 error_kind, String error_message) =|
+    device_lost(u64 device_id, u8 reason, String message) =|
+}

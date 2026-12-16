@@ -1,0 +1,94 @@
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucolordict
+dictionary GPUColorDict {
+    required double r;
+    required double g;
+    required double b;
+    required double a;
+};
+
+typedef (sequence<double> or GPUColorDict) GPUColor;
+typedef (GPUTexture or GPUTextureView) GPUTextureOrTextureView;
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpuloadop
+enum GPULoadOp {
+    "load",
+    "clear",
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpustoreop
+enum GPUStoreOp {
+    "store",
+    "discard",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpurenderpasscolorattachment
+dictionary GPURenderPassColorAttachment {
+    required GPUTextureOrTextureView view;
+    GPUIntegerCoordinate depthSlice;
+    GPUTextureOrTextureView resolveTarget;
+    GPUColor clearValue;
+    required GPULoadOp loadOp;
+    required GPUStoreOp storeOp;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpurenderpassdepthstencilattachment
+dictionary GPURenderPassDepthStencilAttachment {
+    required GPUTextureOrTextureView view;
+    float depthClearValue;
+    GPULoadOp depthLoadOp;
+    GPUStoreOp depthStoreOp;
+    boolean depthReadOnly = false;
+    GPUStencilValue stencilClearValue = 0;
+    GPULoadOp stencilLoadOp;
+    GPUStoreOp stencilStoreOp;
+    boolean stencilReadOnly = false;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpurenderpasstimestampwrites
+dictionary GPURenderPassTimestampWrites {
+    required GPUQuerySet querySet;
+    GPUSize32 beginningOfPassWriteIndex;
+    GPUSize32 endOfPassWriteIndex;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpurenderpassdescriptor
+dictionary GPURenderPassDescriptor : GPUObjectDescriptorBase {
+    required sequence<GPURenderPassColorAttachment?> colorAttachments;
+    GPURenderPassDepthStencilAttachment depthStencilAttachment;
+    GPUQuerySet occlusionQuerySet;
+    GPURenderPassTimestampWrites timestampWrites;
+    GPUSize64 maxDrawCount = 50000000;
+};
+
+// https://gpuweb.github.io/gpuweb/#gpurenderpassencoder
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPURenderPassEncoder {
+    undefined setPipeline(GPURenderPipeline pipeline);
+    [ImplementedAs=set_bind_group] undefined setBindGroup(GPUIndex32 index, GPUBindGroup? bindGroup, optional sequence<GPUBufferDynamicOffset> dynamicOffsets = []);
+    [ImplementedAs=set_bind_group_typed_array] undefined setBindGroup(GPUIndex32 index, GPUBindGroup? bindGroup, [AllowShared] Uint32Array dynamicOffsetsData, GPUSize64 dynamicOffsetsDataStart, GPUSize32 dynamicOffsetsDataLength);
+    undefined setImmediates(GPUSize32 rangeOffset, AllowSharedBufferSource data, optional GPUSize64 dataOffset = 0, optional GPUSize64 dataSize);
+
+    undefined setIndexBuffer(GPUBuffer buffer, GPUIndexFormat indexFormat, optional GPUSize64 offset = 0, optional GPUSize64 size);
+    undefined setVertexBuffer(GPUIndex32 slot, GPUBuffer? buffer, optional GPUSize64 offset = 0, optional GPUSize64 size);
+
+    undefined draw(GPUSize32 vertexCount, optional GPUSize32 instanceCount = 1, optional GPUSize32 firstVertex = 0, optional GPUSize32 firstInstance = 0);
+    undefined drawIndexed(GPUSize32 indexCount, optional GPUSize32 instanceCount = 1, optional GPUSize32 firstIndex = 0, optional GPUSignedOffset32 baseVertex = 0, optional GPUSize32 firstInstance = 0);
+    undefined drawIndirect(GPUBuffer indirectBuffer, GPUSize64 indirectOffset);
+    undefined drawIndexedIndirect(GPUBuffer indirectBuffer, GPUSize64 indirectOffset);
+
+    undefined setViewport(float x, float y, float width, float height, float minDepth, float maxDepth);
+    undefined setScissorRect(GPUIntegerCoordinate x, GPUIntegerCoordinate y, GPUIntegerCoordinate width, GPUIntegerCoordinate height);
+    undefined setBlendConstant(GPUColor color);
+    undefined setStencilReference(GPUStencilValue reference);
+    undefined beginOcclusionQuery(GPUSize32 queryIndex);
+    undefined endOcclusionQuery();
+    undefined executeBundles(sequence<GPURenderBundle> bundles);
+
+    undefined pushDebugGroup(USVString groupLabel);
+    undefined popDebugGroup();
+    undefined insertDebugMarker(USVString markerLabel);
+
+    undefined end();
+};
+
+GPURenderPassEncoder includes GPUObjectBase;

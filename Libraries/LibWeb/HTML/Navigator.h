@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Gamepad/NavigatorGamepad.h>
@@ -44,6 +45,9 @@ public:
 
     GC::Ptr<WebIDL::Promise> battery_promise() const { return m_battery_promise; }
     void set_battery_promise(GC::Ref<WebIDL::Promise> promise) { m_battery_promise = promise; }
+
+    GC::Ptr<Bindings::RustInterfaceCell> gpu() const { return m_gpu; }
+    void set_gpu(GC::Ref<Bindings::RustInterfaceCell> gpu) { m_gpu = gpu; }
 
     GC::Ref<ServiceWorker::ServiceWorkerContainer> service_worker();
 
@@ -97,6 +101,7 @@ private:
     // The [[BatteryPromise]] internal slot, which Bindings/Rust/src/html/navigator.rs sets. Held strongly (and
     // visited) so its identity stays stable across getBattery() calls for the Navigator's lifetime.
     GC::Ptr<WebIDL::Promise> m_battery_promise;
+    GC::Ptr<Bindings::RustInterfaceCell> m_gpu;
 };
 
 }

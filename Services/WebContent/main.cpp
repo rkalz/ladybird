@@ -46,6 +46,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
 #include <LibWeb/WebAudio/AudioServerConnection.h>
+#include <LibWeb/WebGPUClient/Client.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
 #include <LibWebCommon/WebView/Utilities.h>
 #include <Services/RendererSandbox.h>
@@ -356,6 +357,10 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     Web::WebRTC::WebRTCAgent::set_transport_factory([webcontent_client] {
         return webcontent_client->request_webrtc_client_transport();
     });
+    // WebGPU execution is isolated in a sandboxed `ladybird-webgpu` helper brokered by the Browser.
+    Web::WebGPUClient::Client::set_transport_factory(
+        [webcontent_client] { return webcontent_client->request_webgpu_server_transport_handle(); },
+        [webcontent_client] { webcontent_client->async_did_release_webgpu_server(); });
 
     if (stats_log) {
         stats_log->start_sampling([&heap](JsonObject& values) {

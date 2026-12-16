@@ -1843,10 +1843,6 @@ def write_rust_namespace(out: TextIO, context: GenerationContext, interface: Int
             f"{interface.path}: the namespace {interface.name} has members marked [FIXME], which the Rust bindings do "
             "not record on a namespace object yet"
         )
-    if members.constants:
-        raise UnsupportedByRustBindings(
-            f"{interface.path}: the namespace {interface.name} has constants, which the Rust bindings do not handle yet"
-        )
     for attribute in members.attributes:
         if attribute.setter_method is not None:
             raise UnsupportedByRustBindings(
@@ -1856,14 +1852,27 @@ def write_rust_namespace(out: TextIO, context: GenerationContext, interface: Int
     function_documentation = "".join(
         f"/// - `{signature}`\n" for signature in namespace_function_signatures(context, interface, members)
     )
+    use_impl = (
+        f"    use {implementation} as Implementation;\n"
+        if members.attributes or members.operation_sets
+        else ""
+    )
     out.write(
         f"""
 /// The bindings of the namespace {interface.name}, which call these functions of its implementation, {implementation}:
 {function_documentation}pub(crate) mod {rust_module_name(interface)} {{
 {RUST_BINDINGS_IMPORTS}
-    use {implementation} as Implementation;
-"""
+{use_impl}"""
     )
+    if members.constants:
+        constants = "".join(f'        ("{constant.name}", {constant.value}.0),\n' for constant in members.constants)
+        out.write(
+            f"""
+    /// The constants of the namespace.
+    static CONSTANTS: [(&str, f64); {len(members.constants)}] = [
+{constants}    ];
+"""
+        )
     for attribute in members.attributes:
         what = f"{interface.name}.{attribute.attribute.name}"
         conversion = (
@@ -1884,14 +1893,17 @@ def write_rust_namespace(out: TextIO, context: GenerationContext, interface: Int
     for operation_set in members.operation_sets:
         write_rust_operation_set(out, context, interface, operation_set, write_rust_static_operation)
 
+    realm_param = "realm: Gc<Realm>" if (members.attributes or members.operation_sets) else "_realm: Gc<Realm>"
     out.write(
         f"""
     /// Defines the properties of the namespace object.
-    pub(crate) fn initialize_namespace(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) {{
+    pub(crate) fn initialize_namespace(vm: &Vm, {realm_param}, object: Gc<Object>) {{
         // The class string of a namespace object is the namespace's identifier.
         define_to_string_tag(vm, object, "{interface.name}");
 """
     )
+    if members.constants:
+        out.write("        define_constants(vm, object, &CONSTANTS);\n")
     for attribute in members.attributes:
         definition = (
             f'define_attribute(vm, realm, object, "{attribute.attribute.name}", '

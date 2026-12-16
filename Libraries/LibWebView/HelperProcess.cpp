@@ -37,10 +37,12 @@
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/VideoDecoderServerControlClient.h>
+#include <LibWebView/WebGPUServerControlClient.h>
 #include <MediaServer/SandboxPolicy.h>
 #include <RequestServer/SandboxPolicy.h>
 #include <Services/RendererSandboxPolicy.h>
 #include <VideoDecoderServer/SandboxPolicy.h>
+#include <WebGPUServer/SandboxPolicy.h>
 #include <WebRTCClient/SandboxPolicy.h>
 
 #if defined(AK_OS_MACOS)
@@ -449,6 +451,11 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(Bro
 ErrorOr<NonnullRefPtr<ImageDecoderControlClient>> launch_image_decoder_process(u64 owner_child_id, IsPrivate is_private, Optional<Utf16String> const& site)
 {
     return launch_server_process_for<ImageDecoderControlClient>(owner_child_id, is_private, "ladybird-image"sv, {}, ImageDecoder::sandbox_policy(), site);
+}
+
+ErrorOr<NonnullRefPtr<WebGPUServerControlClient>> launch_webgpu_server_process(u64 owner_child_id, IsPrivate is_private, Optional<Utf16String> const& site)
+{
+    return launch_server_process_for<WebGPUServerControlClient>(owner_child_id, is_private, "ladybird-webgpu"sv, {}, WebGPUServer::sandbox_policy(), site);
 }
 
 ErrorOr<IPC::TransportHandle> launch_webrtc_client_process(WebContentClient& client)

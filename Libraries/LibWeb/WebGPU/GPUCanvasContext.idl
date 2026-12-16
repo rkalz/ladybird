@@ -1,0 +1,39 @@
+// https://gpuweb.github.io/gpuweb/#enumdef-gpucanvasalphamode
+enum GPUCanvasAlphaMode {
+    "opaque",
+    "premultiplied",
+};
+
+// https://gpuweb.github.io/gpuweb/#enumdef-gpucanvastonemappingmode
+enum GPUCanvasToneMappingMode {
+    "standard",
+    "extended",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucanvastonemapping
+dictionary GPUCanvasToneMapping {
+    GPUCanvasToneMappingMode mode = "standard";
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpucanvasconfiguration
+dictionary GPUCanvasConfiguration {
+    required GPUDevice device;
+    required GPUTextureFormat format;
+    GPUTextureUsageFlags usage = 0x10;
+    sequence<GPUTextureFormat> viewFormats = [];
+    PredefinedColorSpace colorSpace = "srgb";
+    GPUCanvasToneMapping toneMapping = {};
+    GPUCanvasAlphaMode alphaMode = "opaque";
+};
+
+// https://gpuweb.github.io/gpuweb/#gpucanvascontext
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUCanvasContext {
+    readonly attribute (HTMLCanvasElement or OffscreenCanvas) canvas;
+
+    undefined configure(GPUCanvasConfiguration configuration);
+    undefined unconfigure();
+
+    GPUCanvasConfiguration? getConfiguration();
+    GPUTexture getCurrentTexture();
+};

@@ -15,6 +15,7 @@
 #include <Security/Security.h>
 #include <Services/Compositor/Sandbox.h>
 #include <Services/RendererSandbox.h>
+#include <Services/WebGPUServer/Sandbox.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach.h>
@@ -143,6 +144,15 @@ TEST_CASE(renderer_cannot_touch_other_applications_caches)
         EXPECT_EQ(run_in_helper_sandbox([&] { return RendererSandbox::apply_sandbox({}); }, [&] { return can_open(other_application.file, flags); }), Outcome::Denied);
 }
 
+TEST_CASE(webgpu_cannot_touch_other_applications_caches)
+{
+    OtherApplicationCache other_application;
+    auto cache_path = temporary_cache_path();
+    ScopeGuard cleanup = [&] { rmdir(cache_path.characters()); };
+    for (auto flags : { O_RDONLY, O_WRONLY })
+        EXPECT_EQ(run_in_helper_sandbox([&] { return WebGPUServer::apply_sandbox(cache_path); }, [&] { return can_open(other_application.file, flags); }), Outcome::Denied);
+}
+
 TEST_CASE(renderer_cannot_touch_profile_cache)
 {
     auto cache_path = temporary_cache_path();
@@ -198,7 +208,7 @@ TEST_CASE(helpers_run_with_the_hardened_runtime)
 {
     // With the hardened runtime, the kernel refuses to run code from memory that was writable, unless the process may
     // map JIT memory. Only the renderers run code that they compile at runtime.
-    for (auto name : { "ladybird-audio"sv, "ladybird-gpu"sv, "ladybird-image"sv, "ladybird-media"sv, "ladybird-reaper"sv, "ladybird-net"sv, "ladybird-render"sv }) {
+    for (auto name : { "ladybird-audio"sv, "ladybird-gpu"sv, "ladybird-image"sv, "ladybird-media"sv, "ladybird-reaper"sv, "ladybird-net"sv, "ladybird-render"sv, "ladybird-webgpu"sv }) {
         auto signature = signature_of_helper(name);
         if (!signature.has_value()) {
             warnln("Skipping {}, which was not built", name);

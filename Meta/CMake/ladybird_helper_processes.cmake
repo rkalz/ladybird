@@ -9,6 +9,7 @@ set(ladybird_helper_processes
     SystemProbe
     VideoDecoderServer
     WebContent
+    WebGPUServer
     WebRTCClient
 )
 

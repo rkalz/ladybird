@@ -221,7 +221,7 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
     };
 #endif
 
-    auto uses_gpu_driver = first_is_one_of(type, ProcessType::Compositor, ProcessType::VideoDecoderServer);
+    auto uses_gpu_driver = first_is_one_of(type, ProcessType::Compositor, ProcessType::VideoDecoderServer, ProcessType::WebGPUServer);
     Vector<ByteString> environment;
     auto keep_if_allowed = [&](Core::Environment::Entry const& entry) {
         auto is_allowed = is_one_of(entry.name, allowed_names) || starts_with_one_of(entry.name, allowed_prefixes);

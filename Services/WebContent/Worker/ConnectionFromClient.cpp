@@ -38,6 +38,7 @@
 #include <LibWeb/ServiceWorker/CacheStorage.h>
 #include <LibWeb/ServiceWorker/HandleFetch.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
+#include <LibWeb/WebGPUClient/Client.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
 #include <LibWeb/WebRTC/RTCTransformEvent.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
@@ -99,6 +100,14 @@ ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_image_decod
     if (!response || !response->handle().has_value())
         return Error::from_string_literal("The Browser did not connect an image decoder");
     return response->take_handle()->create_transport();
+}
+
+ErrorOr<IPC::TransportHandle> ConnectionFromClient::request_webgpu_server_transport_handle()
+{
+    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::RequestWebgpuServerConnection>();
+    if (!response || !response->handle().has_value())
+        return Error::from_string_literal("The Browser did not connect a WebGPUServer");
+    return response->take_handle().release_value();
 }
 
 void ConnectionFromClient::connect_to_compositor()
@@ -224,6 +233,10 @@ void ConnectionFromClient::set_up_agent_services()
         return request_media_server_transport_handle();
     });
 
+    Web::WebGPUClient::Client::set_transport_factory(
+        [this] { return request_webgpu_server_transport_handle(); },
+        [this] { async_did_release_webgpu_server(); });
+
     // Many workers never decode an image, so the Browser connects this one to a decoder when it first has one to decode.
     Web::Platform::ImageCodecPlugin::install(*new Web::Platform::RemoteImageCodecPlugin(
         [this] -> ErrorOr<NonnullRefPtr<ImageDecoderClient::Client>> {
@@ -236,6 +249,7 @@ void ConnectionFromClient::shut_down_agent()
 {
     release_agent_state();
     MediaClient::Client::set_transport_factory(nullptr);
+    Web::WebGPUClient::Client::set_transport_factory(nullptr);
     Web::Bindings::shut_down_agent();
     finish_shutdown();
 }

@@ -19,3 +19,4 @@ WorkerNavigator includes NavigatorConcurrentHardware;
 WorkerNavigator includes NavigatorStorage;
 WorkerNavigator includes NavigatorLocks;
 WorkerNavigator includes NavigatorDeviceMemory;
+WorkerNavigator includes NavigatorGPU;

@@ -1,0 +1,27 @@
+// https://gpuweb.github.io/gpuweb/#dictdef-gpubufferbinding
+dictionary GPUBufferBinding {
+    required GPUBuffer buffer;
+    GPUSize64 offset = 0;
+    GPUSize64 size;
+};
+
+typedef (GPUSampler or GPUTexture or GPUTextureView or GPUBuffer or GPUBufferBinding or GPUExternalTexture) GPUBindingResource;
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpubindgroupentry
+dictionary GPUBindGroupEntry {
+    required GPUIndex32 binding;
+    required GPUBindingResource resource;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpubindgroupdescriptor
+dictionary GPUBindGroupDescriptor : GPUObjectDescriptorBase {
+    required GPUBindGroupLayout layout;
+    required sequence<GPUBindGroupEntry> entries;
+};
+
+// https://gpuweb.github.io/gpuweb/#gpubindgroup
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUBindGroup {
+};
+
+GPUBindGroup includes GPUObjectBase;

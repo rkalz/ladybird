@@ -1,0 +1,13 @@
+compute output: 7,10,13,16
+mapAsync+unmap: AbortError
+mapAsync+destroy: AbortError
+overlap getMappedRange: OperationError
+detached byteLength: 0
+empty popErrorScope: OperationError
+bad shader error message present: true
+inner scope validation: true
+outer scope oom: true
+createComputePipelineAsync error: true:validation
+uncapturederror: true:true
+worker compute output: 100,101
+device.lost reason: destroyed

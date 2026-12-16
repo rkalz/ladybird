@@ -1,0 +1,22 @@
+// https://gpuweb.github.io/gpuweb/#enumdef-gpuquerytype
+enum GPUQueryType {
+    "occlusion",
+    "timestamp",
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuquerysetdescriptor
+dictionary GPUQuerySetDescriptor : GPUObjectDescriptorBase {
+    required GPUQueryType type;
+    required GPUSize32 count;
+};
+
+// https://gpuweb.github.io/gpuweb/#gpuqueryset
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUQuerySet {
+    readonly attribute GPUQueryType type;
+    readonly attribute GPUSize32Out count;
+
+    undefined destroy();
+};
+
+GPUQuerySet includes GPUObjectBase;

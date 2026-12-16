@@ -203,6 +203,7 @@ public:
 
     static RequestServerManager& request_server_manager() { return *the().m_request_server_manager; }
     static ImageDecoderManager& image_decoder_manager() { return *the().m_image_decoder_manager; }
+    static WebGPUServerManager& webgpu_server_manager() { return *the().m_webgpu_server_manager; }
     // The UI process's own client of the session's RequestServer with no site.
     static ErrorOr<NonnullRefPtr<Requests::RequestClient>> request_server_client(IsPrivate = IsPrivate::No);
     // The control connection of the default session's RequestServer with no site.
@@ -842,6 +843,7 @@ private:
 
     OwnPtr<RequestServerManager> m_request_server_manager;
     OwnPtr<ImageDecoderManager> m_image_decoder_manager;
+    OwnPtr<WebGPUServerManager> m_webgpu_server_manager;
     RefPtr<CompositorClient> m_compositor_client;
 
     struct PendingScreenshot {

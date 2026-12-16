@@ -1,0 +1,5 @@
+// https://gpuweb.github.io/gpuweb/#gpucompilationinfo
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUCompilationInfo {
+    readonly attribute FrozenArray<GPUCompilationMessage> messages;
+};

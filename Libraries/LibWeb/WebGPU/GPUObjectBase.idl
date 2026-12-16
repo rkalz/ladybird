@@ -1,0 +1,30 @@
+// https://gpuweb.github.io/gpuweb/#integer-types
+typedef [EnforceRange] unsigned long GPUBufferDynamicOffset;
+typedef [EnforceRange] long GPUDepthBias;
+typedef [EnforceRange] unsigned long GPUFlagsConstant;
+typedef [EnforceRange] unsigned long GPUIndex32;
+typedef [EnforceRange] unsigned long GPUIntegerCoordinate;
+typedef unsigned long GPUIntegerCoordinateOut;
+typedef [EnforceRange] unsigned long GPUSampleMask;
+typedef [EnforceRange] long GPUSignedOffset32;
+typedef [EnforceRange] unsigned long long GPUSize64;
+typedef unsigned long long GPUSize64Out;
+typedef [EnforceRange] unsigned long GPUSize32;
+typedef unsigned long GPUSize32Out;
+typedef [EnforceRange] unsigned long GPUStencilValue;
+
+typedef unsigned long GPUBufferUsageFlags;
+typedef unsigned long GPUMapModeFlags;
+typedef unsigned long GPUShaderStageFlags;
+typedef unsigned long GPUTextureUsageFlags;
+typedef unsigned long GPUColorWriteFlags;
+
+// https://gpuweb.github.io/gpuweb/#gpuobjectbase
+interface mixin GPUObjectBase {
+    [ImplementedIn=Rust] attribute USVString label;
+};
+
+// https://gpuweb.github.io/gpuweb/#dictdef-gpuobjectdescriptorbase
+dictionary GPUObjectDescriptorBase {
+    USVString label = "";
+};

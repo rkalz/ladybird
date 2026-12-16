@@ -48,6 +48,7 @@ enum class NavigatorObject : u8 {
     Plugins,
     MimeTypes,
     BatteryPromise,
+    Gpu,
 };
 
 // The booleans of a Navigator that web_html_navigator_boolean() reads.
@@ -65,6 +66,7 @@ Window* web_html_navigator_window_and_current_window(Navigator&, Window** curren
 void* web_html_navigator_object(Navigator&, NavigatorObject);
 bool web_html_navigator_boolean(Navigator&, NavigatorBoolean);
 void web_html_navigator_set_battery_promise(Navigator&, WebIDL::Promise*);
+void web_html_navigator_set_gpu(Navigator&, Bindings::RustInterfaceCell*);
 
 // Called by Bindings/Rust/src/html/navigator_mixins.rs.
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject*, void* context, void (*on_value)(void*, ReadonlyBytes));
@@ -114,6 +116,7 @@ void Navigator::visit_edges(GC::Cell::Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_window);
     visitor.visit(m_battery_promise);
+    visitor.visit(m_gpu);
     visitor.visit(m_mime_type_array);
     visitor.visit(m_plugin_array);
     visitor.visit(m_clipboard);
@@ -265,6 +268,8 @@ void* web_html_navigator_object(Navigator& navigator, NavigatorObject which)
     case NavigatorObject::BatteryPromise:
         // NB: This is null until getBattery() sets it.
         return navigator.battery_promise().ptr();
+    case NavigatorObject::Gpu:
+        return navigator.gpu().ptr();
     }
     VERIFY_NOT_REACHED();
 }
@@ -272,6 +277,11 @@ void* web_html_navigator_object(Navigator& navigator, NavigatorObject which)
 void web_html_navigator_set_battery_promise(Navigator& navigator, WebIDL::Promise* promise)
 {
     navigator.set_battery_promise(*promise);
+}
+
+void web_html_navigator_set_gpu(Navigator& navigator, Bindings::RustInterfaceCell* gpu)
+{
+    navigator.set_gpu(*gpu);
 }
 
 bool web_html_navigator_boolean(Navigator& navigator, NavigatorBoolean which)

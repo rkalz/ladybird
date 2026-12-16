@@ -18,6 +18,7 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
+#include <LibWeb/WebGPU/GPUCanvasContext.h>
 
 namespace Web::Painting {
 
@@ -48,12 +49,25 @@ void push_form_control_paint_facts(HTML::HTMLInputElement& input)
 
 static void queue_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
 {
-    // NB: The output bitmap of an ImageBitmapRenderingContext is painted as the image of the canvas.
+    // NB: The output bitmap of an ImageBitmapRenderingContext or GPUCanvasContext is painted as the image of the canvas.
     if (auto const* bitmap_renderer = canvas.canvas_bitmap_renderer_context()) {
         Layout::RustFFI::FfiReplacedImagePaintFacts image_facts {};
         image_facts.natural.width = CSSPixels(canvas.width());
         image_facts.natural.height = CSSPixels(canvas.height());
         if (auto const* frame = bitmap_renderer->frame()) {
+            image_facts.content.kind = Layout::RustFFI::FfiImageContentKind::Raster;
+            image_facts.content.frame = frame;
+        }
+        queue_element_paint_facts(canvas, [&](auto* host, u32 element) {
+            Layout::RustFFI::render_state_set_element_image_paint_facts(host, element, image_facts);
+        });
+        return;
+    }
+    if (auto const* webgpu_context = canvas.canvas_webgpu_context()) {
+        Layout::RustFFI::FfiReplacedImagePaintFacts image_facts {};
+        image_facts.natural.width = CSSPixels(canvas.width());
+        image_facts.natural.height = CSSPixels(canvas.height());
+        if (auto const* frame = webgpu_context->frame()) {
             image_facts.content.kind = Layout::RustFFI::FfiImageContentKind::Raster;
             image_facts.content.frame = frame;
         }

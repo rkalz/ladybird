@@ -21,6 +21,7 @@
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebGPUServerManager.h>
 #include <LibWebView/WebWorkerClient.h>
 #include <LibWebView/WorkerAgentManager.h>
 
@@ -76,6 +77,8 @@ void WebWorkerClient::die()
     // NB: The process of a worker on a thread goes on, and so may its use of the decoder.
     if (m_image_decoder_client_generation.has_value())
         ImageDecoderManager::the().process_did_release_decoder(child_id(), *m_image_decoder_client_generation);
+    if (m_webgpu_server_client_generation.has_value())
+        WebGPUServerManager::the().process_did_release_server(child_id(), *m_webgpu_server_client_generation);
 
     WorkerAgentManager::the().worker_thread_did_exit(*this);
 }
@@ -364,6 +367,20 @@ void WebWorkerClient::did_release_image_decoder()
 {
     if (auto generation = exchange(m_image_decoder_client_generation, {}); generation.has_value())
         ImageDecoderManager::the().process_did_release_decoder(child_id(), *generation);
+}
+
+Messages::WebWorkerClient::RequestWebgpuServerConnectionResponse WebWorkerClient::request_webgpu_server_connection()
+{
+    auto host = m_host.strong_ref();
+    if (!host)
+        return Optional<IPC::TransportHandle> {};
+    return host->connect_new_webgpu_server_client(m_webgpu_server_client_generation);
+}
+
+void WebWorkerClient::did_release_webgpu_server()
+{
+    if (auto generation = exchange(m_webgpu_server_client_generation, {}); generation.has_value())
+        WebGPUServerManager::the().process_did_release_server(child_id(), *generation);
 }
 
 Messages::WebWorkerClient::RequestCompositorConnectionResponse WebWorkerClient::request_compositor_connection()

@@ -1,0 +1,11 @@
+// https://gpuweb.github.io/gpuweb/#gpuadapterinfo
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUAdapterInfo {
+    readonly attribute DOMString vendor;
+    readonly attribute DOMString architecture;
+    readonly attribute DOMString device;
+    readonly attribute DOMString description;
+    readonly attribute unsigned long subgroupMinSize;
+    readonly attribute unsigned long subgroupMaxSize;
+    readonly attribute boolean isFallbackAdapter;
+};

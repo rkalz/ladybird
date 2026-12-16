@@ -1,0 +1,12 @@
+// https://gpuweb.github.io/gpuweb/#enumdef-gpudevicelostreason
+enum GPUDeviceLostReason {
+    "unknown",
+    "destroyed",
+};
+
+// https://gpuweb.github.io/gpuweb/#gpudevicelostinfo
+[Exposed=(Window, Worker), SecureContext, ImplementedIn=Rust]
+interface GPUDeviceLostInfo {
+    readonly attribute GPUDeviceLostReason reason;
+    readonly attribute DOMString message;
+};

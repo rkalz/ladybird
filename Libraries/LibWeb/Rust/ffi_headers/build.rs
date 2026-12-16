@@ -16,6 +16,10 @@ mod libweb_rust_build;
 #[path = "../../../LibMediaClient/Rust/build.rs"]
 mod libmediaclient_rust_build;
 
+#[allow(dead_code)]
+#[path = "../../../LibWebGPU/Client/build.rs"]
+mod libwebgpu_client_build;
+
 fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
@@ -28,5 +32,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "HTMLTokenizerRustFFI.h",
     );
     libmediaclient_rust_build::generate_ffi_header(&libraries_directory.join("LibMediaClient/Rust"), &out_dir);
+    libwebgpu_client_build::generate_ffi_header(&libraries_directory.join("LibWebGPU/Client"), &out_dir);
     libweb_rust_build::generate(libweb_rust_directory, &out_dir)
 }
